@@ -6,7 +6,7 @@
 
 > Cross-references: [Architecture](architecture/ARCHITECTURE.md), [Security](architecture/SECURITY.md), [Frontend](architecture/FRONTEND.md), [Deployment Guide](DEPLOYMENT.md)
 >
-> FastAPI routers and schemas own behavior. The [repository contract inventory](../contracts/README.md) checks 230 HTTP method/path pairs and one WebSocket route against the live router and dependency shape, not authorization behavior.
+> FastAPI routers and schemas own behavior. The [repository contract inventory](../contracts/README.md) checks 225 HTTP method/path pairs and one WebSocket route (226/226) against the live router and dependency shape, not authorization behavior.
 
 ---
 
@@ -236,8 +236,8 @@ Prefix `/api/v1/servers`.
 | `POST` | `/api/v1/servers/scan` | `server:write` | `ScanDirectoryRequest` | — | `200 ScanResult` | Scans an uploaded staging directory by `import_id` |
 | `POST` | `/api/v1/servers/import` | `server:write` | `ImportServerRequest` | — | `201 dict` | Finalizes server import from staging directory |
 | `POST` | `/api/v1/servers/import/upload` | `server:write` | `multipart/form-data` (`file`: `.zip`) | — | `200 ScanResult` | Uploads `.zip`, extracts to staging, and scans |
-| `GET` | `/api/v1/servers/{server_id}` | `server.{id}.view` | — | — | `200 ServerDetailResponse` | Full server detail |
-| `PATCH` | `/api/v1/servers/{server_id}` | `server.{id}.settings` | `ServerUpdateRequest` | — | `200 dict` | Update properties/memory/CPU/mode settings |
+| `GET` | `/api/v1/servers/{server_id}` | `server.{id}.view` | — | `branch` (optional) | `200 ServerDetailResponse` | Full server detail (branch-aware in Advanced Mode) |
+| `PATCH` | `/api/v1/servers/{server_id}` | `server.{id}.settings` | `ServerUpdateRequest` | `branch` (optional) | `200 dict` | Update properties/memory/CPU/mode settings (edits branch worktree when `branch` is set) |
 | `DELETE` | `/api/v1/servers/{server_id}/settings/pending` | `server.{id}.settings` | — | — | `200 dict` | Discards pending settings changes queued for restart |
 | `DELETE` | `/api/v1/servers/{server_id}` | `server:delete` | — | — | `204` | Delete server |
 | `POST` | `/api/v1/servers/{server_id}/start` | `server.{id}.power` | — | — | `200 dict` | Start server |
@@ -246,10 +246,10 @@ Prefix `/api/v1/servers`.
 | `POST` | `/api/v1/servers/{server_id}/isolation` | `admin:full` | — | — | `200 dict` | Owner/admin only. Force stop this server and its branch runtimes, disable managed routes, and audit the outcome. Unconfirmed isolation returns 409. Manual forwarding remains configured; review before starting and re-enabling exposure. |
 | `POST` | `/api/v1/servers/{server_id}/restart` | `server.{id}.power` | — | — | `200 dict` | Restart server |
 | `POST` | `/api/v1/servers/{server_id}/retry-provisioning` | `server.{id}.settings` | — | — | `200 dict` | Retry failed server provisioning |
-| `GET` | `/api/v1/servers/{server_id}/console` | `server.{id}.console.view` | — | `tail` (default `100`, 1–10000) | `200 ConsoleResponse` | Recent console lines |
+| `GET` | `/api/v1/servers/{server_id}/console` | `server.{id}.console.view` | — | `tail` (default `100`, 1–10000), `since_start` (bool, default `false`), `branch` (optional) | `200 ConsoleResponse` | Recent console lines |
 | `GET` | `/api/v1/servers/{server_id}/crash-reports` | `server.{id}.files.logs` | — | `limit` (default `5`, 1–50) | `200 list[CrashReportSummaryResponse]` | Parsed crash reports with blamed mod and stack snippet |
-| `POST` | `/api/v1/servers/{server_id}/command` | `server.{id}.console` | `CommandRequest` | — | `200 dict` | Sends console command (`404 SERVER_NOT_RUNNING` if stopped) |
-| `GET` | `/api/v1/servers/{server_id}/runtime` | `server.{id}.view` | — | — | `200 RuntimeDiagnosticsResponse` | Live runtime diagnostics |
+| `POST` | `/api/v1/servers/{server_id}/command` | `server.{id}.console` | `CommandRequest` | `branch` (optional) | `200 dict` | Sends console command (`404 SERVER_NOT_RUNNING` if stopped) |
+| `GET` | `/api/v1/servers/{server_id}/runtime` | `server.{id}.view` | — | `branch` (optional) | `200 RuntimeDiagnosticsResponse` | Live runtime diagnostics (isolated to the selected branch when `branch` is set) |
 | `GET` | `/api/v1/servers/runtime/ownership` | Admin/Owner with `server:read` | — | — | `200 RuntimeOwnershipResponse` | Observational host-wide orphan/conflict snapshot, including legacy `orphan_tmux` evidence |
 | `POST` | `/api/v1/servers/runtime/ownership/claim` | `server:write` | — | `server_id` (query) | `200 ClaimLocalhostResponse` | Claim localhost ownership for a server |
 | `GET` | `/api/v1/servers/{server_id}/runtime/validate` | `server.{id}.view` | — | — | `200 ValidationChainResponse` | Runs ownership validation chain |
@@ -346,7 +346,8 @@ Prefix `/api/v1/servers/{server_id}/plugins`.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/servers/{server_id}/plugins` | `server.{id}.plugins.view` | — | — | `200 list[PluginResponse]` | Reconciles on-disk `.jar` files before returning |
+| `GET` | `/api/v1/servers/{server_id}/plugins` | `server.{id}.plugins.view` | — | `branch` (Advanced, default `main`) | `200 list[PluginResponse]` | Simple reconciles disk inventory; Advanced reads the selected branch |
+| `POST` | `/api/v1/servers/{server_id}/plugins/reconcile` | `server.{id}.plugins` | — | — | `200 dict` | Explicit Simple Mode rescan; rejected in Advanced Mode |
 | `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/search` | `server.{id}.plugins` | — | `query`, `limit`, `offset`, `project_type`, `loader`, `game_version`, `category`, `server_side`, `sort`, `compatible_only`, `branch` | `200 PluginSearchResultsResponse` | Paginated Modrinth search. Set `server_side` to `required` or `optional` to filter by server environment. |
 | `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/projects/{project_id}/versions` | `server.{id}.plugins` | — | `limit`, `offset` | `200 PluginVersionsResponse` | Versions + best-version selection (`selected`, `notice`, `notice_kind`) |
 | `POST` | `/api/v1/servers/{server_id}/plugins/marketplace/install` | `server.{id}.plugins` | `InstallModrinthPluginRequest` | — | `201 InstallModrinthPluginResponse` | Downloads `.jar` (SHA-1/SHA-512 verified) |
@@ -440,7 +441,7 @@ Prefix `/api/v1/monitoring`.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/monitoring/metrics` | `server.{id}.view` | — | `server_id` (required), `limit` (default `100`, 1–10000) | `200 list[dict]` | `tps`, `players`, `ram_used_mb`, `cpu_percent`, `timestamp` |
+| `GET` | `/api/v1/monitoring/metrics` | `server.{id}.view` | — | `server_id` (required), `branch` (optional), `limit` (default `100`, 1–10000) | `200 list[dict]` | `tps`, `players`, `ram_used_mb`, `cpu_percent`, `timestamp` |
 | `GET` | `/api/v1/monitoring/host-resources` | Owner/admin/server_admin | — | — | `200 dict` | Observational host CPU/RAM budget and per-server allocation; viewers get `403` |
 | `POST` | `/api/v1/monitoring/alerts/{server_id}` | `server.{id}.settings` | `CreateAlertRuleRequest` | — | `201 dict` | Create alert rule |
 | `GET` | `/api/v1/monitoring/alerts` | Authenticated; server `view` scope | — | `server_id` (optional) | `200 list[dict]` | Returns rules for accessible servers |
@@ -493,17 +494,17 @@ See the [software support matrix](architecture/ARCHITECTURE.md#software-support)
 
 ## Files & Live State
 
-Prefix `/api/v1/servers/{server_id}/files`. Sensitive files (e.g. `.env`) are rejected; `server.properties` read/download is restricted where `rcon.password` is present.
+Prefix `/api/v1/servers/{server_id}/files`. Sensitive files (`.env`, `.env.*`) and protected metadata directories (`.git`, `.onx`, `.onx-manager`) are rejected with `403`. Reads and downloads of `server.properties` automatically redact `rcon.password`, and writes preserve the stored password when the redacted placeholder is sent back.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/servers/{server_id}/files` | `server.{id}.files.read` | — | `path` (default `""`) | `200 list[FileEntryResponse]` | List directory entries |
-| `GET` | `/api/v1/servers/{server_id}/files/content` | `server.{id}.files.read` | — | `path` (required) | `200 FileContentResponse` | Read text file |
-| `PUT` | `/api/v1/servers/{server_id}/files/content` | `server.{id}.files` | `WriteFileContentRequest` | `path` (required) | `200 FileContentResponse` | Atomic write text file |
-| `DELETE` | `/api/v1/servers/{server_id}/files` | `server.{id}.files` | — | `path` (required) | `204` | Delete file or directory (cannot delete server root) |
-| `POST` | `/api/v1/servers/{server_id}/files/upload` | `server.{id}.files` | `multipart/form-data` (`file`) | `path` (default `""`) | `201 FileEntryResponse` | Upload file |
-| `GET` | `/api/v1/servers/{server_id}/files/download` | `server.{id}.files.read` | — | `path` (required) | `200 FileResponse` | Download file |
-| `POST` | `/api/v1/servers/{server_id}/files/mkdir` | `server.{id}.files` | — | `path` (required) | `201 FileEntryResponse` | Create directory |
+| `GET` | `/api/v1/servers/{server_id}/files` | `server.{id}.files.read` | — | `path` (default `""`), `branch` (optional), `scope` (optional: `logs`) | `200 list[FileEntryResponse]` | List directory entries |
+| `GET` | `/api/v1/servers/{server_id}/files/content` | `server.{id}.files.read` | — | `path` (required), `branch` (optional), `scope` (optional: `logs`) | `200 FileContentResponse` | Read text file (`rcon.password` redacted in `server.properties`) |
+| `PUT` | `/api/v1/servers/{server_id}/files/content` | `server.{id}.files` | `WriteFileContentRequest` | `path` (required), `branch` (optional) | `200 FileContentResponse` | Atomic write text file (writes branch worktree on non-main branches) |
+| `DELETE` | `/api/v1/servers/{server_id}/files` | `server.{id}.files` | — | `path` (required), `branch` (optional) | `204` | Delete file or directory (cannot delete server root) |
+| `POST` | `/api/v1/servers/{server_id}/files/upload` | `server.{id}.files` | `multipart/form-data` (`file`) | `path` (default `""`), `branch` (optional) | `201 FileEntryResponse` | Upload file |
+| `GET` | `/api/v1/servers/{server_id}/files/download` | `server.{id}.files.read` | — | `path` (required), `branch` (optional), `scope` (optional: `logs`) | `200 FileResponse` | Download file (`rcon.password` redacted in `server.properties`) |
+| `POST` | `/api/v1/servers/{server_id}/files/mkdir` | `server.{id}.files` | — | `path` (required), `branch` (optional) | `201 FileEntryResponse` | Create directory |
 | `POST` | `/api/v1/servers/{server_id}/files/resolve-addon-config` | `server.{id}.files.read` | `ResolveAddonConfigRequest` | — | `200 ResolveAddonConfigResponse` | Resolve a plugin/mod config directory or file; on a writable branch, imports missing generated Class-B files from the live root |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state` | `server.{id}.files.read` | — | `path` (optional) | `200 list[FileEntryResponse]` | List live-state directory entries |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state/content` | `server.{id}.files.read` | — | `path` (required) | `200 FileContentResponse` | Read live-state file content |
@@ -526,6 +527,7 @@ Prefix `/api/v1/setup`.
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/setup/status` | Public | — | `200 SystemStatusResponse` | Initialization state, `access_mode`, `deployment_profile`, `password_configured`, `auth_mode`, `bootstrap_token_required` |
+| `PUT` | `/api/v1/setup/local-capability` | Local Owner with verified capability | `LocalCapabilityPolicy` | `200 LocalCapabilityPolicy` | Update the local capability policy from a verified launcher or CLI |
 | `POST` | `/api/v1/setup/bootstrap` | Public | `BootstrapRequest` | `201 BootstrapResponse` | Single-use Owner creation; no session issued; continue to Login |
 | `POST` | `/api/v1/setup/credentials` | `owner` | `ConfigureCredentialsRequest` | `200 BootstrapResponse` | Sets credentials, revokes Local authority, and requires explicit login |
 | `PUT` | `/api/v1/setup/access-mode` | `owner` | `AccessModeRequest` | `200 SystemStatusResponse` | Flips `LOCAL` ↔ `GLOBAL`; `400` if uninitialized |
@@ -592,7 +594,7 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/servers/{server_id}/exposure` | `server.{id}.exposure.view` | — | `200 dict` | Get server exposure config |
+| `GET` | `/api/v1/servers/{server_id}/exposure` | `server.{id}.exposure.view` | — | `200 dict` | Optional `branch` selects the runtime. `probe=true` tests the Java TCP endpoint, not companion UDP services. |
 | `PUT` | `/api/v1/servers/{server_id}/exposure` | `server.{id}.exposure` | `dict` | `200 dict` | Replace server exposure config |
 | `PATCH` | `/api/v1/servers/{server_id}/exposure` | `server.{id}.exposure` | `dict` | `200 dict` | Update server exposure config |
 | `DELETE` | `/api/v1/servers/{server_id}/exposure` | `server.{id}.exposure` | — | `204` | Disable/delete server exposure |
@@ -622,6 +624,8 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `DELETE` | `/api/v1/servers/{server_id}/versioning/branches/{name}/protection` | `server:version:branch:protect` | — | `204` | Remove branch protection rules |
 
 ### Branch Runtime, Console, Ports & Data Templates
+
+Use `GET /api/v1/monitoring/metrics?server_id=<id>&branch=<name>` for branch samples. The collector keeps at most 120 samples per active server/branch in memory and resets the ring on a new runtime or boot. An empty series does not fall back to `main`. Omit `branch` or pass `main` for the main metrics query. Uptime is runtime information, not a sample field.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
@@ -671,16 +675,12 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `POST` | `/api/v1/servers/{server_id}/versioning/import-review/{review_id}/dismiss` | `server:version:commit` | — | `200 dict` | Dismiss review |
 | `POST` | `/api/v1/servers/{server_id}/versioning/import-review/{review_id}/revert` | `server:version:commit` | — | `200 dict` | Revert reviewed changes |
 
-### Test Platform & Verification Drivers
-
-| Method | Path | Auth / Contract | Request body | Response | Notes |
-|---|---|---|---|---|---|
-
 ### Live Refresh, Rollback, Class-C Vault & Secrets
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:read` | — | `200 dict` | Get refresh/pin status |
+| `GET` | `/api/v1/servers/{server_id}/versioning/refresh/preview` | `server:version:commit` | `target_main_sha` (optional) | `200 EditPreview` | Preview changes before deploying main |
 | `POST` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:commit` | `dict` (optional) | `200 dict` | Apply the reviewed files with `edit_selection`. Use `start_after_apply` to restart and `run_health_gate` to verify startup. With `background=true`, follow `operation_id` for the final outcome. |
 | `POST` | `/api/v1/servers/{server_id}/versioning/refresh/release-pins` | `server:version:commit` | — | `200 dict` | Release refresh recovery pins |
 | `POST` | `/api/v1/servers/{server_id}/versioning/rollback` | `server:version:commit` | `dict` | `200 dict` | Rollback to target commit/snapshot |
@@ -733,8 +733,9 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/rollback` | `server.{id}.write` | — | `200 dict` | Rollback upgrade |
 | `GET` | `/api/v1/servers/{server_id}/p55-settings` | `server.{id}.view` | — | `200 dict` | Get modpack/upgrade policy settings |
 | `PUT` | `/api/v1/servers/{server_id}/p55-settings` | `server.{id}.settings` | `dict` | `200 dict` | Update modpack/upgrade policy settings |
-| `POST` | `/api/v1/servers/{server_id}/convert/to-advanced` | `server.versioning.manage` | — | `200 dict` | Convert Simple Mode server to Advanced Mode |
-| `POST` | `/api/v1/servers/{server_id}/convert/to-simple` | `server.versioning.manage` | — | `200 dict` | Convert Advanced Mode server to Simple Mode |
+| `GET` | `/api/v1/servers/{server_id}/convert/preview` | `server.versioning.manage` | `direction=to-advanced` or `to-simple` | `200 EditPreview` | Preview the selected conversion |
+| `POST` | `/api/v1/servers/{server_id}/convert/to-advanced` | `server.versioning.manage` | `ConvertToAdvancedRequest` | `200 ConvertToAdvancedResponse` | Apply the reviewed conversion to Advanced Mode |
+| `POST` | `/api/v1/servers/{server_id}/convert/to-simple` | `server.versioning.manage` | `ConvertToSimpleRequest` | `201 ConvertToSimpleResponse` | Create a Simple Mode server using the reviewed selection, name and port |
 
 - **Inspect:** Send exactly one of `file` or `modrinth_version_id`. If `modrinth_project_id` is supplied with a version ID, the server checks the association against Modrinth. For a remote archive, an optional `inspection_id` UUID correlates live `ModpackArchiveProgressEvent` messages on the server WebSocket channel. The event sends the UUID as lowercase hex without separators, plus `bytes_done`, `bytes_total` (which may be `null`), `speed_bps` (measured over a recent rolling window, so a stalled transfer reports `0`), `status` (`downloading`, `stalled`, or `retrying`), `retry_attempt`, and `max_retries`. A stalled archive download automatically retries with HTTP Range resume.
 - **Install:** Set `async_mode: true` to return `202` with an `operation_id` while installation runs (the panel does this by default). Direct API calls default to `async_mode: false` and wait for completion. `excluded_paths` excludes archive entries by canonical relative path; `timeout_seconds` overrides the 45-minute operation timeout (60–7200 seconds).
@@ -799,7 +800,7 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 
 | Method | Path | Auth / Visibility | Response | Notes |
 |---|---|---|---|---|
-| `GET` | `/health` | Public | `200 dict` | Liveness: `{"status":"ok","version":"0.1.0","database":"connected","uptime_seconds":142}` (example uptime) |
+| `GET` | `/health` | Public | `200 dict` | Liveness: `{"status":"ok","version":"0.1.1","database":"connected","uptime_seconds":142}` (example uptime) |
 | `GET` | `/api/v1/system/connectivity` | Authenticated | `200 dict` | Host internet check: `online`, ISO `checked_at`, `latency_ms` (null offline). Cached 45 seconds; `?refresh=true` rechecks. Set `ONX_CONNECTIVITY_DISABLED=1` to suppress outbound checks and report offline. |
 | `GET` | `/metrics` | Local profile: direct loopback or authenticated admin/Owner | `200 text/plain` | Prometheus metrics; not exposed on VPS |
 | `GET` | `/.well-known/jwks.json` | Public | `200 dict` | JWKS for RS256 public keys |

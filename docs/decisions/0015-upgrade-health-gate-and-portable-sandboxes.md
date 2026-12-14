@@ -18,7 +18,7 @@ A container being up does not show that Minecraft is ready or that its world loa
 
 - Built-in health verification does not require bot credentials. An optional external reachability failure warns rather than failing otherwise successful local checks.
 - Without reflinks, isolated copies use more time and storage.
-- These checks are bounded observations, not proof of runtime absence, backup recoverability or safety of every chunk. [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md) schedules separate recovery and liveness proof.
+- These checks are bounded observations, not proof of runtime absence, backup recoverability or safety of every chunk. [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md) governs separate recovery and liveness proof.
 
 ## Related
 

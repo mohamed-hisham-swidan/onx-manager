@@ -6,7 +6,7 @@ This page describes the current development checkout, not the historical `v0.1.0
 
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **231 routes**: **230 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
+ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **226/226 routes**: **225 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
 
 ---
 
@@ -201,6 +201,8 @@ Runtime admission checks host CPU/RAM and effective cgroup limits with headroom.
 
 Live and branch readiness use Docker’s `.State.StartedAt` as the boot boundary and read `docker logs --since <StartedAt>`. A previous boot’s `Done` line cannot make the current boot look ready. Docker liveness and Minecraft readiness are separate: the panel can report `starting` while container CPU and RAM metrics are already streaming.
 
+A running non-main branch has two distinct trees. **Settings**, **Files → Configs** and **Plugins/Mods** edit the selected worktree under `RepoLeaseManager`. The game mounts a separate export at `/data` from the server’s `.onx` directory (`branch-exports/<runtime-id>`). A worktree save does not hot-patch that mount. [Restart synchronization](LIFECYCLE.md#non-main-branch-restarts) refreshes the deployment without promoting anything to `main`.
+
 Runtime reconciliation covers server state, orphan safety checks, and stale branch runtimes. `reconcile_stale_branch_runtimes` checks Docker liveness before clearing or repairing branch-runtime rows, so dead containers do not leave ghost runtimes behind. Legacy `tmux`/`/proc` orphan checks remain as fail-safe cleanup paths even though host process providers were removed.
 
 ---
@@ -213,7 +215,7 @@ Runtime reconciliation covers server state, orphan safety checks, and stale bran
 | Change Version | Paper, Purpur, Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. These are target choices, not a list of accepted source types. The wizard defaults Spigot, Bukkit, and Folia sources to Paper. |
 | Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Select a Modrinth catalog version or upload a Modrinth `.mrpack` or CurseForge `.zip`. |
 
-**Modpack** is a dedicated path in Create Server. Existing servers support Simple Mode installs and branch-aware installs in Advanced Mode; `main` remains protected.
+**Modpack** is a dedicated path in Create Server. Existing servers support Simple Mode installs and branch-aware installs in Advanced Mode (`main` is unprotected by default; opt-in branch protection restricts direct writes when enabled).
 
 ---
 
@@ -221,7 +223,7 @@ Runtime reconciliation covers server state, orphan safety checks, and stale bran
 
 ### Simple vs. Advanced Modes & Git Versioning
 
-Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
+Simple Mode runs without Git on Linux, Windows and macOS. Advanced Mode adds Git worktrees, content-addressed storage (CAS) and isolated branches on POSIX backends only; a native Windows backend supports Simple Mode only. `main` is unprotected by default (`is_protected=False`), with opt-in branch protection per server; restoring an earlier commit records a forward-restore commit instead of rewriting history, and versioned deployment uses Clean Export plus Live Refresh instead of blind in-place overwrites.
 
 Key capabilities:
 
@@ -245,10 +247,6 @@ flowchart LR
     E -->|"pass"| F
     E -->|"fail"| G["Automatic triad rollback"]
 ```
-
-### Isolated Bot-Testing Subsystem
-
-Versioning test runs exercise a selected commit in an isolated branch runtime rather than on the live server. The Node.js Mineflayer harness connects as Minecraft clients; on supported Paper and Purpur runtimes, the FakePlayer-Next driver uses RCON to control server-side test players. The test pipeline collects logs and assertion results from the isolated run.
 
 ### Modpacks, Marketplace & Change Version
 
@@ -276,7 +274,7 @@ The `operations` module provides the shared long-running task model:
 
 - Tables: `operations` and `operation_steps`.
 - Services: `OperationService`, `OperationExecutor`, and a startup recovery reconciler.
-- WebSocket projection streams step/log state into the frontend the centered `OperationDetailsModal` and `OperationStepper`.
+- WebSocket projection streams step/log state into the frontend's centered `OperationDetailsModal` and `OperationStepper`.
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
 - Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
 - The subsystem tracks cancellation requests, retry, idempotency, and startup reconciliation. A `202` or WebSocket progress message is not a terminal outcome; query operation details over REST.
@@ -316,7 +314,7 @@ The panel uses RS256 access tokens, opaque refresh tokens, and four-tier RBAC (`
 - **Shells:** `layouts/AppShell.tsx` and `layouts/ServerShell.tsx`.
 - **Feature area:** `server_manager/` contains dashboard, console, files, backups, versioning, settings, wizard, and upgrade components.
 - **Operations UI:** `operations/` contains the centered `OperationDetailsModal`, `OperationStepper`, `OperationLogs`, and failure presentation.
-- **UI primitives:** `components/ui/` contains shared button, modal, side-panel, search, toast, loading, and pagination primitives; data tables are feature-local (`FilesTable`, `ServerListTable`).
+- **UI primitives:** `components/ui/` contains shared button, modal, inline confirm, drop overlay, search, filter popover, toast, loading, brand icons, and pagination primitives; data tables are feature-local (`FilesTable`, `ServerListTable`).
 
 The semantic token system supports **six skins** (Graphite, Azure, Emerald, Amethyst, Amber, Crimson) in light and dark modes, plus rounded/sharp radius modes. Token correctness is guarded by contrast, skin-neutrality, palette-ratchet, overlay-ratchet, and token-class-existence tests under `src/tokens/`.
 
@@ -343,7 +341,7 @@ Electron **45.6.1** uses separate sandboxed launcher and panel windows, separate
 ### Database
 
 - Default: SQLite via `sqlite+aiosqlite` (`data/onx.db`; Compose uses `/app/data/onx.db`).
-- The engine accepts `postgresql+asyncpg` URLs, but PostgreSQL is not an end-to-end deployment option in `v0.1.0`; see [Database Architecture](DATABASE.md).
+- The engine accepts `postgresql+asyncpg` URLs, but PostgreSQL is not an end-to-end deployment option in `v0.1.1`; see [Database Architecture](DATABASE.md).
 - ORM: SQLAlchemy 2.0 async with repository adapters.
 - Alembic: **59 revisions**; current head and startup floor are `b1e2100000039`.
 
@@ -371,7 +369,7 @@ See the [Testing Guide](../testing.md#quality-gates) for repository invariants, 
 
 See the [ADR index](../decisions/README.md) for decisions, their status, and links to the full records.
 
-Recovery, sessions and ingress are implemented under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md), [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md) and [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). See the [roadmap](../roadmap/v0.1.1.md#release-gate) for acceptance required before release.
+Recovery, sessions, and ingress are implemented under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md), [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md), and [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). See the [v0.1.1 release notes](../roadmap/v0.1.1.md) for verification scope and known limitations.
 
 ---
 

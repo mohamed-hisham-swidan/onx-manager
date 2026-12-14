@@ -12,9 +12,9 @@
 
 The runtime uses the SQLite-backed `InProcessQueue` for task persistence and executes handlers in the backend process.
 
-The engine accepts PostgreSQL URLs (`postgresql+asyncpg://...`) and configures a pool of 20 connections with up to 10 overflow connections. That is not end-to-end support: migration `b1e2100000015` uses SQLite-specific SQL, and the cleanup job also has a SQLite-specific Boolean comparison. Use SQLite for a normal v0.1.0 deployment.
+The engine accepts PostgreSQL URLs (`postgresql+asyncpg://...`) and configures a pool of 20 connections with up to 10 overflow connections. That is not end-to-end support: migration `b1e2100000015` uses SQLite-specific SQL, and the cleanup job also has a SQLite-specific Boolean comparison. Use SQLite for a normal v0.1.1 deployment.
 
-For SQLite, `DatabaseEngine` leaves pool sizing to SQLAlchemy and configures WAL, a 30-second busy timeout, and `synchronous=NORMAL`. The engine provides the async session factory used by FastAPI dependencies and repositories.
+For SQLite, `DatabaseEngine` leaves pool sizing to SQLAlchemy and enforces foreign keys on each connection (`PRAGMA foreign_keys=ON`) and configures WAL, a 30-second busy timeout, and `synchronous=NORMAL`. The engine provides the async session factory used by FastAPI dependencies and repositories.
 
 ## Schema Design
 
@@ -177,12 +177,9 @@ Introduced across migrations `b1e2100000013` through `b1e2100000022` to support 
   - Columns: `id` (PK), `server_id` (indexed), `commit_id` (indexed), `parent_commit_id`, `branch_name`, `status` (`pending`, `confirmed`, `dismissed`, `reverted`), `changes` (JSON), `revert_commit_id`, `created_at`, `updated_at`.
 - **`server_admission_lease`** — Concurrency & memory admission gate serialization (`b1e2100000017`).
   - Columns: `id` (PK, singleton CheckConstraint `id = 1`), `holder`, `acquired_at`.
-- **`server_test_definitions`** — Reusable test run configurations (`b1e2100000018`).
-  - Columns: `id` (PK), `server_id` (FK `servers.id`), `name`, `description`, `server_type`, `bot_technology`, `bot_count`, `duration_seconds`, `join_stagger_seconds`, `connect_grace_seconds`, `placement_mode`, `assertion_rules` (JSON), `timeout_seconds`, `created_at`, `updated_at`.
 - **`server_runtimes`** — 1:1 container/process execution binding (`b1e2100000018`).
   - Columns: `id` (PK), `server_id` (FK `servers.id`), `commit_id` (FK `server_commits.id`), `materialization_id`, `provider_type`, `container_id`, `pid`, `port`, `status` (`starting`, `running`, `stopped`, `crashed`), `exit_code`, `oom_killed`, `started_at`, `stopped_at`, `created_at`.
-- **`server_test_runs`** — Test run executions.
-  - Columns: `id` (PK), `server_id` (indexed), `commit_id` (indexed), `node_id`, `status`, `ephemeral_port`, `log_output`, `failure_reason`, `bot_count`, `duration_minutes`, `placement_mode`, `bot_tech`, `reserved_ram_mb`, `reserved_cores`, `runtime_id` (FK `server_runtimes.id`), `test_definition_id` (FK `server_test_definitions.id`), `operation_id` (FK `operations.id`, `b1e2100000022`), `evidence_bundle` (JSON), `artifacts_purged` (bool), `created_at`, `expires_at`.
+- **`server_test_definitions`** / **`server_test_runs`** — Retained schema tables from migrations `b1e2100000018`–`b1e2100000022`; the standalone bot-test runner endpoints are inactive in `v0.1.1`, and isolated branch execution uses `server_runtimes`.
 
 ### Operations Subsystem
 
@@ -258,7 +255,7 @@ the release minimum — **fail closed**, never auto-upgraded.
 
 | Release | Minimum DB revision |
 |---------|---------------------|
-| Current `0.1.0` checkout | `b1e2100000039` (head and floor) |
+| Current `0.1.1` checkout | `b1e2100000039` (head and floor) |
 
 - **Authoritative source:** `backend/app/core/persistence/db_revision.py`
   (`RELEASE_MINIMUM_DB_REVISION`).
@@ -304,7 +301,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 ```
 
-Set the connection URL through `AppSettings.database_url`. Use SQLite in `v0.1.0`; see the [engine and migration limits](#technology) for PostgreSQL.
+Set the connection URL through `AppSettings.database_url`. Use SQLite in `v0.1.1`; see the [engine and migration limits](#technology) for PostgreSQL.
 
 ## Migration Guide
 

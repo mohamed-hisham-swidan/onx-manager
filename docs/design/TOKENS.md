@@ -2,6 +2,8 @@
 
 This document describes the design token architecture implemented in `frontend/src/index.css` and exposed via Tailwind CSS v4 `@theme`.
 
+The `@theme inline` color map in [index.css](../../frontend/src/index.css) defines **63** distinct `--color-*` names. The base palette supplies **61/61** names outside the solid danger pair, plus `--status-danger-solid` and `--status-danger-solid-hover`. The solid danger utility mixes those two colors. This counts utility color names, not motion variables or per-skin overrides. The [token class check](../../frontend/src/tokens/tokenClassExistence.test.ts) checks usage against CSS definitions, not a fixed release count.
+
 ---
 
 ## 1. Token Taxonomy
@@ -60,7 +62,7 @@ Structural boundaries target 3:1 non-text contrast. The base palette test compar
 
 ### Contrast Test Coverage
 - `--border-subtle` is decorative and excluded from structural-border contrast checks. Do not use it as the only boundary needed to identify a control or state.
-- The base test excludes `--surface-hover` and `--surface-active` from structural-border comparisons. This is a test limitation, not an exception for interactive states. The [D09 target](SKINS.md#2-shipped-skins) is to verify effective component contrast across skins, modes and supported accent overrides, including hover, press, selection and focus.
+- The base test excludes `--surface-hover` and `--surface-active` from structural-border comparisons. This is a test limitation, not an exception for interactive states. Across [shipped skins](SKINS.md#2-shipped-skins), verify effective component contrast across skins, modes and supported accent overrides, including hover, press, selection and focus.
 
 ---
 
@@ -114,11 +116,12 @@ When `prefers-reduced-motion: reduce` is active, the duration tokens become `0ms
 
 ---
 
-## 8. Tailwind CSS v4 `@theme` Integration
+## 8. Tailwind CSS v4 `@theme inline` Integration
 
-All CSS variables are registered in `@theme` at the top of `src/index.css`:
+All 63 semantic color aliases are registered in `@theme inline` at the top of `src/index.css` (and 8 radius variables in `@theme`):
 ```css
-@theme {
+@theme inline {
+  /* Surfaces (7) */
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-hover: var(--surface-hover);
@@ -127,41 +130,20 @@ All CSS variables are registered in `@theme` at the top of `src/index.css`:
   --color-surface-overlay: var(--surface-overlay);
   --color-surface-muted: var(--surface-muted);
 
+  /* Text (5), Borders (5), Accents (4), Brand (3) */
   --color-text-primary: var(--text-primary);
-  --color-text-secondary: var(--text-secondary);
-  --color-text-muted: var(--text-muted);
-  --color-text-inverse: var(--text-inverse);
-  --color-text-accent: var(--text-accent);
-
-  --color-border-subtle: var(--border-subtle);
+  --color-border-hover: var(--border-hover);
   --color-border-default: var(--border-default);
-  --color-border-strong: var(--border-strong);
-  --color-border-focus: var(--border-focus);
-
   --color-accent-primary: var(--accent-primary);
-  --color-accent-hover: var(--accent-hover);
-  --color-accent-active: var(--accent-active);
-  --color-accent-contrast-text: var(--accent-contrast-text);
+  --color-brand-mark-1: var(--brand-mark-1);
 
+  /* Status (15, including --color-status-danger-solid & hover) */
   --color-status-success: var(--status-success);
-  --color-status-warning: var(--status-warning);
-  --color-status-danger: var(--status-danger);
-  --color-status-info: var(--status-info);
-  --color-status-neutral: var(--status-neutral);
+  --color-status-danger-solid: color-mix(in srgb, var(--status-danger-solid) 70%, var(--status-danger-solid-hover));
 
-  --color-status-success-bg: var(--status-success-bg);
-  --color-status-success-border: var(--status-success-border);
-  --color-status-warning-bg: var(--status-warning-bg);
-  --color-status-warning-border: var(--status-warning-border);
-  --color-status-danger-bg: var(--status-danger-bg);
-  --color-status-danger-border: var(--status-danger-border);
-  --color-status-info-bg: var(--status-info-bg);
-  --color-status-info-border: var(--status-info-border);
-
+  /* Terminal (14) & Code Editor (10) — see frontend/src/index.css for the full 63-alias list */
   --color-terminal-bg: var(--terminal-bg);
-  --color-terminal-text: var(--terminal-text);
-  --color-terminal-cursor: var(--terminal-cursor);
-
+  --color-editor-bg: var(--editor-bg);
 }
 ```
 This enables full Tailwind utility classes throughout the app: `bg-surface-card`, `bg-surface-page`, `text-text-primary`, `border-border-default`, `ring-border-focus`.

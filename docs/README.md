@@ -11,7 +11,8 @@
 | [Testing Guide](testing.md) | Platform checks, repository invariants and the offline docs-only PR gate. |
 | [REST & WebSocket API](API.md) | HTTP and WebSocket behavior, session and API-key auth, and realtime tickets. |
 | [Versioning Policy](VERSIONING.md) | SemVer, version propagation and fail-closed database compatibility. |
-| [Roadmap](roadmap/README.md) | Release history and pre-release acceptance for `v0.1.1`. |
+| [Roadmap](roadmap/README.md) | [v0.1.1 release notes](roadmap/v0.1.1.md) and planned milestones. |
+| [Bedrock and Voice Chat design](roadmap/v0.1.2-bedrock-voice-chat-blueprint.md) | Planned for v0.1.2, not available in v0.1.1. |
 
 ---
 

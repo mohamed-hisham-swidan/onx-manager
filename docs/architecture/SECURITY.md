@@ -2,7 +2,7 @@
 
 Authentication, authorization, audit, data protection, rate limiting, and session management. See the [permission contract](../../contracts/permissions.yaml) for route mappings and role definitions.
 
-Unless labeled as a target, this guide describes the current `v0.1.0`-based checkout. The `v0.1.1` targets are accepted, not shipped.
+This guide covers the `0.1.1` checkout. Later proposals are marked separately.
 
 ---
 
@@ -36,6 +36,7 @@ The server stores refresh credential digests and consumes each refresh once in a
 ### API Keys
 
 - Generation and authentication use only the `onx_` prefix. Reissue legacy keys rather than converting them to browser sessions.
+- Credential-scoped enforcement: effective permissions are the intersection of the presented key's explicit scopes and the live user's current role/denials (`_intersect_api_key_permissions` in `backend/app/core/auth_utils.py`, enforced per-server by `_api_key_satisfies_server_actions` in `backend/app/api/deps.py`). An API key can never escalate beyond its own scopes, bypass server membership, or outlive user deactivation.
 - Storage: SHA-256 hash via `hash_api_key()` (`backend/app/core/security.py`) — **unsalted** (not currently salted or peppered)
 - Display: Shown once at creation, never retrievable afterward
 
@@ -69,7 +70,7 @@ database-backed authorization checks (`backend/app/core/authorization.py`).
 
 Login and refresh compute global permissions from the assigned role and capability denials. Request-time checks resolve live authorization rather than treating JWT role claims as sufficient.
 
-The [route contract](../../contracts/permissions.yaml) tracks 231 live routes (230 HTTP method/path pairs and one WebSocket). `missing` means no recognized declarative dependency, not public access. Self-service session and ticket routes require browser authority; other `missing` routes can apply in-handler role, account and server-scope checks.
+The [route contract](../../contracts/permissions.yaml) tracks 226 live routes (225 HTTP method/path pairs and one WebSocket). `missing` means no recognized declarative dependency, not public access. Self-service session and ticket routes require browser authority; other `missing` routes can apply in-handler role, account and server-scope checks.
 
 ### Server-scoped files & the sensitive-file guard
 
@@ -80,10 +81,10 @@ Read routes (`GET` list, `GET /content`, `GET /download`, `GET /live-state`,
 requires `server.{id}.files.read` by default and accepts `server.{id}.files.logs`
 when `?scope=logs` is requested (so `viewer` server members can inspect logs
 without reading arbitrary server files). Application secret files (`.env` and
-`.env.*`) are protected via `SENSITIVE_FILENAMES` / `_assert_not_sensitive` in
+`.env.*`) and protected metadata directories (`.git`, `.onx`, `.onx-manager`) are blocked via `SENSITIVE_FILENAMES` / `_assert_not_sensitive` in
 `backend/app/api/v1/routers/files.py` (case-insensitive match returning `403`).
 Standard server configuration files (`server.properties`, `eula.txt`) are
-editable by authorized server managers.
+editable by authorized server managers; reads and downloads of `server.properties` automatically redact `rcon.password` (and writes preserve the stored password when the redacted placeholder is unchanged). Error responses and structured logs similarly redact credentials and tokens.
 
 ### Permission Strings
 
@@ -168,7 +169,7 @@ lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
 ### Local zero-login & exposure gate
 
-Passwordless Local Owner access requires a loopback-only Local Panel, a valid loopback Host on the active port, a direct loopback peer and no proxy headers. Browser requests need same-origin intent; native callers can prove private capability. Panel Exposure and non-loopback binds require a password; game exposure is independent. See [Local capability](../DEPLOYMENT.md#local-capability) and [Panel and Game Exposure](../DEPLOYMENT.md#panel-and-game-exposure).
+Passwordless Local Owner access requires a loopback-only Local Panel, a valid loopback Host on the active port, a direct loopback peer and no proxy headers. Browser requests need same-origin intent (`X-ONX-Intent: 1` and exact `Origin` on mutations); native callers can prove a host-private capability. **Panel Exposure** and non-loopback binds require an Owner password; authorized **Server Exposure** is independent and warns when `online-mode=false` or `white-list` is disabled (reading real branch `server.properties` without forced-whitelist overrides). Turning exposure **Off** disables the managed provider route, not Docker's host port bind. Playit retains `main`'s hostname allocation across unexpected crashes; managed **Cloudflare TCP** uses connector-only credentials (never storing high-privilege Cloudflare API tokens) and fails closed with `INGRESS_CHANGED` if a branch game port changes. See [Local capability](../DEPLOYMENT.md#local-capability) and [Panel and Game Exposure](../DEPLOYMENT.md#panel-and-game-exposure).
 
 ### One-time setup token
 
@@ -260,16 +261,26 @@ Keep access-controlled offline copies of the independent signing key, backup key
 
 ### TLS
 
-Shipped Compose serves HTTP through Nginx and publishes a separate HTTP backend port. Use HTTPS/WSS at a trusted edge and restrict backend reachability; the Nginx route masks do not cover direct backend traffic. Canonical HTTPS, private API ingress and a loopback-only diagnostics override are the D11 target under [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md), not the shipped default.
+Base and Docker-outside-of-Docker (DooD) Compose keep the raw API on the service network. Terminate remote HTTPS/WSS at the trusted edge and forward the canonical origin. The optional [diagnostic override](../../docker-compose.dev-api.yml) publishes only `127.0.0.1:8000`; it is not remote ingress. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md).
 
 ### Secrets Management
 
 - Secrets can come from environment variables or protected key files. The CurseForge key can also be set in the UI and stored encrypted in the panel secret vault. `config/settings.yaml` persists live settings; there is no HashiCorp Vault integration.
 - Keep real secret values out of source and documentation. Persist key files and back them up offline.
 
+### SSRF Download Allowlist & Redirect Protection
+
+All verified artifact downloads (`backend/app/modules/versioning/infrastructure/download_allowlist.py`) enforce an explicit host allowlist (**16 direct** HTTPS hosts plus `github.com` release downloads and **3** GitHub redirect asset hosts = **20 effective** hosts; server-specific extras are opt-in via `p55-settings`). Every initial URL and every manually followed redirect hop (`MAX_REDIRECT_HOPS = 5`) enforces HTTPS on port 443, rejects userinfo and literal IPv4/IPv6 addresses, applies IDNA normalization, and resolves DNS while rejecting private, loopback, link-local, multicast, or mixed public/private answers.
+
 ### Functional outbound traffic
 
 Catalog search, add-on and pack inspection/download contact Modrinth or CurseForge when invoked; pack-side classification can send JAR digests to Modrinth. Provisioning resolves Minecraft and loader versions and downloads runtime assets from upstream distributors. Configured exposure uses playit or Cloudflare, and GitHub integration makes Git/API requests for connected repositories. These flows may disclose search terms, versions or hashes, target/claim metadata or repository details as appropriate to the action. Local metrics and the presence of OpenTelemetry APIs do not establish a remote telemetry destination or prove a universal absence of egress.
+
+### Operational Security Caveats
+
+- **Non-loopback HTTP:** Browser sign-in requires HTTPS (`Secure` cookies); plaintext remote HTTP is unsupported.
+- **External databases:** External plugin SQL databases (MySQL/PostgreSQL/MariaDB managed outside `/data`) are outside ONX Manager's backup and rollback scope.
+- **Single-worker process boundary:** WebSocket ticket replay prevention, active socket revocation, and rate limits are process-local (`--workers 1`).
 
 ---
 
@@ -304,7 +315,7 @@ Logout and session revocation invalidate the durable session including current a
 ### Desktop isolation and deferred authentication work
 
 - Electron separates launcher authority from per-profile panel sessions and does not bypass certificate checks ([ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)).
-- **D17 (post-v0.1.1):** [Passkeys and break-glass account recovery](../roadmap/v0.1.1.md#planned-for-future-releases-post-v011) need a stable RP origin, operator recovery, domain migration and tested authenticators/clients.
+- **Planned after v0.1.1:** [Passkeys and break-glass account recovery](../roadmap/v0.1.1.md#planned-for-future-releases-post-v011) need a stable RP origin, operator recovery, domain migration and tested authenticators/clients.
 
 ---
 
@@ -331,6 +342,10 @@ runner) uses `backend/app/core/container_hardening.py`, which enforces:
 - exactly one bind mount, targeting `/data`, when server data is mounted
 - recursive `/data` ownership preparation before a non-root start; any failure
   fails closed with `ContainerHardeningError`
+
+### File access and path races
+
+The [path allowlist](../../backend/app/core/allowlist.py) checks server-relative paths. On supporting POSIX systems, descriptor-relative traversal opens each directory with `O_NOFOLLOW` and checks the final open rather than relying on an earlier pathname check. This limits symlink substitution between validation and use (TOCTOU). Windows checks reject reparse points, including junctions; do not assume POSIX descriptor semantics there. A game container gets server data, not the panel’s Docker socket.
 
 ### Electron desktop IPC origin lock
 

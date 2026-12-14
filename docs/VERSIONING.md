@@ -3,7 +3,7 @@
 ## Application and API Versions
 
 ONX Manager uses [Semantic Versioning 2.0.0](https://semver.org/). The application
-version is `0.1.0`; `0.y.z` denotes initial development and carries no guarantee
+version is `0.1.1`; `0.y.z` denotes initial development and carries no guarantee
 of a stable public API. For a stable `MAJOR.MINOR.PATCH` release, increment
 major for incompatible API changes, minor for backward-compatible features,
 and patch for backward-compatible fixes. Use suffixes such as `-rc.1` for
@@ -33,7 +33,7 @@ their version from `desktop/package.json`.
 Use the [release acceptance checklist](roadmap/v0.1.1.md#release-gate) before
 changing versions or tagging. `scripts/release` is not that checklist:
 it takes a tag as input, runs only a subset of the gates and pushes the tag
-to `origin` after building. Do not run it during pre-QA.
+to `origin` after building. Run it only for an authorized release.
 
 It builds the backend image as `onx-manager:latest` and the frontend assets.
 With `IMAGE_REPO` set to a registry-qualified name it tags
@@ -43,13 +43,13 @@ annotated Git tag and push the tag to `origin`.
 
 ## Upgrade Compatibility
 
-`v0.1.1` is intended as the first public release and clean installation baseline, not a supported in-place migration from the historical `v0.1.0` tag. Preserve existing data and config separately.
+`v0.1.1` is the clean installation baseline, not a supported in-place migration from the historical `v0.1.0` tag. Preserve existing data and config separately.
 
 The [native update foundation](DEPLOYMENT.md#upgrading) separates panel preview from host apply, verifies a recovery snapshot, stages migrations and checks health before activation. Rollback refuses to discard later data. Support requires Linux and Windows rehearsal from the candidate baseline. Panel upgrades are separate from changing a Minecraft server's version.
 
 ## Database Compatibility
 
-The minimum database revision for this `0.1.0` checkout is `b1e2100000039`, also
+The minimum database revision for this `0.1.1` checkout is `b1e2100000039`, also
 the current Alembic head. `RELEASE_MINIMUM_DB_REVISION` in
 `backend/app/core/persistence/db_revision.py` is the runtime declaration. The
 application checks the live revision against migration ancestry, not textual

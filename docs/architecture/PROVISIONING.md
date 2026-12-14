@@ -6,7 +6,7 @@
 
 1. Validate software/version and mode, check the required Docker provider, and choose a directory under `ONX_SERVERS_DATA_DIR` (default `data/servers`). Advanced Mode checks Git availability before workspace or database mutation.
 2. Commit the initial server row and release the SQLite write lock before provisioning I/O.
-3. The HTTP create route requests asynchronous provisioning: the row starts in `PROVISIONING`; the background runnable-JAR path writes `.onx-manager/server.json`, `eula.txt` and `server.properties`, downloads and validates the JAR, and reports phase/download progress. Direct synchronous callers can wait for validation and finalization. Advanced Mode initializes the repository and protected `main` branch during provisioning.
+3. The HTTP create route requests asynchronous provisioning: the row starts in `PROVISIONING`; the background runnable-JAR path writes `.onx-manager/server.json`, `eula.txt` and `server.properties`, downloads and validates the JAR, and reports phase/download progress. Direct synchronous callers can wait for validation and finalization. Advanced Mode initializes the repository and `main` branch (unprotected by default; branch protection is opt-in) during provisioning.
 4. Installer-based Forge or NeoForge follows its tracked background installer path after commit. Creation in Advanced Mode is rejected for installer-based servers.
 
 ## Runtime Model
@@ -46,7 +46,7 @@ Downloaded JARs are checked for a ZIP header (`PK\x03\x04`) and a minimum size o
 - **Timeouts:** 15 seconds to connect and 30 seconds between socket reads, with no fixed total download timeout.
 - **Retries:** up to two retries on download or timeout errors, with 1- and 2-second backoff. Corrupt JARs are not retried.
 
-For Modrinth packs, **Select** starts streaming and inspection, not installation. The selected version shows its download state while the request is active. Archive fetch has a 600-second deadline and the bundled proxy gives the inspection route a 660-second read timeout. Outer proxies need compatible limits. Review inspection before confirming install.
+For Modrinth packs, **Select** starts streaming and inspection, not installation. The selected version shows its download state while the request is active. Archive fetch uses a size-aware deadline (5-minute floor, 30-minute / 1800-second ceiling) with automatic Range resume on stalls, and the bundled Nginx proxy gives the inspection route an `1860s` read timeout (`7260s` for modpack install). Outer proxies need compatible limits. Review inspection before confirming install.
 
 ## Error Handling
 

@@ -20,8 +20,9 @@ See [API Reference](../API.md) for routes and [Software Support](ARCHITECTURE.md
 makes the `plugins` DB table reflect the actual filesystem state:
 
 - In Simple mode, reconciliation scans `plugins/` and `mods/` for `.jar` and `.jar.disabled` files, preferring the directory for the server's software when both contain the same add-on. The database keeps metadata and catalog provenance.
-- Simple installed-list GET is observational. Use the authorized **Rescan** action to reconcile files with the registry. Simple uninstall can still defer JAR deletion until next start/restart.
-- Advanced inventory reads the selected branch's lockfile. Edits target a writable branch/worktree, not the Simple live-directory registry; protected `main` and branch operation locks restrict writes.
+- In Simple Mode the installed-list GET reconciles on-disk add-ons before returning inventory. **Rescan** explicitly invokes `POST /api/v1/servers/{server_id}/plugins/reconcile` with management permission. Uninstall can defer JAR deletion until the next start or restart.
+- Advanced inventory reads the selected branch's lockfile. Edits target a writable branch/worktree, not the Simple live-directory registry; opt-in `main` branch protection and branch operation locks restrict writes when active.
+- On a non-main branch, **Config** resolves against that branch rather than the live server. You can edit add-ons while the container runs (serialized under `RepoLeaseManager`). Commit the intended changes and restart to deploy them; the running export under the server's `.onx` directory (`branch-exports/<runtime-id>`) stays isolated. A modpack install is a separate operation and requires the branch to be stopped.
 
 ### DB columns relevant to the plugin registry
 

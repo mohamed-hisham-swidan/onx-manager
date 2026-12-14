@@ -18,4 +18,4 @@ Running Minecraft directly on the host produces different isolation and resource
 
 - Docker Engine or Docker Desktop is required to run servers.
 - Legacy cleanup does not make direct host execution a supported runtime.
-- Legacy cleanup remains ownership-scoped. Durable headroom accounting and Safe Drain are scheduled in [ADR-0023](0023-https-ingress-private-api-and-async-operations.md); an inspect error is not positive absence under [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).
+- Legacy cleanup remains ownership-scoped. Durable headroom accounting and Safe Drain are governed by [ADR-0023](0023-https-ingress-private-api-and-async-operations.md); an inspect error is not positive absence under [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).

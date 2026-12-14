@@ -7,7 +7,7 @@
 - **SQLite** — the supported development and deployment database. See [Database Architecture](architecture/DATABASE.md) for PostgreSQL limitations.
 - **Git**
 
-The `v0.1.0` installers accept system Node major `>=18` with npm and may skip portable Node 22 on an incompatible version. The current Windows developer helper also probes major 18; install a compatible version yourself.
+Use a compatible Node version before running a developer helper or installer; the major-version probe is not a dependency check.
 
 ## Quick Start (Automated)
 
@@ -116,7 +116,7 @@ Run these scripts with the backend virtual environment active. Install
 | `scripts/typecheck` | `pyright` | Python type checking |
 | `scripts/test` | `python -m pytest` | Run Python test suite |
 | `scripts/build` | `docker build` + `npm run build` | Build the backend Docker image and frontend assets |
-| `scripts/release` | `./scripts/release v0.1.0` | Build artifacts, optionally push a Docker image, then create and push an annotated Git tag; see [Versioning](VERSIONING.md) |
+| `scripts/release` | `./scripts/release v0.1.1` | Build artifacts, optionally push a Docker image, then create and push an annotated Git tag; see [Versioning](VERSIONING.md) |
 | `scripts/check` | `scripts/lint`, `scripts/typecheck`, `scripts/test` | Local backend check; not the full set of CI gates |
 
 ### Script Conventions
@@ -125,7 +125,7 @@ Run these scripts with the backend virtual environment active. Install
 - All are executable (`chmod +x`)
 - Follow `set -euo pipefail`
 
-See the [Testing Guide](testing.md#quality-gates) for the six repository gate
+See the [Testing Guide](testing.md#quality-gates) for the repository gate
 scripts and platform test/build commands.
 
 ## Frontend Commands

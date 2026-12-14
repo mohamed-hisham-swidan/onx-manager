@@ -10,9 +10,11 @@ The server manager abstracts Minecraft runtime management behind the `ServerProv
 
 | Provider Class | Status | Target Environment | Process Isolation Model |
 |---|---|---|---|
-| **`DockerProvider`** | **Active local runtime** | Docker daemon | Hardened containers (`--cap-drop=ALL`, non-root `--user`, `--pids-limit=2048`), bridge networking, native and DooD deployments. |
+| **`DockerProvider`** | **Active local runtime** | Docker daemon | Hardened containers (`--cap-drop=ALL`, `no-new-privileges`, non-root `--user`, `--pids-limit=2048`), bridge networking, native and DooD deployments. |
 
 > **Docker-Only Runtime:** Legacy host-process providers (`LocalLinuxProvider` / tmux and `LocalWindowsProvider`) were removed; existing local servers migrate via Docker migration tooling (`backend/app/modules/server/application/services/docker_migration.py`).
+
+The game process runs with a non-root UID/GID and a data-only bind at `/data`. Main companion publications use the registered port on both sides, with the specified protocol. Changing these bindings requires container recreation on start or restart. A non-main runtime uses its own port set, not a copy of main’s registered UDP bindings. [UDP remapping](../roadmap/v0.1.2.md#bedrock-and-voice-chat) is planned.
 
 ---
 

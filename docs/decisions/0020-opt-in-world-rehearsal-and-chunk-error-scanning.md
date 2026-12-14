@@ -32,4 +32,4 @@ Running it on every branch boot would create four problems:
 
 [ADR-0015: Upgrade Health Checks and Portable Sandboxes](0015-upgrade-health-gate-and-portable-sandboxes.md) and [ADR-0010: Simple and Advanced Server Modes](0010-simple-vs-advanced-mode.md).
 
-Restore and backup proof are a separate scheduled decision in [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).
+Restore and backup proof are a separate decision in [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).

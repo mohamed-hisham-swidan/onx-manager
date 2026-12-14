@@ -40,7 +40,7 @@ The inline script in `frontend/index.html` runs first: it applies mode, skin and
 
 All six skins ship in dark and light (12 base palettes) with `--bg-canvas` and `--bg-surface` aliases. `contrast.test.ts` checks specific base text, border and primary-action pairs, not end-to-end contrast.
 
-**D09 target, not shipped:** test elevation, selection, focus, disabled and pending states, action hover/press, and overlay scrims in both modes of every skin and with accent overrides. Light cards and elevated surfaces currently share white; several overlays use literal black scrims. Establish the semantic hierarchy and test effective component contrast and reflow at 320 CSS px and browser zoom before decorative tuning.
+Check elevation, selection, focus, disabled and pending states, action hover/press and scrims in both modes of every skin, including accent overrides. Test contrast on the rendered surface rather than inferring it from a palette name.
 
 1. **`Graphite` (`graphite`, Default)**:
    - Deep carbon canvas, navy-carbon surfaces, and cobalt accents.

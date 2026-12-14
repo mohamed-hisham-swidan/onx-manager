@@ -1,15 +1,15 @@
 # Getting Started
 
-The install commands below use the `v0.1.0` release. For changes in the current development branch, see the [unreleased changelog](../CHANGELOG.md#unreleased).
+Use a source checkout or extracted source archive for **v0.1.1**. Run the commands below from its root. Check `backend/pyproject.toml` for the application version; do not assume the default branch matches a release. See the [release notes](roadmap/v0.1.1.md).
 
 ## Prerequisites
 
-- **Docker** — Docker Engine on Linux or Docker Desktop with WSL 2 and Linux containers on Windows. See [Deployment](DEPLOYMENT.md) for DooD and macOS validation limits.
+- **Docker** — Docker Engine on Linux or Docker Desktop on macOS or Windows (WSL 2, Linux containers). Simple Mode is cross-platform. Git-backed Advanced Mode requires a POSIX backend. See [Deployment](DEPLOYMENT.md) for platform and DooD limits.
 - **Python 3.12** — provisioned by the native installers via `uv`.
 - **Node.js** — use Node 22.13+ within 22.x (or Node 20.19+ within 20.x); see [development prerequisites](DEVELOPMENT.md#prerequisites).
-- **Git** — needed for the clone commands below and for Advanced Mode; the Windows ZIP installer does not require it.
+- **Git** — required for Advanced Mode. A source archive suffices for a Simple Mode install.
 
-The current checkout's installers check for system Node major 20+ with npm and can provision portable Node 22. The `v0.1.0` tag checks only major 18+ with npm before skipping provisioning; install a compatible Node version first.
+The installers can provision portable Node 22. If npm and Node 20+ are already available, check the exact version first: a major-version check alone does not establish compatibility.
 
 ### Windows Docker Desktop
 
@@ -26,8 +26,6 @@ The installers provision dependencies, build the frontend, and migrate the datab
 **Linux (Bash):**
 
 ```bash
-git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
-cd onx-manager
 ./install.sh
 # Or select a profile explicitly, e.g. ./install.sh --mode=vps --yes
 ```
@@ -37,9 +35,6 @@ Bare `./install.sh` prompts for the deployment profile (default: `vps`). With `-
 **Windows (PowerShell; Local Mode by default):**
 
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip" -OutFile "onx-manager.zip"
-Expand-Archive -Path "onx-manager.zip" -DestinationPath "."
-cd onx-manager-0.1.0
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
@@ -51,7 +46,7 @@ On current builds, the native installers update progress on one line in an inter
 
 ### Option 2: Docker Compose with DooD
 
-Compose builds the panel from source; `v0.1.0` does not publish a prebuilt panel image. The base Compose file alone cannot start Minecraft servers. Start from the tagged clone or extracted ZIP above.
+Compose builds the panel from this source tree. The base Compose file alone cannot start Minecraft servers.
 
 > [!CAUTION]
 > The DooD override mounts `/var/run/docker.sock`, giving the backend container root-equivalent access to the host. Prefer the native installer unless you explicitly need a containerized panel.
@@ -81,13 +76,13 @@ New-Item -ItemType Directory -Force -Path backend/data/servers | Out-Null
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
 ```
 
-Open the frontend publish (port `80` by default). In the current checkout the API port is private; the historical `v0.1.0` tag still has a raw API mapping. See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks, `backend` logs and the diagnostic override.
+Open the frontend publish (port `80` by default). The raw backend API is private. See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks, logs and the diagnostic override.
 
 ### Option 3: Desktop App
 
-Use the Linux `.AppImage` or Windows `.exe` from the [release](https://github.com/mohamed-hisham-swidan/onx-manager/releases/tag/v0.1.0). On macOS, use the source path or an optional unsigned build. **Remote VPS** needs the protected panel's root URL. **Local Panel** needs a native install; the current launcher's **Copy Command** includes `--mode=local` on Linux.
+Use the [desktop build instructions](../desktop/README.md) for your checkout. Linux uses an AppImage and Windows an `.exe`. macOS has a source path, not a guaranteed signed release. **Remote VPS** needs the protected panel’s root URL. **Local Panel** needs a native install.
 
-In the current desktop launcher, **Start Local Panel automatically** is on by default and remembers your choice. **Stop** cancels startup or stops the Local Panel from the launcher, so you can switch to **Remote VPS**. See [Desktop App](../desktop/README.md) for commands and packaging.
+In the current desktop launcher, **Start Local Panel automatically** is on by default and remembers your choice. Closing the window or switching to **Remote VPS** keeps the Local Panel running in the background; use **Stop Panel** on the launcher or **Stop Local Panel and Quit** in the system tray to shut it down explicitly. See [Desktop App](../desktop/README.md) for commands and packaging.
 
 ---
 
@@ -110,6 +105,12 @@ Use the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix)
 ![Modrinth plugin and mod install](assets/media/demo-modrinth-install.gif)
 
 4. Start the server, open its live console, or configure Playit.gg or Cloudflare Tunnel under **Network & Exposure**.
+
+### Things to Know in `v0.1.1`
+
+- **Docker-only runtime:** Every managed Minecraft server runs in a hardened Docker container.
+- **Platform scope:** Simple Mode runs on Linux, Windows, and macOS; Git-backed Advanced Mode, Change Version, and Modpack installs require a POSIX backend.
+- **Networking & backups:** Non-loopback browser sign-in requires HTTPS. Companion ports bind 1:1 on the host; full GeyserMC (NetherNet) and Simple Voice Chat support is planned for [v0.1.2](roadmap/v0.1.2.md). External plugin SQL databases are outside backup scope. See [v0.1.1 known limitations](roadmap/v0.1.1.md#things-to-know--known-limitations) for the complete list.
 
 ---
 
