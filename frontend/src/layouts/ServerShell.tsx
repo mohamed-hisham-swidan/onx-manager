@@ -1289,14 +1289,16 @@ export function ServerShell() {
 
           <ServerBranchContext.Provider value={branchContextValue}>
             <UpgradePinnedBanner key={effectiveServerId} serverId={effectiveServerId} />
-            {(currentSection === "Console" ||
-              currentSection === "Plugins" ||
-              currentSection === "Mods") &&
-              serverMode === "advanced" &&
-              !isNonMainBranch && (
+            {serverMode === "advanced" &&
+              (isNonMainBranch || currentSection === "Console" || currentSection === "Plugins" || currentSection === "Mods") && (
                 <LiveSyncBanner
+                  key={selectedBranch}
                   serverId={effectiveServerId}
-                  serverRunning={isRunning}
+                  serverRunning={isRunning || (isNonMainBranch && isStarting)}
+                  branchHead={branches.find((branch) => branch.name === selectedBranch)?.head_commit_id}
+                  activeCommit={branchRuntime?.active_commit_sha}
+                  onRestart={canPowerServer ? () => void requestPower("restart") : undefined}
+                  restartDisabled={isTransitioning || isServerLocked || pendingPowerBusy}
                 />
               )}
 

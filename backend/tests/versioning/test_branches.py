@@ -3433,6 +3433,7 @@ class TestBranchVersionControlAndProtectionApi:
 
 class _TrackBFakeDockerRunner:
     def __init__(self) -> None:
+        self.container_spec = ""
         self.calls: list[list[str]] = []
         self.running = True
         self.logs = (
@@ -3444,6 +3445,8 @@ class _TrackBFakeDockerRunner:
         if not args:
             return 0, ""
         if args[0] == "inspect":
+            if self.container_spec and "-f" in args and "CpusetCpus" in args[2]:
+                return 0, self.container_spec
             if "-f" in args:
                 return 0, "true" if self.running else "false"
             return 0, json.dumps([{"State": {"ExitCode": 0, "OOMKilled": False}}])
@@ -3549,6 +3552,200 @@ async def trackb_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 @POSIX_ONLY
 class TestTrackBBranchIsolation:
+    @pytest.mark.asyncio
+    async def test_running_settings_restart_uses_commit_and_preserves_world(
+        self, trackb_env: Any
+    ) -> None:
+        api = trackb_env
+        branch = f"{api.versioning}/branches/feat-a"
+        settings = f"/api/v1/servers/{api.server_id}?branch=feat-a"
+
+        async def start() -> dict[str, Any]:
+            result = await api.client.post(
+                f"{branch}/run", json={"check_os_ports": False}, headers=api.header
+            )
+            assert result.status_code == 201, result.text
+            return result.json()
+
+        first = await start()
+        export = api.root / ".onx" / "branch-exports" / first["runtime_id"]
+        _write_file(export, "world/level.dat", b"player-progress")
+        before = (export / "server.properties").read_bytes()
+        response = await api.client.patch(
+            settings,
+            json={
+                "properties": {"motd": "NewBranch"},
+                "java_args": [],
+                "max_memory_mb": 3072,
+                "min_memory_mb": 1024,
+                "cpu_cores": 2,
+                "cpu_affinity": "0,1",
+            },
+            headers=api.header,
+        )
+        assert response.status_code == 200, response.text
+        info = GitBranchService(api.layout).get_branch(api.server_id, api.root, "feat-a")
+        assert info and info.worktree_locked and info.worktree_path
+        assert info.sha != first["commit_sha"]
+        assert (export / "server.properties").read_bytes() == before
+        dirty = info.worktree_path / "config/onx-runtime.json"
+        committed = dirty.read_bytes()
+        dirty.write_text('{"max_memory_mb": 6144, "cpu_cores": 4, "cpu_affinity": "3"}')
+        await api.client.post(f"{branch}/stop", json={}, headers=api.header)
+        second = await start()
+        assert second["runtime_id"] == first["runtime_id"]
+        assert second["commit_sha"] == info.sha
+        assert second["memory_max_mb"] == 3072
+        assert (export / "config/onx-runtime.json").read_bytes() == committed
+        assert "-Xmx3072M" in (export / "user_jvm_args.txt").read_text()
+        assert "motd=NewBranch" in (export / "server.properties").read_text()
+        create = next(args for args in reversed(api.runner.calls) if args[0] == "create")
+        assert create[create.index("--memory") + 1] == "3584m"
+        assert float(create[create.index("--cpus") + 1]) == 2
+        assert create[create.index("--cpuset-cpus") + 1] == "0,1"
+
+        dirty.write_bytes(committed)
+        clear = await api.client.patch(settings, json={"cpu_affinity": ""}, headers=api.header)
+        assert clear.status_code == 200, clear.text
+        await api.client.post(f"{branch}/stop", json={}, headers=api.header)
+        api.runner.calls.clear()
+        api.runner.container_spec = f"|{3584 * 1024**2}|2000000000|0,1"
+        third = await start()
+        assert third["runtime_id"] == first["runtime_id"]
+        recreated = next(args for args in api.runner.calls if args[0] == "create")
+        assert "--cpuset-cpus" not in recreated
+        assert (export / "world/level.dat").read_bytes() == b"player-progress"
+
+    @pytest.mark.asyncio
+    async def test_running_catalog_edit_serializes_with_manual_commit(
+        self, trackb_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import hashlib
+
+        from app.modules.plugin.application import branch_plugins
+        from app.modules.plugin.infrastructure.providers.base import PluginFile, PluginVersionInfo
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
+
+        api = trackb_env
+        plugins = f"/api/v1/servers/{api.server_id}/plugins"
+        start = await api.client.post(
+            f"{api.versioning}/branches/feat-a/run",
+            json={"check_os_ports": False},
+            headers=api.header,
+        )
+        assert start.status_code == 201
+        export = api.root / ".onx" / "branch-exports" / start.json()["runtime_id"]
+        jar = _make_jar_bytes("Example", "1.0")
+        version = PluginVersionInfo(
+            project_id="example", version_id="release", name="Example", version_number="1.0",
+            loaders=["paper"], game_versions=["1.20.4"], date_published="2025-01-01T00:00:00Z",
+            files=[PluginFile(
+                url="https://cdn.modrinth.com/data/example/release/Example.jar",
+                filename="Example.jar", size_bytes=len(jar), primary=True,
+                sha512=hashlib.sha512(jar).hexdigest(), sha1=hashlib.sha1(jar).hexdigest(),
+            )],
+        )
+        downloading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def download(*_args, **_kwargs):
+            downloading.set()
+            await release.wait()
+            return jar
+
+        provider = SimpleNamespace(
+            name="modrinth", get_version=AsyncMock(return_value=version), download=download,
+        )
+        monkeypatch.setattr(branch_plugins, "build_plugin_catalog_provider", lambda: provider)
+        waiting = asyncio.Event()
+        acquire = RepoLeaseManager._acquire_flock_async
+
+        async def signal_wait(self, server_id, deadline):
+            waiting.set()
+            return await acquire(self, server_id, deadline)
+
+        install_task = asyncio.create_task(api.client.post(
+            f"{plugins}/marketplace/install?branch=feat-a",
+            json={"project_id": "example", "version_id": "release"},
+            headers=api.header,
+        ))
+        try:
+            await asyncio.wait_for(downloading.wait(), timeout=5)
+            monkeypatch.setattr(RepoLeaseManager, "_acquire_flock_async", signal_wait)
+            commit = asyncio.create_task(api.client.post(
+                f"{api.versioning}/commits",
+                json={"branch_name": "feat-a", "message": "Install Example"},
+                headers=api.header,
+            ))
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            assert not commit.done()
+        finally:
+            release.set()
+            install = await install_task
+        assert install.status_code == 201, install.text
+        assert (await commit).status_code == 201
+        assert not (export / "plugins/Example.jar").exists()
+        toggle = await api.client.post(
+            f"{plugins}/toggle?branch=feat-a",
+            json={"plugin_id": install.json()["plugin_id"], "enabled": False},
+            headers=api.header,
+        )
+        assert toggle.status_code == 200 and not toggle.json()["enabled"]
+        delete = await api.client.delete(
+            f"{plugins}/{toggle.json()['plugin_id']}?branch=feat-a", headers=api.header
+        )
+        assert delete.status_code == 204
+        assert not (export / "plugins/Example.jar").exists()
+        upload = await api.client.post(
+            f"{plugins}/upload?branch=feat-a",
+            files={"file": ("Example.jar", jar, "application/java-archive")},
+            headers=api.header,
+        )
+        assert upload.status_code == 201, upload.text
+        assert not (export / "plugins/Example.jar").exists()
+
+    @pytest.mark.asyncio
+    async def test_committed_override_and_lockfile_helpers_guard_missing_repo_and_bad_sha(
+        self, trackb_env: Any, tmp_path: Path
+    ) -> None:
+        from app.modules.plugin.application.branch_plugins import resolve_branch_lockfile
+        from app.modules.server.application.branch_settings import (
+            load_committed_runtime_overrides,
+        )
+
+        api = trackb_env
+        missing_repo = tmp_path / "no-such-repo"
+        assert load_committed_runtime_overrides(missing_repo, "deadbeef") == {}
+        assert load_committed_runtime_overrides(
+            api.layout.repo_dir(api.server_id), "HEAD~1"
+        ) == {}
+        assert (
+            resolve_branch_lockfile(
+                "missing-srv",
+                tmp_path,
+                "feat-a",
+                layout=api.layout,
+                commit_sha="deadbeef",
+            )
+            is None
+        )
+        assert (
+            resolve_branch_lockfile(
+                api.server_id,
+                api.root,
+                "feat-a",
+                layout=api.layout,
+                commit_sha="HEAD~1",
+            )
+            is None
+        )
+        bad = await api.client.post(
+            f"{api.versioning}/branches/feat-a/run",
+            json={"check_os_ports": False, "commit_sha": "HEAD~1"},
+            headers=api.header,
+        )
+        assert bad.status_code == 422, bad.text
+
     @pytest.mark.asyncio
     async def test_b1_persistent_stop_destroy_and_branch_console_routing(
         self, trackb_env: Any
@@ -3674,7 +3871,12 @@ class TestTrackBBranchIsolation:
             )
         ).json() == []
 
-        # Start branch -> jar exported; stop -> disable -> resume -> active jar pruned to .disabled
+        installed = await api.client.post(
+            f"{api.versioning}/commits",
+            json={"branch_name": "feat-a", "message": "Install BranchSpark"},
+            headers=api.header,
+        )
+        assert installed.status_code == 201
         st1 = await api.client.post(
             f"{api.versioning}/branches/feat-a/run",
             json={"check_os_ports": False},
@@ -3684,7 +3886,6 @@ class TestTrackBBranchIsolation:
         exp_dir = api.root / ".onx" / "branch-exports" / st1.json()["runtime_id"]
         assert (exp_dir / "plugins" / "BranchSpark-1.2.3.jar").is_file()
 
-        await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
         assert (
             await api.client.post(
                 f"/api/v1/servers/{api.server_id}/plugins/{pid}/disable?branch=feat-a",
@@ -3700,6 +3901,14 @@ class TestTrackBBranchIsolation:
             feat_items[0]["status"] == "disabled" and feat_items[0]["is_disabled_on_disk"] is True
         )
 
+        assert (exp_dir / "plugins" / "BranchSpark-1.2.3.jar").is_file()
+        disabled = await api.client.post(
+            f"{api.versioning}/commits",
+            json={"branch_name": "feat-a", "message": "Disable BranchSpark"},
+            headers=api.header,
+        )
+        assert disabled.status_code == 201
+        await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
         st2 = await api.client.post(
             f"{api.versioning}/branches/feat-a/run",
             json={"check_os_ports": False},
@@ -3711,11 +3920,6 @@ class TestTrackBBranchIsolation:
 
         # Merge disabled plugin into main when main had active jar -> active jar pruned on main!
         await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
-        await api.client.post(
-            f"{api.versioning}/commits",
-            json={"branch_name": "feat-a", "message": "Disable BranchSpark"},
-            headers=api.header,
-        )
         (api.root / "plugins" / "BranchSpark-1.2.3.jar").write_bytes(jar)
         mg = await api.client.post(
             f"{api.versioning}/commits/merge",

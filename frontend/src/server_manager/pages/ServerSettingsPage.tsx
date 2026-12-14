@@ -39,6 +39,7 @@ import {
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 
 export function ServerSettingsPage() {
   const { serverId } = useParams<{ serverId: string }>();
@@ -57,6 +58,7 @@ export function ServerSettingsPage() {
   const updateServer = useUpdateServer();
   const deleteServer = useDeleteServer();
   const permissions = useFleetPermissions();
+  const { isServerLocked } = useServerActiveOperation(serverId);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
 
@@ -91,12 +93,11 @@ export function ServerSettingsPage() {
     ? mainBranchRecord.is_protected === true
     : branchCtx?.isMainProtected === true;
   const branchRuntimeStatus = branchRuntimeQuery.data?.runtime_status;
-  const isWorktreeLocked = Boolean(
-    isWorkingBranch &&
-      (activeBranchRecord?.worktree_locked ||
-        branchRuntimeStatus === "running" ||
-        branchRuntimeStatus === "starting"),
-  );
+  const branchRunning = isWorkingBranch &&
+    (branchRuntimeStatus === "running" || branchRuntimeStatus === "starting");
+  const isWorktreeLocked = branchRunning || Boolean(isWorkingBranch && activeBranchRecord?.worktree_locked);
+  const branchReadOnly = isWorkingBranch &&
+    (activeBranchRecord?.is_protected || activeBranchRecord?.status === "archived");
 
   const [searchParams, setSearchParams] = useSearchParams();
   const validTabIds = new Set<ServerSettingsTabId>([
@@ -229,7 +230,7 @@ export function ServerSettingsPage() {
   const canWrite = permissions.canWrite(effectiveServerId);
   const canDelete = permissions.canDelete;
   const canManageVersioning = permissions.canManageVersioning ?? canWrite;
-  const formDisabled = !canWrite || isWorktreeLocked;
+  const formDisabled = !canWrite || isServerLocked || branchReadOnly;
 
   const clampedPreview = clampDraftsIntoState(form, rawDrafts, hostBudget);
   const validationErrors = validateServerForm(clampedPreview, hostBudget);
@@ -385,17 +386,13 @@ export function ServerSettingsPage() {
           "Settings queued",
           "Changes queued to pending settings branch. Restart server to apply.",
         );
-      } else if (isMainBranch) {
+      } else if (isMainBranch || isWorkingBranch) {
         toast(
           "success",
           "Branch updated",
-          `Settings committed to branch "${activeBranch}".`,
-        );
-      } else if (isWorkingBranch) {
-        toast(
-          "success",
-          "Branch updated",
-          `Settings committed to branch "${activeBranch}".`,
+          branchRunning
+            ? `Saved to branch "${activeBranch}". Restart the branch container to apply.`
+            : `Settings committed to branch "${activeBranch}".`,
         );
       } else {
         toast(
@@ -441,21 +438,7 @@ export function ServerSettingsPage() {
         </div>
       )}
 
-      {isWorktreeLocked && (
-        <div
-          data-testid="worktree-locked-banner"
-          role="status"
-          className="notice-warning flex items-center gap-2 font-medium"
-        >
-          <Icon name="lock" size={14} className="shrink-0" />
-          <span>
-            Branch test container is running. Stop it to edit branch settings.
-          </span>
-        </div>
-      )}
-
       {(!gitBacked || isMainBranch) &&
-        !isWorktreeLocked &&
         server.status === "running" && (
           <div
             data-testid="running-advisory-strip"

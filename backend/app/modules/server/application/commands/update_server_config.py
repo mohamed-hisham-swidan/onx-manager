@@ -9,6 +9,7 @@ from app.core.allowlist import CLASS_D_PANEL_KEYS
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, InvalidValueError, ValidationError
+from app.core.host_state import resolve_host_state_layout
 from app.core.idempotency import IdempotencyKey
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.server.application.branch_settings import save_branch_scoped_settings
@@ -24,6 +25,7 @@ from app.modules.server.domain.value_objects import (
 )
 from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.shared.value_objects import ServerId
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.infrastructure.port_allocator import (
     _collect_reserved_ports,
     async_get_live_docker_published_ports,
@@ -130,7 +132,7 @@ class UpdateServerConfigHandler(CommandHandler[UpdateServerConfigCommand]):
         server_id = ServerId(command.server_id)
         branch_result: dict[str, Any] = {}
 
-        async with UnitOfWork(self._event_bus) as uow:
+        async with contextlib.AsyncExitStack() as leases, UnitOfWork(self._event_bus) as uow:
             repo: ServerRepository = SQLServerRepository(uow.session)
             server = await repo.get(server_id)
 
@@ -216,7 +218,15 @@ class UpdateServerConfigHandler(CommandHandler[UpdateServerConfigCommand]):
                     or command.java_args is not None
                 )
                 if has_branch_scoped_changes:
+                    # Keep the lease through projection commit, including SQLite writer release.
+                    layout = resolve_host_state_layout()
+                    await leases.enter_async_context(
+                        RepoLeaseManager(locks_dir=layout.locks).acquire(
+                            command.server_id, holder="settings-save"
+                        )
+                    )
                     branch_result = await save_branch_scoped_settings(
+                        layout=layout,
                         session=uow.session,
                         server=server,
                         branch_name=effective_branch,

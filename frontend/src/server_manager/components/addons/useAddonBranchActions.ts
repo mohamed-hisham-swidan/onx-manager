@@ -69,6 +69,9 @@ export function useAddonBranchActions({
       });
       queryClient.invalidateQueries({ queryKey: queryKeys.versioning.commits(serverId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, activeBranch!) });
+      if (activeBranch && activeBranch !== "main") {
+        queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(serverId, activeBranch) });
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
       toast("success", "Changes committed", `Committed ${kindLabel} changes to "${activeBranch}".`);
     },

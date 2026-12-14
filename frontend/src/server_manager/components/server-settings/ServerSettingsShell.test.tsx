@@ -537,7 +537,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     expect(screen.getByLabelText("Game Port")).toBeDisabled();
   });
 
-  it("gates locked worktrees and forwards ?branch= in Edit server.properties link on working branches", async () => {
+  it("saves settings on a running branch and keeps the file link branch-scoped", async () => {
     mockApi.getServerBranches.mockResolvedValue([
       {
         id: "br-1",
@@ -564,8 +564,17 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
       branchCtx: { branch: "feat-x", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     });
 
-    expect(await screen.findByTestId("worktree-locked-banner")).toBeInTheDocument();
-    expect(screen.getByLabelText("MOTD")).toBeDisabled();
+    await waitFor(() => expect(mockApi.getBranchRuntime).toHaveBeenCalledWith("srv-1", "feat-x"));
+    expect(screen.queryByTestId("worktree-locked-banner")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("MOTD")).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("MOTD"), { target: { value: "Testing" } });
+    fireEvent.click(within(screen.getByTestId("sticky-server-save-bar")).getByRole("button", {
+      name: "Commit to feat-x",
+    }));
+    await waitFor(() => expect(mockToast).toHaveBeenCalledWith(
+      "success", "Branch updated", 'Saved to branch "feat-x". Restart the branch container to apply.',
+    ));
+    expect(mockUpdateMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ branch: "feat-x" }));
     expect(screen.getByTestId("edit-server-properties-link")).toHaveAttribute(
       "href",
       "/servers/srv-1/files?file=server.properties&branch=feat-x",

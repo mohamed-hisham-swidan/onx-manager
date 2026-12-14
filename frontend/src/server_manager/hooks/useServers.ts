@@ -170,6 +170,10 @@ export function useUpdateServer() {
       }
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId, branch) });
+      if (branch && branch !== "main") {
+        qc.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(serverId, branch) });
+        qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      }
       qc.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
       qc.invalidateQueries({ queryKey: queryKeys.versioning.commits(serverId) });
     },

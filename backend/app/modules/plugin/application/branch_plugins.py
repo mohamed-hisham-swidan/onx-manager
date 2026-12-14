@@ -20,6 +20,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,6 @@ from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
     BranchProtectedError,
-    BranchRuntimeActiveError,
     ConflictError,
     CorruptedDownloadError,
     DownloadError,
@@ -71,6 +71,7 @@ from app.modules.plugin.infrastructure.providers import build_plugin_catalog_pro
 from app.modules.plugin.infrastructure.providers.base import PluginFile
 from app.modules.server.domain.aggregate import Server
 from app.modules.versioning.application.lockfile_service import LockfileService
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.domain.lockfile import (
     EnvServer,
     LoaderRef,
@@ -191,6 +192,15 @@ def resolve_branch_lockfile(
 ) -> LockfileV21 | None:
     """Resolve the authoritative lockfile for ``branch_name`` (worktree -> Git ref -> host)."""
     eff_layout = layout or resolve_host_state_layout()
+    if commit_sha:
+        repo_dir = eff_layout.repo_dir(server_id)
+        repo_git = repo_dir / "repo.git"
+        if not repo_git.is_dir() or not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit_sha):
+            return None
+        runner = GitRunner(repo_path=repo_git, config_path=repo_dir / "gitconfig")
+        result = runner.run("show", f"{commit_sha}:{LOCKFILE_RELPATH}", check=False)
+        return parse_lockfile(result.stdout.encode("utf-8")) if result.returncode == 0 else None
+
     branch_svc = GitBranchService(eff_layout)
     git_info = None
     with contextlib.suppress(Exception):
@@ -202,19 +212,9 @@ def resolve_branch_lockfile(
             if raw_bytes is not None:
                 return parse_lockfile(raw_bytes)
 
-    ref_candidates = [commit_sha, f"refs/heads/{branch_name}"]
-    for ref in ref_candidates:
-        if not ref:
-            continue
-        with contextlib.suppress(Exception):
-            repo_dir = eff_layout.repo_dir(server_id)
-            runner = GitRunner(
-                repo_path=repo_dir / "repo.git",
-                config_path=repo_dir / "gitconfig",
-            )
-            res = runner.run("show", f"{ref}:{LOCKFILE_RELPATH}", check=False)
-            if res.returncode == 0 and res.stdout:
-                return parse_lockfile(res.stdout.encode("utf-8"))
+    head = _read_head_lockfile(eff_layout, server_id, branch_name)
+    if head is not None:
+        return head
 
     # Fail closed for non-main branches instead of silently leaking host
     # main lockfile when the target branch lockfile is explicitly missing.
@@ -382,22 +382,17 @@ def _resolve_worktree_and_lockfile(
     if git_info is None:
         raise NotFoundError(f"Branch '{branch_name}' not found on server '{server.id}'")
 
-    if require_writable:
-        if branch_name == MAIN_BRANCH:
-            from app.modules.versioning.infrastructure.git_commit_identity import (
-                branch_blocks_direct_commit_sync,
+    if require_writable and branch_name == MAIN_BRANCH:
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            branch_blocks_direct_commit_sync,
+        )
+
+        if branch_blocks_direct_commit_sync(str(server.id), branch_name):
+            raise BranchProtectedError(
+                "Branch 'main' is protected in Advanced Mode. Switch to or create a working "
+                "branch to install, toggle, or remove plugins."
             )
 
-            if branch_blocks_direct_commit_sync(str(server.id), branch_name):
-                raise BranchProtectedError(
-                    "Branch 'main' is protected in Advanced Mode. Switch to or create a working "
-                    "branch to install, toggle, or remove plugins."
-                )
-        if git_info.worktree_locked:
-            raise BranchRuntimeActiveError(
-                f"Cannot modify plugins while branch '{branch_name}' runtime is active "
-                f"({git_info.worktree_lock_reason or 'locked'}). Stop the branch container first."
-            )
 
     worktree = git_info.worktree_path
     if worktree is None or not worktree.is_dir():
@@ -661,6 +656,34 @@ def list_branch_plugins(
     return results, has_uncommitted
 
 
+def _branch_mutation(operation):
+    @wraps(operation)
+    async def run(*, server: Server, branch_name: str, layout=None, **kwargs):
+        from sqlalchemy import select
+
+        from app.core.persistence.db import database
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        layout = layout or resolve_host_state_layout()
+        async with RepoLeaseManager(locks_dir=layout.locks).acquire(
+            str(server.id), holder=operation.__name__
+        ):
+            if branch_name != MAIN_BRANCH:
+                async with database.session_factory() as session:
+                    row = await session.scalar(
+                        select(ServerBranchModel).where(
+                            ServerBranchModel.server_id == str(server.id),
+                            ServerBranchModel.name == branch_name,
+                        )
+                    )
+                    if row and (row.status == "archived" or row.is_protected):
+                        raise BranchProtectedError(f"Branch '{branch_name}' is read-only")
+            return await operation(server=server, branch_name=branch_name, layout=layout, **kwargs)
+
+    return run
+
+
+@_branch_mutation
 async def install_branch_modrinth_plugin(
     *,
     server: Server,
@@ -1008,6 +1031,7 @@ async def install_branch_modrinth_plugin(
     }
 
 
+@_branch_mutation
 async def upload_branch_addon(
     *,
     server: Server,
@@ -1090,6 +1114,7 @@ async def upload_branch_addon(
     }
 
 
+@_branch_mutation
 async def remove_branch_plugin(
     *,
     server: Server,
@@ -1152,6 +1177,7 @@ async def remove_branch_plugin(
         )
 
 
+@_branch_mutation
 async def toggle_branch_plugin(
     *,
     server: Server,

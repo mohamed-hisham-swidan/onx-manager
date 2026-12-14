@@ -15,9 +15,15 @@ import { ConflictResolutionModal } from "./ConflictResolutionModal";
 export interface LiveSyncBannerProps {
   serverId: string;
   serverRunning?: boolean;
+  branchHead?: string | null;
+  activeCommit?: string | null;
+  onRestart?: () => void;
+  restartDisabled?: boolean;
 }
 
-export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBannerProps) {
+export function LiveSyncBanner({
+  serverId, serverRunning = false, branchHead, activeCommit, onRestart, restartDisabled,
+}: LiveSyncBannerProps) {
   const branchCtx = useServerBranchContext();
   const { canVersioning } = useAuthPermissions();
   const queryClient = useQueryClient();
@@ -58,6 +64,22 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
     mainHeadSha,
     liveCommitSha,
   );
+
+  if (!isMainView && isAdvanced && serverRunning && branchHead && activeCommit && branchHead !== activeCommit) {
+    return (
+      <div role="status" data-testid="live-sync-banner"
+        className="flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface-muted px-4 py-2 text-sm text-text-primary">
+        <span className="truncate">Changes on <strong>{branchCtx.branch}</strong> aren&apos;t active yet — restart to apply.</span>
+        {onRestart && (
+          <button type="button" data-testid="live-sync-restart-btn" disabled={restartDisabled}
+            onClick={onRestart}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold hover:bg-surface-hover disabled:opacity-50">
+            <Icon name="restart" size={14} /> Restart
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (!enabled || (!conflictOpen && (!syncState || syncState === "current"))) {
     return null;

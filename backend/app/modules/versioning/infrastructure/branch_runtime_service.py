@@ -14,7 +14,7 @@ import shutil
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -1156,6 +1156,8 @@ class BranchStartRequest:
     plugin_port_names: tuple[str, ...] = ()
     requested_memory_mb: int | None = None
     requested_memory_min_mb: int | None = None
+    default_memory_mb: int | None = None
+    default_cpu_cores: int | None = None
     requested_cpu_cores: int | None = None
     cpu_affinity: str = ""
     max_concurrent_branch_runs: int | None = None
@@ -1689,6 +1691,14 @@ class BranchRuntimeService:
             async with self.session_factory() as _s:
                 await ensure_versioning_allowed(request.server_id, session=_s)
 
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
+
+        async with RepoLeaseManager(locks_dir=self.layout.locks).acquire(
+            request.server_id, holder="branch-export"
+        ):
+            return await self._start_from_revision(request)
+
+    async def _start_from_revision(self, request: BranchStartRequest) -> BranchStartResult:
         git_branch = await asyncio.to_thread(
             self.branch_service.get_branch,
             request.server_id,
@@ -1699,18 +1709,18 @@ class BranchRuntimeService:
             raise NotFoundError(f"Branch '{request.branch_name}' not found")
         commit_sha = request.commit_sha or git_branch.sha
 
-        rt_overrides: dict[str, Any] = {}
-        if git_branch.worktree_path and git_branch.worktree_path.is_dir():
-            from app.modules.server.application.branch_settings import (
-                load_branch_runtime_overrides,
-            )
+        from app.modules.server.application.branch_settings import load_committed_runtime_overrides
 
-            rt_overrides = load_branch_runtime_overrides(git_branch.worktree_path)
+        if request.commit_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit_sha):
+            raise ValidationError("Invalid commit SHA", field="commit_sha")
+        rt_overrides = await asyncio.to_thread(
+            load_committed_runtime_overrides, self.layout.repo_dir(request.server_id), commit_sha
+        )
 
         effective_req_memory_max = (
             request.requested_memory_mb
             if request.requested_memory_mb is not None
-            else rt_overrides.get("max_memory_mb")
+            else rt_overrides.get("max_memory_mb", request.default_memory_mb)
         )
         effective_req_memory_min = (
             rt_overrides.get("min_memory_mb")
@@ -1720,7 +1730,7 @@ class BranchRuntimeService:
         effective_req_cpu_cores = (
             request.requested_cpu_cores
             if request.requested_cpu_cores is not None
-            else rt_overrides.get("cpu_cores")
+            else rt_overrides.get("cpu_cores", request.default_cpu_cores)
         )
         effective_cpu_affinity = (
             rt_overrides.get("cpu_affinity")
@@ -1844,7 +1854,11 @@ class BranchRuntimeService:
                 and not stale_export
             ):
                 return await self._resume_stopped_runtime(
-                    request=request,
+                    request=replace(
+                        request,
+                        requested_memory_mb=effective_req_memory_max,
+                        requested_cpu_cores=effective_req_cpu_cores,
+                    ),
                     runtime=existing_stopped_rt,
                     commit_sha=commit_sha,
                     export_root=existing_export,
@@ -2197,10 +2211,11 @@ class BranchRuntimeService:
         await self._reconcile_stale_active_runtimes(
             request.server_id, request.server_root
         )
-        port_set = request.port_set
-        if port_set is None and getattr(runtime, "port_set_json", None):
+        previous_ports = None
+        if getattr(runtime, "port_set_json", None):
             with contextlib.suppress(Exception):
-                port_set = HostPortSet.from_dict(runtime.port_set_json)
+                previous_ports = HostPortSet.from_dict(runtime.port_set_json)
+        port_set = request.port_set or previous_ports
         if port_set is None:
             raise ValidationError("Stopped runtime missing port set", field="port_set")
 
@@ -2225,8 +2240,8 @@ class BranchRuntimeService:
             server_type=getattr(getattr(lockfile, "loader", None), "id", None)
             or request.server_type,
             runtime_id=runtime_id,
-            requested_memory_mb=request.requested_memory_mb or overrides.get("max_memory_mb"),
-            requested_cpu_cores=request.requested_cpu_cores or overrides.get("cpu_cores"),
+            requested_memory_mb=request.requested_memory_mb,
+            requested_cpu_cores=request.requested_cpu_cores,
             max_concurrent_branch_runs=request.max_concurrent_branch_runs,
             port_set=port_set,
             check_os_ports=request.check_os_ports,
@@ -2357,7 +2372,9 @@ class BranchRuntimeService:
                     self.clean_export_service.refresh_branch, refresh, previous_commit
                 )
 
-            needs_recreate = port_conflict or jvm_args_changed
+            needs_recreate = port_conflict or jvm_args_changed or (
+                previous_ports is not None and previous_ports != port_set
+            )
             if not needs_recreate:
                 with contextlib.suppress(Exception):
                     rc_ins, out_ins = await self.docker_runner(
@@ -2380,8 +2397,8 @@ class BranchRuntimeService:
                             if (
                                 (cur_img and cur_img != target_image)
                                 or (cur_mem > 0 and cur_mem != exp_mem)
-                                or (cur_nano > 0 and cur_nano != exp_nano)
-                                or (eff_aff and cur_aff != str(eff_aff))
+                                or cur_nano != exp_nano
+                                or cur_aff != str(eff_aff or "")
                             ):
                                 needs_recreate = True
 

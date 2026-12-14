@@ -3145,40 +3145,7 @@ async def start_branch_run(
     else:
         port_set = None
 
-    from app.core.host_state import resolve_host_state_layout
-    from app.modules.server.application.branch_settings import load_branch_runtime_overrides
-    from app.modules.versioning.infrastructure.git_branches import GitBranchService
 
-    rt_overrides: dict[str, Any] = {}
-    if server.root_path:
-        with contextlib.suppress(Exception):
-            git_br = GitBranchService(resolve_host_state_layout()).get_branch(
-                server_id, Path(server.root_path), name
-            )
-            if git_br is not None and git_br.worktree_path and git_br.worktree_path.is_dir():
-                rt_overrides = load_branch_runtime_overrides(git_br.worktree_path)
-
-    eff_max_mem = (
-        req_body.requested_memory_mb
-        if req_body.requested_memory_mb is not None
-        else rt_overrides.get("max_memory_mb", server.memory_max_mb)
-    )
-    eff_min_mem = rt_overrides.get("min_memory_mb", server.memory_min_mb)
-    eff_cpu_cores = (
-        req_body.requested_cpu_cores
-        if req_body.requested_cpu_cores is not None
-        else rt_overrides.get("cpu_cores", server.cpu_cores or None)
-    )
-    eff_cpu_affinity = (
-        str(rt_overrides["cpu_affinity"])
-        if "cpu_affinity" in rt_overrides
-        else (server.cpu_affinity or "")
-    )
-    eff_jvm_args = (
-        str(rt_overrides["java_args"])
-        if "java_args" in rt_overrides
-        else (server.java_args or "")
-    )
 
     request = BranchStartRequest(
         server_id=server_id,
@@ -3194,12 +3161,14 @@ async def start_branch_run(
         port_set=port_set,
         include_query=req_body.include_query,
         plugin_port_names=tuple(req_body.plugin_port_names),
-        requested_memory_mb=eff_max_mem,
-        requested_memory_min_mb=eff_min_mem,
-        requested_cpu_cores=eff_cpu_cores,
-        cpu_affinity=eff_cpu_affinity,
+        requested_memory_mb=req_body.requested_memory_mb,
+        requested_memory_min_mb=server.memory_min_mb,
+        requested_cpu_cores=req_body.requested_cpu_cores,
+        default_memory_mb=server.memory_max_mb,
+        default_cpu_cores=server.cpu_cores or None,
+        cpu_affinity=server.cpu_affinity or "",
         max_concurrent_branch_runs=server.max_concurrent_branch_runs,
-        jvm_args=eff_jvm_args,
+        jvm_args=server.java_args or "",
         startup_jar=server.startup_jar or "server.jar",
         check_os_ports=req_body.check_os_ports,
     )

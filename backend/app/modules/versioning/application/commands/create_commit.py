@@ -64,10 +64,12 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
         *,
         out_events: list[DomainEvent] | None = None,
     ) -> CommandResult:
+        from app.core.host_state import resolve_host_state_layout
         from app.core.persistence.db import database
         from app.modules.activity.infrastructure.repository import SQLActivityRepository
         from app.modules.server.infrastructure.repository import SQLServerRepository
         from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
         from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
 
         events: list[DomainEvent] = []
@@ -84,7 +86,12 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
             max_retries = 3
             for attempt in range(max_retries):
                 try:
-                    async with database.session_factory() as session:
+                    async with (
+                        RepoLeaseManager(locks_dir=resolve_host_state_layout().locks).acquire(
+                            command.server_id, holder="create-commit"
+                        ),
+                        database.session_factory() as session,
+                    ):
                         await ensure_versioning_allowed(command.server_id, session=session)
                         server_repo = self._server_repo or SQLServerRepository(session)
                         versioning_repo = self._versioning_repo or SQLVersioningRepository(session)

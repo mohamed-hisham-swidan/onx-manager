@@ -31,7 +31,7 @@ from sqlalchemy import select
 from app.core.allowlist import CLASS_D_PANEL_KEYS, open_safe_path_fd
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
-    BranchRuntimeActiveError,
+    BranchProtectedError,
     InvalidValueError,
     MergeConflictError,
     NotFoundError,
@@ -56,6 +56,7 @@ from app.modules.server.domain.value_objects import (
     ServerMode,
     ServerType,
 )
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.domain.events import (
     SettingsBranchAutoMergedOnRestartEvent,
     SettingsBranchCreatedEvent,
@@ -92,13 +93,26 @@ def load_branch_runtime_overrides(worktree: Path) -> dict[str, Any]:
     if not worktree.is_dir():
         return {}
     check_not_symlink_or_reparse(worktree)
-    rt_text = _read_worktree_text(worktree, _RUNTIME_SETTINGS_RELPATH)
+    text = _read_worktree_text(worktree, _RUNTIME_SETTINGS_RELPATH)
+    return _parse_runtime_overrides(text, worktree)
+
+
+def load_committed_runtime_overrides(repo_dir: Path, commit_sha: str) -> dict[str, Any]:
+    repo_git = repo_dir / "repo.git"
+    if not repo_git.is_dir() or not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit_sha):
+        return {}
+    runner = GitRunner(repo_path=repo_git, config_path=repo_dir / "gitconfig")
+    result = runner.run("show", f"{commit_sha}:{_RUNTIME_SETTINGS_RELPATH}", check=False)
+    return _parse_runtime_overrides(result.stdout, commit_sha) if result.returncode == 0 else {}
+
+
+def _parse_runtime_overrides(rt_text: str | None, source: Path | str) -> dict[str, Any]:
     if not rt_text:
         return {}
     try:
         raw_doc = json.loads(rt_text)
     except Exception as exc:
-        _logger.warning("Ignoring invalid %s in %s: %s", _RUNTIME_SETTINGS_RELPATH, worktree, exc)
+        _logger.warning("Ignoring invalid %s in %s: %s", _RUNTIME_SETTINGS_RELPATH, source, exc)
         return {}
     if not isinstance(raw_doc, dict):
         return {}
@@ -116,7 +130,7 @@ def load_branch_runtime_overrides(worktree: Path) -> dict[str, Any]:
             if raw_max is not None:
                 overrides["max_memory_mb"] = eff_max
         except (TypeError, ValueError) as exc:
-            _logger.warning("Ignoring invalid memory override in %s: %s", worktree, exc)
+            _logger.warning("Ignoring invalid memory override in %s: %s", source, exc)
 
     raw_cores = raw_doc.get("cpu_cores")
     raw_affinity = raw_doc.get("cpu_affinity")
@@ -130,7 +144,7 @@ def load_branch_runtime_overrides(worktree: Path) -> dict[str, Any]:
             if raw_affinity is not None:
                 overrides["cpu_affinity"] = eff_affinity
         except (TypeError, ValueError) as exc:
-            _logger.warning("Ignoring invalid CPU override in %s: %s", worktree, exc)
+            _logger.warning("Ignoring invalid CPU override in %s: %s", source, exc)
 
     raw_java_args = raw_doc.get("java_args")
     if isinstance(raw_java_args, str):
@@ -140,7 +154,7 @@ def load_branch_runtime_overrides(worktree: Path) -> dict[str, Any]:
             overrides["java_args"] = str(validated_args)
             overrides["java_args_list"] = validated_args.as_list()
         except (InvalidValueError, ValueError) as exc:
-            _logger.warning("Ignoring invalid java_args override in %s: %s", worktree, exc)
+            _logger.warning("Ignoring invalid java_args override in %s: %s", source, exc)
 
     return overrides
 
@@ -403,242 +417,251 @@ async def save_branch_scoped_settings(
     effective_branch = (branch_name or MAIN_BRANCH).strip() or MAIN_BRANCH
     branch_svc = GitBranchService(eff_layout)
 
-    # Validate requested branch exists
-    req_git = branch_svc.get_branch(str(server.id), server_root, effective_branch)
-    if req_git is None:
-        raise NotFoundError(f"Branch '{effective_branch}' not found on server '{server.id}'")
+    async with RepoLeaseManager(locks_dir=eff_layout.locks).acquire(
+        str(server.id), holder="settings-save"
+    ):
+        # Validate requested branch exists
+        req_git = branch_svc.get_branch(str(server.id), server_root, effective_branch)
+        if req_git is None:
+            raise NotFoundError(f"Branch '{effective_branch}' not found on server '{server.id}'")
 
-    # Validate runtime overrides via domain value objects BEFORE creating/mutating any branch.
-    has_runtime_updates = any(
-        val is not None
-        for val in (min_memory_mb, max_memory_mb, cpu_cores, cpu_affinity, java_args)
-    )
-    if min_memory_mb is not None or max_memory_mb is not None:
-        eff_min = int(min_memory_mb) if min_memory_mb is not None else server.memory.min_mb
-        eff_max = int(max_memory_mb) if max_memory_mb is not None else server.memory.max_mb
-        try:
-            MemoryAllocation(min_mb=eff_min, max_mb=eff_max)
-        except ValueError as exc:
-            raise ValidationError(str(exc), field="memory") from exc
-    if cpu_cores is not None or cpu_affinity is not None:
-        eff_cores = int(cpu_cores) if cpu_cores is not None else server.cpu.cores
-        eff_affinity = str(cpu_affinity) if cpu_affinity is not None else server.cpu.affinity
-        try:
-            CpuAllocation(cores=eff_cores, affinity=eff_affinity)
-        except ValueError as exc:
-            raise ValidationError(str(exc), field="cpu") from exc
-    validated_java_args: JavaArguments | None = None
-    if java_args is not None:
-        validated_java_args = JavaArguments(java_args)
-
-    # Filter out protected Class-D / secret properties upfront and skip empty main branches.
-    sanitized_props: dict[str, str] = {}
-    if properties:
-        for k, v in properties.items():
-            file_key = _PROP_KEY_MAP.get(k, k.replace("_", "-"))
-            if file_key in CLASS_D_PANEL_KEYS or is_secret_property_key(file_key):
-                continue
-            sanitized_props[file_key] = str(v).lower() if isinstance(v, bool) else str(v)
-
-    if not sanitized_props and not has_runtime_updates:
-        return {
-            "target_branch": effective_branch,
-            "commit_id": req_git.sha,
-            "pending_settings_branch": None,
-            "events": [],
-        }
-
-    events_to_emit: list[Any] = []
-    main_direct_allowed = False
-    if effective_branch == MAIN_BRANCH:
-        _main_res = await session.execute(
-            select(ServerBranchModel).where(
-                ServerBranchModel.server_id == str(server.id),
-                ServerBranchModel.name == MAIN_BRANCH,
-            )
+        # Validate runtime overrides via domain value objects BEFORE creating/mutating any branch.
+        has_runtime_updates = any(
+            val is not None
+            for val in (min_memory_mb, max_memory_mb, cpu_cores, cpu_affinity, java_args)
         )
-        _main_row = _main_res.scalars().first()
-        if _main_row is not None:
-            _main_policy = getattr(_main_row, "protection_policy", None)
-            _main_allow_direct = (
-                bool(_main_policy.get("allow_direct_commit", False))
-                if isinstance(_main_policy, dict)
-                else False
-            )
-            main_direct_allowed = not bool(getattr(_main_row, "is_protected", False)) or (
-                _main_allow_direct
-            )
-    if effective_branch == MAIN_BRANCH and not main_direct_allowed:
-        # Protected main: stage settings on a pending branch instead of
-        # mutating the main worktree or live directory directly.
-        pending_row = await get_active_pending_settings_branch(session, str(server.id))
-        target_branch: str | None = pending_row.name if pending_row is not None else None
-        target_git = (
-            branch_svc.get_branch(str(server.id), server_root, target_branch)
-            if target_branch is not None
-            else None
-        )
-        # If no pending branch exists yet, avoid creating one if nothing differs from main worktree.
-        if (target_branch is None or target_git is None or target_git.worktree_path is None) and (
-            req_git.worktree_path is not None and req_git.worktree_path.is_dir()
-        ):
-            main_wt = req_git.worktree_path
-            main_props_raw = _read_worktree_text(main_wt, "server.properties") or ""
-            main_props = _parse_properties_text(main_props_raw)
-            props_differ = any(main_props.get(fk) != fv for fk, fv in sanitized_props.items())
-            main_rt_text = _read_worktree_text(main_wt, _RUNTIME_SETTINGS_RELPATH)
-            main_rt: dict[str, Any] = {}
-            if main_rt_text:
-                with contextlib.suppress(Exception):
-                    parsed_rt = json.loads(main_rt_text)
-                    if isinstance(parsed_rt, dict):
-                        main_rt = parsed_rt
-            rt_differs = (
-                (
-                    min_memory_mb is not None
-                    and main_rt.get("min_memory_mb") != int(min_memory_mb)
-                )
-                or (
-                    max_memory_mb is not None
-                    and main_rt.get("max_memory_mb") != int(max_memory_mb)
-                )
-                or (cpu_cores is not None and main_rt.get("cpu_cores") != int(cpu_cores))
-                or (cpu_affinity is not None and main_rt.get("cpu_affinity") != str(cpu_affinity))
-                or (
-                    validated_java_args is not None
-                    and main_rt.get("java_args") != " ".join(validated_java_args.as_list())
+        if min_memory_mb is not None or max_memory_mb is not None:
+            eff_min = int(min_memory_mb) if min_memory_mb is not None else server.memory.min_mb
+            eff_max = int(max_memory_mb) if max_memory_mb is not None else server.memory.max_mb
+            try:
+                MemoryAllocation(min_mb=eff_min, max_mb=eff_max)
+            except ValueError as exc:
+                raise ValidationError(str(exc), field="memory") from exc
+        if cpu_cores is not None or cpu_affinity is not None:
+            eff_cores = int(cpu_cores) if cpu_cores is not None else server.cpu.cores
+            eff_affinity = str(cpu_affinity) if cpu_affinity is not None else server.cpu.affinity
+            try:
+                CpuAllocation(cores=eff_cores, affinity=eff_affinity)
+            except ValueError as exc:
+                raise ValidationError(str(exc), field="cpu") from exc
+        validated_java_args: JavaArguments | None = None
+        if java_args is not None:
+            validated_java_args = JavaArguments(java_args)
+
+        # Filter out protected Class-D / secret properties upfront and skip empty main branches.
+        sanitized_props: dict[str, str] = {}
+        if properties:
+            for k, v in properties.items():
+                file_key = _PROP_KEY_MAP.get(k, k.replace("_", "-"))
+                if file_key in CLASS_D_PANEL_KEYS or is_secret_property_key(file_key):
+                    continue
+                sanitized_props[file_key] = str(v).lower() if isinstance(v, bool) else str(v)
+
+        if not sanitized_props and not has_runtime_updates:
+            return {
+                "target_branch": effective_branch,
+                "commit_id": req_git.sha,
+                "pending_settings_branch": None,
+                "events": [],
+            }
+
+        events_to_emit: list[Any] = []
+        main_direct_allowed = False
+        if effective_branch == MAIN_BRANCH:
+            _main_res = await session.execute(
+                select(ServerBranchModel).where(
+                    ServerBranchModel.server_id == str(server.id),
+                    ServerBranchModel.name == MAIN_BRANCH,
                 )
             )
-            if not props_differ and not rt_differs:
-                return {
-                    "target_branch": MAIN_BRANCH,
-                    "commit_id": req_git.sha,
-                    "pending_settings_branch": _pending_branch_payload(pending_row),
-                    "events": [],
-                }
-
-        if target_branch is None or target_git is None or target_git.worktree_path is None:
-            import uuid
-
-            slug = re.sub(r"[^a-z0-9-]+", "-", server.name.lower()).strip("-")[:16] or "srv"
-            target_branch = f"settings/{slug}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
-            target_git = branch_svc.create_branch(
-                str(server.id), server_root, target_branch, start_point=MAIN_BRANCH
+            _main_row = _main_res.scalars().first()
+            if _main_row is not None:
+                _main_policy = getattr(_main_row, "protection_policy", None)
+                _main_allow_direct = (
+                    bool(_main_policy.get("allow_direct_commit", False))
+                    if isinstance(_main_policy, dict)
+                    else False
+                )
+                main_direct_allowed = not bool(getattr(_main_row, "is_protected", False)) or (
+                    _main_allow_direct
+                )
+        if effective_branch == MAIN_BRANCH and not main_direct_allowed:
+            # Protected main: stage settings on a pending branch instead of
+            # mutating the main worktree or live directory directly.
+            pending_row = await get_active_pending_settings_branch(session, str(server.id))
+            target_branch: str | None = pending_row.name if pending_row is not None else None
+            target_git = (
+                branch_svc.get_branch(str(server.id), server_root, target_branch)
+                if target_branch is not None
+                else None
             )
+            # Avoid creating a pending branch when nothing differs from main.
+            needs_branch = target_git is None or target_git.worktree_path is None
+            if needs_branch and req_git.worktree_path and req_git.worktree_path.is_dir():
+                main_wt = req_git.worktree_path
+                main_props_raw = _read_worktree_text(main_wt, "server.properties") or ""
+                main_props = _parse_properties_text(main_props_raw)
+                props_differ = any(main_props.get(fk) != fv for fk, fv in sanitized_props.items())
+                main_rt_text = _read_worktree_text(main_wt, _RUNTIME_SETTINGS_RELPATH)
+                main_rt: dict[str, Any] = {}
+                if main_rt_text:
+                    with contextlib.suppress(Exception):
+                        parsed_rt = json.loads(main_rt_text)
+                        if isinstance(parsed_rt, dict):
+                            main_rt = parsed_rt
+                rt_differs = (
+                    (
+                        min_memory_mb is not None
+                        and main_rt.get("min_memory_mb") != int(min_memory_mb)
+                    )
+                    or (
+                        max_memory_mb is not None
+                        and main_rt.get("max_memory_mb") != int(max_memory_mb)
+                    )
+                    or (cpu_cores is not None and main_rt.get("cpu_cores") != int(cpu_cores))
+                    or (
+                        cpu_affinity is not None and main_rt.get("cpu_affinity") != cpu_affinity
+                    )
+                    or (
+                        validated_java_args is not None
+                        and main_rt.get("java_args") != " ".join(validated_java_args.as_list())
+                    )
+                )
+                if not props_differ and not rt_differs:
+                    return {
+                        "target_branch": MAIN_BRANCH,
+                        "commit_id": req_git.sha,
+                        "pending_settings_branch": _pending_branch_payload(pending_row),
+                        "events": [],
+                    }
 
-            pending_row = ServerBranchModel(
-                id=uuid.uuid4().hex,
-                server_id=str(server.id),
-                name=target_branch,
-                head_commit_id=target_git.sha,
-                status="active",
-                is_protected=False,
-                pending_merge_on_restart=True,
-                pending_merge_status="pending",
-            )
-            session.add(pending_row)
-            await session.flush()
-            events_to_emit.append(
-                SettingsBranchCreatedEvent(
+            if target_branch is None or target_git is None or target_git.worktree_path is None:
+                import uuid
+
+                slug = re.sub(r"[^a-z0-9-]+", "-", server.name.lower()).strip("-")[:16] or "srv"
+                target_branch = f"settings/{slug}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+                target_git = branch_svc.create_branch(
+                    str(server.id), server_root, target_branch, start_point=MAIN_BRANCH
+                )
+
+                pending_row = ServerBranchModel(
+                    id=uuid.uuid4().hex,
                     server_id=str(server.id),
-                    branch_name=target_branch,
-                    source_branch=MAIN_BRANCH,
-                    commit_id=target_git.sha,
+                    name=target_branch,
+                    head_commit_id=target_git.sha,
+                    status="active",
+                    is_protected=False,
+                    pending_merge_on_restart=True,
+                    pending_merge_status="pending",
+                )
+                session.add(pending_row)
+                events_to_emit.append(
+                    SettingsBranchCreatedEvent(
+                        server_id=str(server.id),
+                        branch_name=target_branch,
+                        source_branch=MAIN_BRANCH,
+                        commit_id=target_git.sha,
+                    )
+                )
+            assert pending_row is not None
+        else:
+            target_branch = effective_branch
+            target_git = req_git
+            pending_row = None
+
+        row = None
+        if target_branch != MAIN_BRANCH and pending_row is None:
+            row = await session.scalar(
+                select(ServerBranchModel).where(
+                    ServerBranchModel.server_id == str(server.id),
+                    ServerBranchModel.name == target_branch,
                 )
             )
-        assert pending_row is not None
-    else:
-        target_branch = effective_branch
-        target_git = req_git
-        pending_row = None
+            if row and (row.status == "archived" or row.is_protected):
+                raise BranchProtectedError(f"Branch '{target_branch}' is read-only")
+        worktree = target_git.worktree_path
+        if worktree is None or not worktree.is_dir():
+            raise NotFoundError(f"Worktree for branch '{target_branch}' is missing")
+        check_not_symlink_or_reparse(worktree)
 
-    if target_git.worktree_locked:
-        raise BranchRuntimeActiveError(
-            f"Cannot update settings while branch '{target_branch}' container is running "
-            f"({target_git.worktree_lock_reason or 'locked'}). Stop the branch container first."
+        changed_keys: list[str] = []
+        if sanitized_props:
+            existing_props_text = _read_worktree_text(worktree, "server.properties") or ""
+            current_props = _parse_properties_text(existing_props_text)
+            # Strip any pre-existing Class-D panel keys as required by D-3/Allowlist
+            for dk in list(current_props.keys()):
+                if dk in CLASS_D_PANEL_KEYS or is_secret_property_key(dk):
+                    current_props.pop(dk, None)
+            for file_key, str_val in sanitized_props.items():
+                current_props[file_key] = str_val
+                changed_keys.append(file_key)
+
+            normalized_bytes = _normalize_server_properties(
+                _serialize_properties_dict(current_props).encode("utf-8")
+            )
+            atomic_write_private(worktree / "server.properties", normalized_bytes)
+
+        if has_runtime_updates:
+            existing_rt_text = _read_worktree_text(worktree, _RUNTIME_SETTINGS_RELPATH)
+            rt_doc: dict[str, Any] = {}
+            if existing_rt_text:
+                with contextlib.suppress(Exception):
+                    loaded = json.loads(existing_rt_text)
+                    if isinstance(loaded, dict):
+                        rt_doc = loaded
+            if min_memory_mb is not None:
+                rt_doc["min_memory_mb"] = int(min_memory_mb)
+                changed_keys.append("min_memory_mb")
+            if max_memory_mb is not None:
+                rt_doc["max_memory_mb"] = int(max_memory_mb)
+                changed_keys.append("max_memory_mb")
+            if cpu_cores is not None:
+                rt_doc["cpu_cores"] = int(cpu_cores)
+                changed_keys.append("cpu_cores")
+            if cpu_affinity is not None:
+                rt_doc["cpu_affinity"] = str(cpu_affinity)
+                changed_keys.append("cpu_affinity")
+            if validated_java_args is not None:
+                rt_doc["java_args"] = " ".join(validated_java_args.as_list())
+                changed_keys.append("java_args")
+            # Re-validate merged min/max memory & CPU consistency on disk document
+            merged_min = int(rt_doc.get("min_memory_mb", server.memory.min_mb))
+            merged_max = int(rt_doc.get("max_memory_mb", server.memory.max_mb))
+            try:
+                MemoryAllocation(min_mb=merged_min, max_mb=merged_max)
+            except ValueError as exc:
+                raise ValidationError(str(exc), field="memory") from exc
+            merged_cores = int(rt_doc.get("cpu_cores", server.cpu.cores))
+            merged_aff = str(rt_doc.get("cpu_affinity", server.cpu.affinity))
+            try:
+                CpuAllocation(cores=merged_cores, affinity=merged_aff)
+            except ValueError as exc:
+                raise ValidationError(str(exc), field="cpu") from exc
+            (worktree / "config").mkdir(parents=True, exist_ok=True)
+            atomic_write_private(
+                worktree / _RUNTIME_SETTINGS_RELPATH,
+                (json.dumps(rt_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+
+        commit_msg = (
+            f"chore(settings): stage main settings update on {target_branch}"
+            if effective_branch == MAIN_BRANCH and not main_direct_allowed
+            else f"chore(settings): update server settings on {target_branch}"
         )
-    worktree = target_git.worktree_path
-    if worktree is None or not worktree.is_dir():
-        raise NotFoundError(f"Worktree for branch '{target_branch}' is missing")
-    check_not_symlink_or_reparse(worktree)
-
-    changed_keys: list[str] = []
-    if sanitized_props:
-        existing_props_text = _read_worktree_text(worktree, "server.properties") or ""
-        current_props = _parse_properties_text(existing_props_text)
-        # Strip any pre-existing Class-D panel keys as required by D-3/Allowlist
-        for dk in list(current_props.keys()):
-            if dk in CLASS_D_PANEL_KEYS or is_secret_property_key(dk):
-                current_props.pop(dk, None)
-        for file_key, str_val in sanitized_props.items():
-            current_props[file_key] = str_val
-            changed_keys.append(file_key)
-
-        normalized_bytes = _normalize_server_properties(
-            _serialize_properties_dict(current_props).encode("utf-8")
+        save_svc = GitSaveCommitService(eff_layout)
+        save_res = save_svc.save(
+            str(server.id),
+            server_root,
+            target_branch,
+            commit_msg,
+            main_direct_commit_allowed=main_direct_allowed
+            if target_branch == MAIN_BRANCH
+            else None,
         )
-        atomic_write_private(worktree / "server.properties", normalized_bytes)
-
-    if has_runtime_updates:
-        existing_rt_text = _read_worktree_text(worktree, _RUNTIME_SETTINGS_RELPATH)
-        rt_doc: dict[str, Any] = {}
-        if existing_rt_text:
-            with contextlib.suppress(Exception):
-                loaded = json.loads(existing_rt_text)
-                if isinstance(loaded, dict):
-                    rt_doc = loaded
-        if min_memory_mb is not None:
-            rt_doc["min_memory_mb"] = int(min_memory_mb)
-            changed_keys.append("min_memory_mb")
-        if max_memory_mb is not None:
-            rt_doc["max_memory_mb"] = int(max_memory_mb)
-            changed_keys.append("max_memory_mb")
-        if cpu_cores is not None:
-            rt_doc["cpu_cores"] = int(cpu_cores)
-            changed_keys.append("cpu_cores")
-        if cpu_affinity is not None:
-            rt_doc["cpu_affinity"] = str(cpu_affinity)
-            changed_keys.append("cpu_affinity")
-        if validated_java_args is not None:
-            rt_doc["java_args"] = " ".join(validated_java_args.as_list())
-            changed_keys.append("java_args")
-        # Re-validate merged min/max memory & CPU consistency on disk document
-        merged_min = int(rt_doc.get("min_memory_mb", server.memory.min_mb))
-        merged_max = int(rt_doc.get("max_memory_mb", server.memory.max_mb))
-        try:
-            MemoryAllocation(min_mb=merged_min, max_mb=merged_max)
-        except ValueError as exc:
-            raise ValidationError(str(exc), field="memory") from exc
-        merged_cores = int(rt_doc.get("cpu_cores", server.cpu.cores))
-        merged_aff = str(rt_doc.get("cpu_affinity", server.cpu.affinity))
-        try:
-            CpuAllocation(cores=merged_cores, affinity=merged_aff)
-        except ValueError as exc:
-            raise ValidationError(str(exc), field="cpu") from exc
-        (worktree / "config").mkdir(parents=True, exist_ok=True)
-        atomic_write_private(
-            worktree / _RUNTIME_SETTINGS_RELPATH,
-            (json.dumps(rt_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        )
-
-    commit_msg = (
-        f"chore(settings): stage main settings update on {target_branch}"
-        if effective_branch == MAIN_BRANCH and not main_direct_allowed
-        else f"chore(settings): update server settings on {target_branch}"
-    )
-    save_svc = GitSaveCommitService(eff_layout)
-    save_res = save_svc.save(
-        str(server.id),
-        server_root,
-        target_branch,
-        commit_msg,
-        main_direct_commit_allowed=main_direct_allowed
-        if target_branch == MAIN_BRANCH
-        else None,
-    )
 
     projection_branch_id: str | None = None
     if pending_row is not None:
+        await session.flush()
         pending_row.head_commit_id = save_res.commit_id
         pending_row.pending_merge_status = "pending"
         pending_row.pending_merge_error = None
@@ -770,8 +793,6 @@ async def auto_merge_pending_settings_on_restart(
     from app.core.persistence.db import database
     from app.modules.server.infrastructure.repository import SQLServerRepository
     from app.modules.shared.value_objects import ServerId as _Sid
-    from app.modules.versioning.application.repo_lease import RepoLeaseManager
-
     eff_layout = layout or resolve_host_state_layout()
     applied: list[dict[str, Any]] = []
 

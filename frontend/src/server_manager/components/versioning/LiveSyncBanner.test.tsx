@@ -225,7 +225,34 @@ describe("LiveSyncBanner", () => {
     expect(screen.queryByTestId("live-sync-banner")).not.toBeInTheDocument();
   });
 
-  it("stays hidden on non-main branches", () => {
+  it("offers branch restart only for known unapplied commits on a running branch", async () => {
+    const client = new QueryClient();
+    const restart = vi.fn();
+    const banner = (branch: string, activeCommit: string | null, running = true) => (
+      <QueryClientProvider client={client}>
+        <ServerBranchContext.Provider value={{
+          selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch,
+          setBranch: vi.fn(), gitBacked: true, serverMode: "advanced",
+        }}>
+          <LiveSyncBanner serverId="srv-1" serverRunning={running} branchHead="new"
+            activeCommit={activeCommit} onRestart={restart} />
+        </ServerBranchContext.Provider>
+      </QueryClientProvider>
+    );
+    const view = render(banner("dev", "old"));
+    expect(screen.getByRole("status")).toHaveTextContent("Changes on dev");
+    await userEvent.click(screen.getByRole("button", { name: "Restart" }));
+    expect(restart).toHaveBeenCalledOnce();
+    expect(mockRestartServer).not.toHaveBeenCalled();
+    view.rerender(banner("dev", "new"));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.rerender(banner("other", null));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.rerender(banner("other", "old", false));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("does not show main sync state on non-main branches", () => {
     mockRefreshState.mockReturnValue({
       server_id: "srv-1",
       live_commit_sha: "oldsha123456",
