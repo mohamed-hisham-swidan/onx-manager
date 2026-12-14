@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import {
@@ -36,6 +37,18 @@ export function AddCompanionTargetModal({
   const [customPortStr, setCustomPortStr] = useState<string>(
     String(SERVICE_METADATA.bedrock.defaultPort)
   );
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [wasOpen, setWasOpen] = useState(isOpen);
+
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) {
+      setSelectedService("bedrock");
+      setPort(SERVICE_METADATA.bedrock.defaultPort);
+      setCustomPortStr(String(SERVICE_METADATA.bedrock.defaultPort));
+      setSubmitError(null);
+    }
+  }
 
   const firstInputRef = useRef<HTMLInputElement>(null);
 
@@ -45,12 +58,19 @@ export function AddCompanionTargetModal({
     const defPort = SERVICE_METADATA[service].defaultPort;
     setPort(defPort);
     setCustomPortStr(String(defPort));
+    setSubmitError(null);
   };
 
   const handlePortChange = (valStr: string) => {
     setCustomPortStr(valStr);
-    const parsed = parseInt(valStr, 10);
-    setPort(isNaN(parsed) ? 0 : parsed);
+    setSubmitError(null);
+    const trimmed = valStr.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setPort(0);
+      return;
+    }
+    const parsed = Number(trimmed);
+    setPort(Number.isSafeInteger(parsed) ? parsed : 0);
   };
 
   // Validation
@@ -60,18 +80,23 @@ export function AddCompanionTargetModal({
 
   const handleClose = () => {
     if (isSubmitting) return;
+    setSubmitError(null);
     onClose();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isValid || isSubmitting) return;
-
-    await onSubmit({
-      service_type: selectedService,
-      protocol: SERVICE_METADATA[selectedService].defaultProtocol,
-      local_port: port,
-    });
+    setSubmitError(null);
+    try {
+      await onSubmit({
+        service_type: selectedService,
+        protocol: SERVICE_METADATA[selectedService].defaultProtocol,
+        local_port: port,
+      });
+    } catch (err: unknown) {
+      setSubmitError(notice(err, "Check the service port and try again."));
+    }
   };
 
   return (
@@ -83,6 +108,7 @@ export function AddCompanionTargetModal({
       size="lg"
       closeOnBackdrop={false}
       closeOnEscape={!isSubmitting}
+      disableClose={isSubmitting}
       closeButtonAriaLabel="Close dialog"
       initialFocusRef={firstInputRef}
     >
@@ -181,6 +207,12 @@ export function AddCompanionTargetModal({
             </p>
           )}
         </div>
+
+        {submitError && (
+          <p role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+            {submitError}
+          </p>
+        )}
 
         {/* Actions */}
         <div className="flex justify-end gap-3 pt-3 border-t border-border-subtle">

@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import type { TargetResponse } from "@/types";
@@ -28,6 +29,19 @@ function validatePublicAddress(addr: string): { valid: boolean; error?: string }
       error: "Please enter a valid address in <host>:<port> or domain format (e.g. custom.ply.gg:12345).",
     };
   }
+  const [hostPart, portPart] = trimmed.split(":");
+  if (/^\d+(\.\d+){3}$/.test(hostPart)) {
+    const octets = hostPart.split(".").map(Number);
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return { valid: false, error: "IPv4 address octets must be between 0 and 255." };
+    }
+  }
+  if (portPart !== undefined) {
+    const portNum = Number(portPart);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { valid: false, error: "Port must be between 1 and 65535." };
+    }
+  }
   return { valid: true };
 }
 
@@ -39,12 +53,16 @@ export function EditPublicAddressModal({
   isSubmitting = false,
 }: EditPublicAddressModalProps) {
   const [address, setAddress] = useState(target?.public_address || "");
-  const [prevTargetId, setPrevTargetId] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [syncKey, setSyncKey] = useState<string | null>(null);
 
-  // Sync state during rendering when target changes (React 19 pattern)
-  if (target && target.id !== prevTargetId) {
-    setPrevTargetId(target.id);
-    setAddress(target.public_address || "");
+  const nextSyncKey = isOpen && target ? `${target.id}::${target.public_address ?? ""}` : null;
+  if (nextSyncKey !== syncKey) {
+    setSyncKey(nextSyncKey);
+    if (isOpen && target) {
+      setAddress(target.public_address || "");
+      setSubmitError(null);
+    }
   }
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -53,14 +71,19 @@ export function EditPublicAddressModal({
 
   const handleClose = () => {
     if (isSubmitting) return;
+    setSubmitError(null);
     onClose();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!validation.valid || isSubmitting) return;
-
-    await onSubmit(address.trim());
+    setSubmitError(null);
+    try {
+      await onSubmit(address.trim());
+    } catch (err: unknown) {
+      setSubmitError(notice(err, "Check the address and try again."));
+    }
   };
 
   if (!isOpen || !target) return null;
@@ -78,6 +101,7 @@ export function EditPublicAddressModal({
       size="md"
       closeOnBackdrop={false}
       closeOnEscape={!isSubmitting}
+      disableClose={isSubmitting}
       closeButtonAriaLabel="Close dialog"
       initialFocusRef={inputRef}
     >
@@ -115,6 +139,12 @@ export function EditPublicAddressModal({
             </p>
           )}
         </div>
+
+        {submitError && (
+          <p role="alert" className="notice-danger">
+            {submitError}
+          </p>
+        )}
 
         <div className="flex justify-end gap-3 pt-3 border-t border-border-subtle">
           <button

@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from app.core.settings_store import get_live_settings
 from app.modules.server.domain.aggregate import Server, ServerStatus
 from app.modules.server.domain.value_objects import ServerDeployment
 
@@ -19,14 +20,16 @@ _ICON_DATA_URL_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _read_server_icon_data_url(deployment: ServerDeployment | None) -> str | None:
-    """Safely read and base64-encode ``server-icon.png`` with mtime caching."""
     if deployment is None or not deployment.root_path:
         return None
     raw_dir = deployment.server_directory()
-    if not raw_dir:
-        return None
+    return read_server_icon_data_url(raw_dir) if raw_dir else None
+
+
+def read_server_icon_data_url(root: str | Path) -> str | None:
+    """Safely read and base64-encode ``server-icon.png`` with mtime caching."""
     try:
-        base_dir = Path(raw_dir).resolve()
+        base_dir = Path(root).resolve()
         icon_candidate = base_dir / "server-icon.png"
         if not icon_candidate.exists():
             return None
@@ -205,6 +208,9 @@ class ServerReadModel:
         self.provisioning_error = provisioning_error
         self.provisioning_retryable = provisioning_retryable
         self.startup_timeout_seconds = startup_timeout_seconds
+        self.effective_startup_timeout_seconds = (
+            startup_timeout_seconds or get_live_settings().server_startup_timeout_seconds
+        )
         self.branch_name = branch_name
         self.pending_settings_branch = pending_settings_branch
         self.max_memory_mb = max_memory_mb

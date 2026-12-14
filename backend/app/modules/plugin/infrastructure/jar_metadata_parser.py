@@ -6,7 +6,7 @@ import json
 import logging
 import struct
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -187,6 +187,108 @@ class ModMetadata:
     is_client_only: bool = False
     warning: str | None = None
     icon_data_url: str | None = None
+    required_java_version: int | None = None
+
+
+_CLASSFILE_MAGIC = b"\xca\xfe\xba\xbe"
+_MAX_CLASSFILES_TO_SCAN = 2048
+
+
+def inspect_jar_required_java_version(zf: zipfile.ZipFile) -> int | None:
+    """Return the highest base Java major version required by ``.class`` files in *zf*.
+
+    Multi-Release JAR (MR-JAR) entries under ``META-INF/versions/<N>/`` and
+    ``module-info.class`` / ``package-info.class`` descriptors are ignored so
+    valid MR-JARs targeting older base runtimes are never false-flagged.
+    """
+    max_java: int | None = None
+    scanned = 0
+    for info in zf.infolist():
+        if scanned >= _MAX_CLASSFILES_TO_SCAN:
+            break
+        if info.is_dir():
+            continue
+        norm = info.filename.replace("\\", "/")
+        lower = norm.lower()
+        if not lower.endswith(".class"):
+            continue
+        if lower.startswith("meta-inf/versions/") or "/meta-inf/versions/" in lower:
+            continue
+        basename = lower.rsplit("/", 1)[-1]
+        if basename in ("module-info.class", "package-info.class"):
+            continue
+        scanned += 1
+        try:
+            with zf.open(info, "r") as fh:
+                header = fh.read(8)
+        except Exception:
+            continue
+        if len(header) < 8 or header[:4] != _CLASSFILE_MAGIC:
+            continue
+        major = struct.unpack(">H", header[6:8])[0]
+        if major < 45:
+            continue
+        java_ver = major - 44
+        if max_java is None or java_ver > max_java:
+            max_java = java_ver
+    return max_java
+
+
+def detect_jar_required_java_version(
+    jar_source: str | Path | bytes | bytearray | BinaryIO,
+) -> int | None:
+    """Inspect a JAR archive and return its required base Java major version, or None."""
+    try:
+        zip_target = _validate_and_prepare_zip_source(jar_source)
+        with zipfile.ZipFile(zip_target, "r") as zf:
+            return inspect_jar_required_java_version(zf)
+    except Exception:
+        return None
+
+
+def resolve_effective_java_major(minecraft_version: str | None) -> int | None:
+    """Resolve the effective Temurin/container Java major version for *minecraft_version*.
+
+    Returns ``None`` when *minecraft_version* is blank or unparseable so unknown
+    custom version strings fail open rather than blocking legitimate installs.
+    """
+    raw = (minecraft_version or "").strip()
+    if not raw:
+        return None
+    try:
+        from app.modules.versioning.infrastructure.java_floor import (
+            map_java_major_to_temurin_tag,
+            resolve_java_floor_from_mc_version,
+        )
+
+        floor = resolve_java_floor_from_mc_version(raw)
+        return map_java_major_to_temurin_tag(floor)
+    except Exception:
+        return None
+
+
+def check_jar_java_compatibility(
+    required_java: int | None,
+    *,
+    minecraft_version: str | None = None,
+    runtime_java_major: int | None = None,
+) -> tuple[bool, int | None, str | None]:
+    """Compare an addon JAR's base Java bytecode version against the target server runtime.
+
+    Returns ``(is_compatible, target_java_major, mismatch_reason)``.
+    """
+    target_java = (
+        runtime_java_major
+        if runtime_java_major is not None
+        else resolve_effective_java_major(minecraft_version)
+    )
+    if required_java is None or target_java is None or required_java <= target_java:
+        return True, target_java, None
+    return (
+        False,
+        target_java,
+        f"Requires Java {required_java}, but this server runs Java {target_java}",
+    )
 
 
 _PLUGIN_SERVER_TYPES = frozenset({
@@ -332,24 +434,26 @@ def parse_jar_metadata(
         and preferred_server_type.strip().lower() in _PLUGIN_SERVER_TYPES
     )
 
+    detected_java: int | None = None
     try:
         with zipfile.ZipFile(zip_target, "r") as zf:
             namelist = zf.namelist()
             name_map = {name.lower(): name for name in namelist}
+            detected_java = inspect_jar_required_java_version(zf)
 
             if prefer_plugins:
                 plugin_meta = _probe_plugin_descriptors(zf, name_map, preferred_server_type)
                 if plugin_meta is not None:
-                    return plugin_meta
+                    return replace(plugin_meta, required_java_version=detected_java)
 
             mod_meta = _probe_mod_descriptors(zf, name_map, preferred_server_type)
             if mod_meta is not None:
-                return mod_meta
+                return replace(mod_meta, required_java_version=detected_java)
 
             if not prefer_plugins:
                 plugin_meta = _probe_plugin_descriptors(zf, name_map, preferred_server_type)
                 if plugin_meta is not None:
-                    return plugin_meta
+                    return replace(plugin_meta, required_java_version=detected_java)
 
             # 5. Fallback: META-INF/MANIFEST.MF
             if "meta-inf/manifest.mf" in name_map:
@@ -365,6 +469,7 @@ def parse_jar_metadata(
                             name=title,
                             version=ver,
                             loader=None,
+                            required_java_version=detected_java,
                         )
                 except Exception as e:
                     logger.debug("Failed to parse MANIFEST.MF: %s", e)
@@ -380,7 +485,7 @@ def parse_jar_metadata(
     if isinstance(jar_source, (str, Path)):
         fallback_name = Path(jar_source).stem
 
-    return ModMetadata(name=fallback_name)
+    return ModMetadata(name=fallback_name, required_java_version=detected_java)
 
 
 def parse_jar_version(jar_path: str) -> str | None:
@@ -620,18 +725,15 @@ def _parse_forge_toml_metadata(
                         continue
                     dependencies.append(str(dep["modId"]))
 
-    display_test = first_mod.get("displayTest")
     client_side_only = (
         data.get("clientSideOnly") is True or first_mod.get("clientSideOnly") is True
     )
     is_client_only = False
     warning = None
 
-    if (
-        client_side_only
-        or display_test == "NONE"
-        or (mod_id and mod_id.lower() in CLIENT_ONLY_MOD_IDS)
-    ):
+    # Do NOT classify displayTest == "NONE" as client-only; in Forge/NeoForge,
+    # displayTest="NONE" is standard for server-only mods and client-optional libraries.
+    if client_side_only or (mod_id and mod_id.lower() in CLIENT_ONLY_MOD_IDS):
         is_client_only = True
         warning = "Client-only mod detected — may fail or be ignored on dedicated server"
 
@@ -927,7 +1029,10 @@ def validate_addon_jar(
                     raise InvalidPluginJarError(
                         "Not a valid plugin JAR: invalid or incomplete velocity-plugin.json"
                     )
-                meta = _parse_velocity_metadata(parsed)
+                meta = replace(
+                    _parse_velocity_metadata(parsed),
+                    required_java_version=inspect_jar_required_java_version(zf),
+                )
                 if normalized_server_type and meta.loader:
                     from app.modules.plugin.application.services.version_selector import (
                         compatible_loaders_for_server,
@@ -963,7 +1068,10 @@ def validate_addon_jar(
                 if matched_plugin == "bungee.yml"
                 else "bukkit"
             )
-            meta = _parse_bukkit_metadata(parsed, loader)
+            meta = replace(
+                _parse_bukkit_metadata(parsed, loader),
+                required_java_version=inspect_jar_required_java_version(zf),
+            )
             if normalized_server_type and meta.loader:
                 from app.modules.plugin.application.services.version_selector import (
                     compatible_loaders_for_server,

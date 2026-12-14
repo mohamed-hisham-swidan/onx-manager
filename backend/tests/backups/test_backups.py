@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import importlib
 import io
@@ -65,11 +66,13 @@ from app.modules.backup.application.queries.list_backups import (
 )
 from app.modules.backup.application.restore_service import RestoreError
 from app.modules.backup.domain.aggregate import (
+    BackupAdmissionError,
     BackupJob,
     BackupPolicy,
     BackupStatus,
     BackupTier,
     BackupType,
+    VerifiedBackupArtifact,
 )
 from app.modules.backup.domain.events import (
     BackupCompletedEvent,
@@ -213,7 +216,9 @@ async def _seed_job(
         await session.commit()
 
 
-def _build_server(server_id: ServerId, server_dir: str, *, running: bool = False) -> Server:
+def _build_server(
+    server_id: ServerId, server_dir: str, *, running: bool = False, primary_world: str = "world"
+) -> Server:
     server = Server.create(
         server_id=server_id,
         name="backup-test-server",
@@ -228,6 +233,7 @@ def _build_server(server_id: ServerId, server_dir: str, *, running: bool = False
             root_path=server_dir,
             working_directory=".",
             startup_jar="server.jar",
+            primary_world=primary_world,
         ),
     )
     if running:
@@ -1847,11 +1853,271 @@ class TestBackupSagaAndStreaming:
             read_calls.clear()
             storage = MagicMock(write=AsyncMock())
             with patch("builtins.open", side_effect=tracked_open):
-                await orchestrator._upload(backup_id, storage, encryption)()
+                await orchestrator._upload(backup_id, storage)()
             assert len([s for s in read_calls if s == 64 * 1024]) >= 3
             assert storage.write.called
         finally:
             orchestrator._cleanup_temp_dir()
+
+
+class TestRequiredBackup:
+    async def _seed(
+        self, live: Path, *, primary_world: str = "world", running: bool = False
+    ) -> tuple[ServerId, BackupJobId]:
+        server_id, backup_id = ServerId(uuid.uuid4().hex), BackupJobId()
+        async with database.session_factory() as session:
+            await SQLServerRepository(session).save(
+                _build_server(server_id, str(live), primary_world=primary_world, running=running)
+            )
+            await session.commit()
+        await _seed_job(
+            str(backup_id), str(server_id), tier=BackupTier.TIER_1, pinned=True, completed=False
+        )
+        return server_id, backup_id
+
+    async def _get_job(self, backup_id: BackupJobId) -> BackupJob:
+        async with database.session_factory() as session:
+            return await SQLBackupRepository(session).get_job(backup_id)
+
+    async def test_required_backup_proves_custom_world_and_complete_scope(
+        self, tmp_path: Path
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        inventory = {
+            "custom/level.dat": "level",
+            "custom/region/r.0.0.mca": "region",
+            "custom_nether/DIM-1/r.0.0.mca": "nether",
+            "custom_the_end/DIM1/r.0.0.mca": "end",
+            "plugins/example/data.yml": "plugin",
+            "server.properties": "motd=required",
+        }
+        for name, contents in inventory.items():
+            _write_text(live, name, contents)
+        _write_text(live, "world/level.dat", "not the configured world")
+        server_id, backup_id = await self._seed(live, primary_world="custom", running=True)
+        storage = LocalStorage(str(tmp_path / "backups"))
+        encryption = BackupEncryption()
+        proof = await BackupSaga(SagaOrchestrator()).execute(
+            backup_id, server_id, storage, encryption, expected_live_dir=live
+        )
+
+        job = await self._get_job(backup_id)
+        assert job.status is BackupStatus.COMPLETED and job.pinned
+        path = f"{backup_id}.tar.gz.enc"
+        data = await storage.read(path)
+        assert isinstance(proof, VerifiedBackupArtifact)
+        assert proof == VerifiedBackupArtifact(len(data), hashlib.sha256(data).hexdigest(), path)
+        assert (job.size_bytes, job.checksum, job.storage_path) == (
+            proof.size_bytes, proof.checksum, proof.storage_path
+        )
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(encryption.decrypt(data)), mode="r:gz") as archive:
+            for member in archive:
+                if member.isfile():
+                    entry = archive.extractfile(member)
+                    assert entry is not None
+                    files[member.name] = entry.read().decode()
+        assert files == inventory
+
+    @pytest.mark.parametrize(
+        ("problem", "message"),
+        [("wrong_root", "expected live directory"), ("missing_world", "Primary world")],
+    )
+    async def test_required_backup_rejects_wrong_source(
+        self, tmp_path: Path, problem: str, message: str
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "server.properties", "motd=source")
+        expected = live
+        if problem == "wrong_root":
+            _write_text(live, "world/level.dat", "deployment world")
+            expected = tmp_path.resolve() / "other"
+            _write_text(expected, "world/level.dat", "expected world")
+        server_id, backup_id = await self._seed(live)
+        storage = LocalStorage(str(tmp_path / "backups"))
+
+        with pytest.raises(BackupAdmissionError, match=message):
+            await BackupSaga(SagaOrchestrator()).execute(
+                backup_id, server_id, storage, BackupEncryption(), expected_live_dir=expected
+            )
+
+        assert (await self._get_job(backup_id)).status is BackupStatus.FAILED
+        assert not await storage.exists(f"{backup_id}.tar.gz.enc")
+
+    async def test_required_backup_rejects_another_servers_pin(self, tmp_path: Path) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "world/level.dat", "world")
+        server_id, _ = await self._seed(live)
+        other_id, backup_id = await self._seed(tmp_path / "other")
+        storage = LocalStorage(str(tmp_path / "backups"))
+
+        with pytest.raises(BackupAdmissionError, match="matching pending"):
+            await BackupSaga(SagaOrchestrator()).execute(
+                backup_id, server_id, storage, BackupEncryption(), expected_live_dir=live
+            )
+
+        job = await self._get_job(backup_id)
+        assert job.server_id == other_id and job.pinned and job.status is BackupStatus.PENDING
+        assert not await storage.exists(f"{backup_id}.tar.gz.enc")
+
+    async def test_required_backup_does_not_replace_existing_publication(
+        self, tmp_path: Path
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "world/level.dat", "level")
+        server_id, backup_id = await self._seed(live)
+        storage = LocalStorage(str(tmp_path / "backups"))
+        path = f"{backup_id}.tar.gz.enc"
+        await storage.write(path, b"existing artifact")
+
+        with pytest.raises(BackupAdmissionError, match="artifact already exists"):
+            await BackupSaga(SagaOrchestrator()).execute(
+                backup_id, server_id, storage, BackupEncryption(), expected_live_dir=live
+            )
+
+        assert (await self._get_job(backup_id)).status is BackupStatus.FAILED
+        assert await storage.read(path) == b"existing artifact"
+
+    @pytest.mark.parametrize(
+        ("problem", "message"),
+        [
+            ("write_rejected", "publication failed"),
+            ("write_raised", "No space left"),
+            ("no_key", "Encryption is required"),
+            ("missing", "File not found"),
+            ("short", "size mismatch"),
+            ("corrupt", "checksum mismatch"),
+            ("generation", "generation changed"),
+        ],
+    )
+    async def test_required_backup_rejects_invalid_storage_or_generation(
+        self, tmp_path: Path, problem: str, message: str
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "world/level.dat", "level")
+        server_id, backup_id = await self._seed(live)
+
+        class FaultStorage(LocalStorage):
+            async def write(self, path: str, data: bytes) -> StorageResult:
+                result = await super().write(path, data)
+                if problem == "write_rejected":
+                    return StorageResult(path, len(data), result.checksum, success=False)
+                if problem == "write_raised":
+                    raise OSError(errno.ENOSPC, "No space left after publication")
+                if problem == "missing":
+                    await self.delete(path)
+                elif problem == "short":
+                    await super().write(path, data[:-1])
+                elif problem == "corrupt":
+                    await super().write(path, data[:-1] + bytes([data[-1] ^ 1]))
+                elif problem == "generation":
+                    live.rename(live.with_name("old"))
+                    _write_text(live, "world/level.dat", "level")
+                return result
+
+        storage = FaultStorage(str(tmp_path / "backups"))
+        encryption = None if problem == "no_key" else BackupEncryption()
+        with pytest.raises(BackupAdmissionError, match=message):
+            await BackupSaga(SagaOrchestrator()).execute(
+                backup_id, server_id, storage, encryption, expected_live_dir=live
+            )
+
+        assert (await self._get_job(backup_id)).status is BackupStatus.FAILED
+        assert not await storage.exists(f"{backup_id}.tar.gz.enc")
+
+    @pytest.mark.parametrize(
+        ("problem", "message"),
+        [
+            ("crypto", "not decryptable"),
+            ("incomplete", "inventory is incomplete"),
+            ("entry_size", "inventory mismatch"),
+            ("extra", "after backup archive inventory"),
+        ],
+    )
+    async def test_required_backup_rejects_invalid_archive_with_matching_ciphertext_digest(
+        self, tmp_path: Path, problem: str, message: str
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "world/level.dat", "level")
+        _write_text(live, "world/region/r.0.0.mca", "region")
+        server_id, backup_id = await self._seed(live)
+        storage = LocalStorage(str(tmp_path / "backups"))
+        saga = BackupSaga(SagaOrchestrator())
+
+        class FaultEncryption(BackupEncryption):
+            def encrypt(self, data: bytes, aad: bytes | None = None) -> bytes:
+                if problem == "crypto":
+                    return BackupEncryption().encrypt(data, aad)
+                return super().encrypt(data, aad)
+
+        write_tar = saga._write_tar
+
+        def change_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            if problem == "incomplete" and member.name == "world/region":
+                return None
+            if problem == "entry_size" and member.name == "world/level.dat":
+                member.size = 0
+            return member
+
+        def change_archive(tar_path: str, *_args: Any, **_kwargs: Any) -> None:
+            if problem == "crypto":
+                write_tar(tar_path, *_args, **_kwargs)
+                return
+            with tarfile.open(tar_path, "w:gz") as archive:
+                archive.add(live / "world", arcname="world", filter=change_member)
+                if problem == "extra":
+                    archive.add(live / "world/level.dat", arcname="outside.dat")
+
+        with (
+            patch.object(saga, "_write_tar", side_effect=change_archive),
+            pytest.raises(BackupAdmissionError, match=message),
+        ):
+            await saga.execute(
+                backup_id, server_id, storage, FaultEncryption(), expected_live_dir=live
+            )
+
+        assert (await self._get_job(backup_id)).status is BackupStatus.FAILED
+        assert not await storage.exists(f"{backup_id}.tar.gz.enc")
+
+    @pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+    async def test_required_backup_interrupted_during_readback(
+        self, tmp_path: Path, interrupt: str
+    ) -> None:
+        live = tmp_path.resolve() / "server"
+        _write_text(live, "world/level.dat", "level")
+        server_id, backup_id = await self._seed(live)
+        read_started = asyncio.Event()
+        deadline = asyncio.timeout(None)
+
+        class BlockingStorage(LocalStorage):
+            async def read(self, path: str) -> bytes:
+                read_started.set()
+                if interrupt == "deadline":
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Future()
+                return await super().read(path)
+
+        storage = BlockingStorage(str(tmp_path / "backups"))
+        capture = BackupSaga(SagaOrchestrator()).execute(
+            backup_id, server_id, storage, BackupEncryption(), expected_live_dir=live
+        )
+        if interrupt == "deadline":
+            with (
+                patch("app.services.backup_orchestrator.timeout", return_value=deadline),
+                pytest.raises(BackupAdmissionError, match="timed out"),
+            ):
+                await capture
+        else:
+            task = asyncio.create_task(capture)
+            try:
+                await asyncio.wait_for(read_started.wait(), timeout=5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert (await self._get_job(backup_id)).status is BackupStatus.FAILED_TIMEOUT
+        assert not await storage.exists(f"{backup_id}.tar.gz.enc")
 
 
 # ---------------------------------------------------------------------------
@@ -2131,6 +2397,42 @@ class TestBackupTaskAndBaselineHook:
         )
         assert act1 == "backup.started" and "Tier-1" in msg1
         assert act2 == "backup.completed" and "Tier-2" in msg2
+        # Tier-1 completions are Quick Snapshots; the ID is truncated to 8.
+        msg3, act3 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="12345678-rid",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+                tier="tier_1",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert act3 == "backup.completed"
+        assert msg3 == "Quick Snapshot completed (ID: 12345678)"
+        # Tier matching is case/whitespace-insensitive; the event default is
+        # tier_1, so an omitted tier also renders as a Quick Snapshot.
+        msg4, _act4 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="abcdef123456",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+                tier=" TIER_1 ",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert msg4 == "Quick Snapshot completed (ID: abcdef12)"
+        msg5, _act5 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="abcdef123456",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert msg5 == "Quick Snapshot completed (ID: abcdef12)"
 
 
 class TestPinnedBackupDeleteAndUnpinApi:
@@ -2220,3 +2522,62 @@ class TestPinnedBackupDeleteAndUnpinApi:
             with patch(patch_target, return_value=storage):
                 r4 = await client.delete("/api/v1/backups/pin-force?force=true", headers=admin_h)
             assert r4.status_code == 204 and not await storage.exists(p4)
+
+
+# --- Verify-backup responses never leak host paths ---
+
+
+class TestVerifyBackupPathSanitization:
+    async def test_missing_artifact_error_hides_absolute_storage_path(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        absolute_path = str(tmp_path / "secret-host-dir" / "missing.tar.gz.enc")
+        await _seed_job(
+            "vrf-abs-1",
+            "srv-abs",
+            storage_path=absolute_path,
+            size_bytes=5000,
+            checksum="sha256-abc",
+        )
+        with patch(
+            "app.modules.backup.application.commands.verify_backup.build_storage_backend",
+            return_value=_FakeStorage(),
+        ):
+            result = await VerifyBackupHandler(event_bus).handle(
+                VerifyBackupCommand(backup_id="vrf-abs-1")
+            )
+        assert result.success is True
+        assert result.data["valid"] is False
+        assert result.data["artifact_error"] == "Backup artifact is empty or missing"
+        assert str(tmp_path) not in result.data["artifact_error"]
+        assert "secret-host-dir" not in result.data["artifact_error"]
+
+    async def test_storage_exception_text_hides_absolute_paths(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        absolute_path = str(tmp_path / "secret-host-dir" / "missing.tar.gz.enc")
+
+        class _ExplodingStorage(_FakeStorage):
+            async def read(self, path: str) -> bytes:
+                raise RuntimeError(f"open failed for {path} under {tmp_path}")
+
+        await _seed_job(
+            "vrf-abs-2",
+            "srv-abs",
+            storage_path=absolute_path,
+            size_bytes=5000,
+            checksum="sha256-abc",
+        )
+        with patch(
+            "app.modules.backup.application.commands.verify_backup.build_storage_backend",
+            return_value=_ExplodingStorage(),
+        ):
+            result = await VerifyBackupHandler(event_bus).handle(
+                VerifyBackupCommand(backup_id="vrf-abs-2")
+            )
+        assert result.success is True
+        assert result.data["valid"] is False
+        assert result.data["artifact_error"] == "Backup artifact is missing or unreadable"
+        assert str(tmp_path) not in result.data["artifact_error"]
+        assert "secret-host-dir" not in result.data["artifact_error"]
+        assert "missing.tar.gz.enc" not in result.data["artifact_error"]

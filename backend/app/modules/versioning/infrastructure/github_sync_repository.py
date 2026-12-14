@@ -1,4 +1,4 @@
-"""Async SQLAlchemy persistence for P5 GitHub connections and webhook deliveries.
+"""Async SQLAlchemy persistence for GitHub connections and webhook deliveries.
 
 The repository owns no transaction policy: callers decide whether to commit or
 flush. :meth:`SQLGitHubSyncRepository.create_webhook_delivery` is the one

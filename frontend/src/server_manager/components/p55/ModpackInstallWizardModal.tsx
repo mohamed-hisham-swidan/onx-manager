@@ -1,20 +1,47 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { QueryClientContext } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
-import { SidePanel } from "@/components/ui/SidePanel";
+import { OperationStepper } from "@/operations/components/OperationStepper";
+import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
+import { TransferProgressBar } from "@/operations/components/TransferProgressBar";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { isOperationTerminalStatus, type OperationDetail, type OperationStep } from "@/operations/types";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
+import { invalidateServerMutationQueries } from "@/services/queryClient";
+import { listenForModpackArchiveProgress, type ModpackArchiveProgress } from "@/websocket/modpackArchiveProgress";
 import type {
   ManualDownloadBlockerItem,
   ModpackInspectResponse,
   ModpackInstallResponse,
+  ServerMode,
 } from "@/server_manager/types";
+import { AdvancedOptionsDisclosure } from "./AdvancedOptionsDisclosure";
+import { LifecycleWizardModal, type WizardStepDefinition } from "./LifecycleWizardModal";
+import {
+  ManualBlockerUploadList,
+  getManualBlockerKey,
+} from "./ManualBlockerUploadList";
+import { TargetContextBanner } from "./TargetContextBanner";
+import {
+  ModpackSourcePicker,
+  type ModpackSourceSelection,
+} from "./ModpackSourcePicker";
+
+export interface InitialModrinthModpackVersion {
+  projectId: string;
+  versionId: string;
+  title: string;
+  versionNumber?: string;
+  iconUrl?: string | null;
+}
+
+const DEFAULT_INSTALL_TIMEOUT_MINUTES = 45;
 
 export interface ModpackInstallWizardModalProps {
   serverId: string;
@@ -24,12 +51,49 @@ export interface ModpackInstallWizardModalProps {
   onInstalled?: (result: ModpackInstallResponse) => void;
   initialStagedPackId?: string | null;
   initialFormat?: "auto" | "mrpack" | "curseforge";
+  initialFile?: File | null;
+  initialModrinthVersion?: InitialModrinthModpackVersion | null;
+  serverStatus?: string | null;
+  serverMode?: ServerMode;
 }
 
 type ModpackFormat = "auto" | "mrpack" | "curseforge";
+type InspectFileTab = "mods" | "overrides" | "client" | "warnings";
+
+const MODPACK_WIZARD_STEPS: WizardStepDefinition[] = [
+  { step: 1, label: "Select" },
+  { step: 2, label: "Review" },
+  { step: 3, label: "Install" },
+  { step: 4, label: "Done" },
+];
+
+function buildDefaultStep(stepId: string, sequence: number): OperationStep {
+  return {
+    id: `seed-${stepId}`,
+    step_id: stepId,
+    sequence,
+    status: "PENDING",
+    progress: 0,
+    elapsed_ms: 0,
+    message_key: null,
+    safe_to_retry: true,
+    context: {},
+    started_at: null,
+    completed_at: null,
+  };
+}
+
+const DEFAULT_MODPACK_STEPS: OperationStep[] = [
+  buildDefaultStep("PREPARE_PLAN", 0),
+  buildDefaultStep("DOWNLOAD_MODS", 1),
+  buildDefaultStep("FILTER_AND_RESCUE", 2),
+  buildDefaultStep("PREPARE_LOADER", 3),
+  buildDefaultStep("APPLY_AND_COMMIT", 4),
+  buildDefaultStep("FINALIZE", 5),
+];
 
 function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "—";
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let value = bytes;
   let unit = 0;
@@ -40,64 +104,10 @@ function formatBytes(bytes: number | null | undefined): string {
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[unit]}`;
 }
 
-function blockerKey(blocker: ManualDownloadBlockerItem): string {
-  return `${blocker.path}|${blocker.file_id ?? "none"}`;
-}
-
-function detailText(detail: ApiError["detail"]): string | null {
-  if (!detail) return null;
-  if (typeof detail === "string") return detail;
-  if (Array.isArray(detail)) return detail.join("; ");
-  return JSON.stringify(detail);
-}
-
 function formatLabel(source: string): string {
   if (source === "modrinth") return "Modrinth (.mrpack)";
   if (source === "curseforge") return "CurseForge (.zip)";
   return source;
-}
-
-const MODPACK_STEP_MESSAGE_LABELS: Record<string, string> = {
-  "operations.steps.install_modpack": "Installing modpack files…",
-  "operations.steps.download_modpack": "Downloading modpack files…",
-  "operations.steps.prepare_loader": "Preparing server loader…",
-};
-
-function formatStepId(stepId: string): string {
-  return stepId
-    .split("_")
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-    .join(" ");
-}
-
-function formatModpackStepLabel(
-  step?: { step_id?: string | null; message_key?: string | null } | null,
-): string {
-  const rawKey = step?.message_key?.trim();
-  if (rawKey) {
-    const mapped = MODPACK_STEP_MESSAGE_LABELS[rawKey.toLowerCase()];
-    if (mapped) return mapped;
-    if (!/^[a-z0-9_]+(\.[a-z0-9_]+)+$/i.test(rawKey)) {
-      return rawKey;
-    }
-  }
-  if (step?.step_id?.trim()) {
-    return formatStepId(step.step_id.trim());
-  }
-  return "Installing modpack in background…";
-}
-
-function parseClientHeavyWarning(
-  warnings: string[] | undefined,
-): { skipped: number; total: number } | null {
-  for (const warning of warnings ?? []) {
-    const match = /^client_heavy_modpack_detected:(\d+)\/(\d+)$/.exec(warning);
-    if (match) {
-      return { skipped: Number(match[1]), total: Number(match[2]) };
-    }
-  }
-  return null;
 }
 
 const LOADER_DISPLAY_NAMES: Record<string, string> = {
@@ -110,12 +120,29 @@ const LOADER_DISPLAY_NAMES: Record<string, string> = {
   vanilla: "Vanilla",
 };
 
+function formatLoaderDisplayName(loader: string | null | undefined): string {
+  const norm = (loader ?? "").trim().toLowerCase();
+  return LOADER_DISPLAY_NAMES[norm] ?? (loader || "Unknown");
+}
+
 function formatRuntimeLabel(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return trimmed;
   const [loader, ...rest] = trimmed.split(/\s+/);
   const prettyLoader = LOADER_DISPLAY_NAMES[loader.toLowerCase()] ?? loader;
   return rest.length > 0 ? `${prettyLoader} ${rest.join(" ")}` : prettyLoader;
+}
+
+function parseClientHeavyWarning(
+  warnings: string[] | undefined,
+): { skipped: number; total: number } | null {
+  for (const warning of warnings ?? []) {
+    const match = /^client_heavy_modpack_detected:(\d+)\/(\d+)$/.exec(warning);
+    if (match) {
+      return { skipped: Number(match[1]), total: Number(match[2]) };
+    }
+  }
+  return null;
 }
 
 interface ModpackReplaceWarningInfo {
@@ -168,13 +195,101 @@ function parseReplaceModpackWarnings(
   return { existingTarget, versionChange, worldBackupRecommended };
 }
 
-function StepHeader({ step, title }: { step: number; title: string }) {
+function extractBytecodeWarnings(warnings: string[] | undefined): string[] {
+  return (warnings ?? []).filter((w) =>
+    /java|bytecode|class_version|unsupportedclassversion/i.test(w),
+  );
+}
+
+function extractDowngradeWarnings(warnings: string[] | undefined): string[] {
+  return (warnings ?? []).filter((w) => /downgrade/i.test(w));
+}
+
+function PackIcon({ url }: { url?: string | null }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const src = url && /^https:\/\/cdn\.modrinth\.com\//i.test(url) && failedUrl !== url ? url : null;
   return (
-    <div className="flex items-center gap-2">
-      <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent-primary text-[11px] font-bold text-accent-contrast-text">
-        {step}
-      </span>
-      <h3 className="text-sm font-bold text-text-primary">{title}</h3>
+    <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-surface-elevated text-text-muted">
+      {src ? (
+        <img src={src} alt="" referrerPolicy="no-referrer" className="size-full object-cover"
+          onError={() => setFailedUrl(src)} />
+      ) : <Icon name="mod" size={20} />}
+    </span>
+  );
+}
+
+function RemoteInspectionCard({ title, iconUrl, transfer, onCancel }: {
+  title: string;
+  iconUrl?: string | null;
+  transfer: ModpackArchiveProgress | null;
+  onCancel: () => void;
+}) {
+  const total = transfer?.bytesTotal ?? 0;
+  const known = total > 0;
+  const done = transfer?.bytesDone ?? 0;
+  const progress = known ? Math.min(1, done / total) : null;
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (known) return;
+    const started = performance.now();
+    const interval = window.setInterval(() => {
+      setElapsed(Math.floor((performance.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [known]);
+
+  return (
+    <div className="min-w-0 space-y-3 rounded-xl border border-border-subtle bg-surface-muted p-4">
+      <div className="flex items-center gap-3">
+        <PackIcon url={iconUrl} />
+        <p role="status" className="break-words font-semibold text-text-primary">
+          {progress === 1 ? `Inspecting ${title}…` : `Downloading & inspecting ${title}…`}
+        </p>
+      </div>
+      <TransferProgressBar label="Modpack archive download" progress={progress} />
+      {transfer?.status === "retrying" && (
+        <p
+          role="status"
+          data-testid="modpack-download-retrying"
+          className="text-xs text-status-warning"
+        >
+          Connection stalled — retrying (attempt {transfer.retryAttempt ?? 1}/
+          {transfer.maxRetries ?? 3})…
+        </p>
+      )}
+      {transfer?.status === "stalled" && (
+        <p
+          role="status"
+          data-testid="modpack-download-stalled"
+          className="text-xs text-status-warning"
+        >
+          Connection stalled — waiting to retry…
+        </p>
+      )}
+      {transfer &&
+        (transfer.status === undefined || transfer.status === "downloading") &&
+        done > 0 &&
+        progress !== 1 &&
+        transfer.speedBps === 0 && (
+          <p
+            role="status"
+            data-testid="modpack-download-slow"
+            className="text-xs text-status-warning"
+          >
+            Connection slow — waiting for data…
+          </p>
+        )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="font-mono text-sm tabular-nums text-text-muted">
+          {progress !== null
+            ? `${Math.round(progress * 100)}% · ${formatBytes(done)} / ${formatBytes(total)}`
+            : `${done > 0 ? `${formatBytes(done)} · ` : ""}Elapsed: ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`}
+          {transfer && transfer.speedBps > 0 && progress !== 1
+            ? ` · ${formatBytes(transfer.speedBps)}/s`
+            : ""}
+        </span>
+        <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>
+      </div>
     </div>
   );
 }
@@ -182,11 +297,15 @@ function StepHeader({ step, title }: { step: number; title: string }) {
 function InspectErrorCallout({
   error,
   onDismiss,
+  onRetry,
 }: {
   error: ApiError;
   onDismiss: () => void;
+  onRetry: () => void;
 }) {
-  const detail = detailText(error.detail);
+  const retry = (
+    <Button type="button" variant="secondary" size="sm" onClick={onRetry}>Retry</Button>
+  );
 
   if (error.status === 409 && error.code === "CURSEFORGE_API_KEY_MISSING") {
     return (
@@ -194,18 +313,21 @@ function InspectErrorCallout({
         <Banner
           variant="warning"
           title="CurseForge API key required"
-          description="CurseForge modpack inspection needs a panel CurseForge Eternal API key. Add one in Panel Settings, then retry the upload."
+          description="Add a CurseForge API key in Panel Settings, then upload this pack again."
+          className="min-w-0 break-words"
           action={
             <Link
               to="/settings?tab=integrations"
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover"
             >
               <Icon name="lock" size={13} />
-              Configure CurseForge API Key in Panel Settings
+              Configure CurseForge API Key
             </Link>
           }
           onDismiss={onDismiss}
-        />
+        >
+          <div className="mt-2">{retry}</div>
+        </Banner>
       </div>
     );
   }
@@ -214,27 +336,8 @@ function InspectErrorCallout({
     return (
       <Banner
         variant="danger"
-        title="Legacy Forge version is not supported"
-        description="Forge is restricted to Minecraft 1.17.1 through 1.20.1. For Minecraft 1.20.2+ use NeoForge for modpacks."
-        onDismiss={onDismiss}
-      />
-    );
-  }
-
-  if (
-    error.code === "HOSTILE_EXECUTABLE_REJECTED" ||
-    error.code === "UNTRUSTED_DOWNLOAD_HOST" ||
-    error.code === "MODPACK_FORMAT_INVALID"
-  ) {
-    return (
-      <Banner
-        variant="danger"
-        title={error.message}
-        description={
-          detail ? (
-            <span className="font-mono text-[11px] break-all">{detail}</span>
-          ) : undefined
-        }
+        title="Forge version not supported"
+        description="Forge is supported on Minecraft 1.17.1–1.20.1. Use NeoForge for 1.20.2+."
         onDismiss={onDismiss}
       />
     );
@@ -243,8 +346,9 @@ function InspectErrorCallout({
   return (
     <Banner
       variant="danger"
+      className="min-w-0 break-all"
       title={error.message || "Modpack inspection failed"}
-      description={detail ?? undefined}
+      action={retry}
       onDismiss={onDismiss}
     />
   );
@@ -256,34 +360,104 @@ function ModpackInstallWizardModalInner({
   onClose,
   onInstalled,
   initialFormat = "auto",
+  initialFile = null,
+  initialModrinthVersion = null,
+  serverStatus: serverStatusProp,
+  serverMode: serverModeProp,
 }: ModpackInstallWizardModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const navigate = useNavigate();
   const queryClient = useContext(QueryClientContext);
   const branchCtx = useServerBranchContext();
+
   const effectiveBranch =
     branch ?? (branchCtx?.gitBacked ? branchCtx.branch : undefined);
+  const isGitBacked = Boolean(branchCtx?.gitBacked);
 
-  const [file, setFile] = useState<File | null>(null);
+  const [fetchedServerStatus, setFetchedServerStatus] = useState<string | null>(
+    null,
+  );
+  const [fetchedServerMode, setFetchedServerMode] = useState<ServerMode | null>(
+    null,
+  );
+  const effectiveServerStatus = serverStatusProp ?? fetchedServerStatus;
+  const effectiveMode: ServerMode =
+    serverModeProp ?? fetchedServerMode ?? (isGitBacked ? "advanced" : "simple");
+
+  useEffect(() => {
+    if (
+      (serverStatusProp !== undefined && serverModeProp !== undefined) ||
+      typeof api.getServer !== "function" ||
+      !serverId
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void Promise.resolve(api.getServer(serverId))
+      .then((srv) => {
+        if (cancelled || !srv) return;
+        if (serverStatusProp === undefined) {
+          setFetchedServerStatus(srv.status ?? null);
+        }
+        if (serverModeProp === undefined && srv.mode) {
+          setFetchedServerMode(srv.mode);
+        }
+      })
+      .catch(() => {
+        // Best-effort server metadata fetch
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, serverId, serverStatusProp, serverModeProp]);
+
+  const [file, setFile] = useState<File | null>(initialFile);
+  const autoInspectedFileRef = useRef<File | null>(null);
+  const autoInspectedModrinthRef = useRef<string | null>(null);
+  const [remoteSelection, setRemoteSelection] = useState<InitialModrinthModpackVersion | null>(null);
+  const inspectAbortRef = useRef<AbortController | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
   const [includeOptional, setIncludeOptional] = useState(false);
   const optionalTouchedRef = useRef(false);
   const [isInspecting, setIsInspecting] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [archiveProgress, setArchiveProgress] = useState<ModpackArchiveProgress | null>(null);
   const [inspectError, setInspectError] = useState<ApiError | null>(null);
-  const [inspection, setInspection] = useState<ModpackInspectResponse | null>(null);
-  const [resolvedBlockers, setResolvedBlockers] = useState<Record<string, boolean>>({});
-  const [manualError, setManualError] = useState<string | null>(null);
-  const [uploadingBlockerKey, setUploadingBlockerKey] = useState<string | null>(null);
+  const [inspection, setInspection] = useState<ModpackInspectResponse | null>(
+    null,
+  );
+  const [resolvedBlockers, setResolvedBlockers] = useState<
+    Record<string, boolean>
+  >({});
 
+  // Step 2 UI state
+  const [inspectDetailsOpen, setInspectDetailsOpen] = useState(false);
+  const [inspectTab, setInspectTab] = useState<InspectFileTab>("mods");
   const [buildLec, setBuildLec] = useState(false);
-  const [asyncMode, setAsyncMode] = useState(false);
-  const [isInstalling, setIsInstalling] = useState(false);
-  const [installError, setInstallError] = useState<string | null>(null);
-  const [installResult, setInstallResult] = useState<ModpackInstallResponse | null>(null);
-  const [activeOperationId, setActiveOperationId] = useState<string | null>(null);
-  const pendingAsyncBaseRef = useRef<ModpackInstallResponse | null>(null);
+  const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
+  const [excludedPaths, setExcludedPaths] = useState<string[]>([]);
+  const [modFilter, setModFilter] = useState("");
 
-  const openOperationDrawer = useOperationStore((s) => s.openDrawer);
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
+  // Stop-before-install state (Simple Mode running server)
+  const [isStoppingServer, setIsStoppingServer] = useState(false);
+
+  // Step 3 & 4 execution state
+  const [isSubmittingInstall, setIsSubmittingInstall] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const [installResult, setInstallResult] =
+    useState<ModpackInstallResponse | null>(null);
+  const [activeOperationId, setActiveOperationId] = useState<string | null>(
+    null,
+  );
+  const [showActivityLogs, setShowActivityLogs] = useState(false);
+  const pendingAsyncBaseRef = useRef<ModpackInstallResponse | null>(null);
+  const handledTerminalOpRef = useRef<string | null>(null);
+
+  const [isStartingAfterInstall, setIsStartingAfterInstall] = useState(false);
+  const [postInstallError, setPostInstallError] = useState<string | null>(null);
+
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
   const setOperation = useOperationStore((s) => s.setOperation);
   const activeOperation = useOperationStore((s) =>
     activeOperationId ? s.operations[activeOperationId] : undefined,
@@ -291,30 +465,32 @@ function ModpackInstallWizardModalInner({
   const activeOperationLogs = useOperationStore((s) =>
     activeOperationId ? s.logs[activeOperationId] : undefined,
   );
-  const prevDrawerIdRef = useRef<string | null>(activeDrawerId);
-  const handedOffToDrawerRef = useRef(false);
+  const prevDetailsIdRef = useRef<string | null>(activeDetailsId);
+  const handedOffToDetailsRef = useRef(false);
 
-  // Prevent TopBar OperationDrawer from stacking on top of this right SidePanel.
+  // Close wizard if OperationDetailsModal opens externally from TopBar
   useEffect(() => {
-    const prev = prevDrawerIdRef.current;
-    prevDrawerIdRef.current = activeDrawerId;
-    if (!prev && activeDrawerId) {
-      if (handedOffToDrawerRef.current) {
-        handedOffToDrawerRef.current = false;
+    const prev = prevDetailsIdRef.current;
+    prevDetailsIdRef.current = activeDetailsId;
+    if (!prev && activeDetailsId) {
+      if (handedOffToDetailsRef.current) {
+        handedOffToDetailsRef.current = false;
         return;
       }
       onClose();
     }
-  }, [activeDrawerId, onClose]);
+  }, [activeDetailsId, onClose]);
 
-  const plan = inspection?.plan ?? null;
-  const blockers = plan?.manual_blockers ?? [];
-  const clientHeavyInfo = parseClientHeavyWarning(plan?.warnings);
-  const replaceWarningInfo = parseReplaceModpackWarnings(plan?.warnings);
-  const displayWarnings = useMemo(
-    () => (plan?.warnings ?? []).filter((w) => !isStructuredWarning(w)),
-    [plan?.warnings],
-  );
+  // Cleanup aborts on unmount
+  useEffect(() => {
+    return () => {
+      const controller = inspectAbortRef.current;
+      inspectAbortRef.current = null;
+      autoInspectedFileRef.current = null;
+      autoInspectedModrinthRef.current = null;
+      controller?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof api.getServerP55Settings !== "function" || !serverId) return;
@@ -333,206 +509,362 @@ function ModpackInstallWizardModalInner({
     };
   }, [api, serverId]);
 
+  const isActiveOpTerminal = Boolean(
+    activeOperation && isOperationTerminalStatus(activeOperation.status),
+  );
+  const isActiveOpRunning = Boolean(
+    activeOperationId && !isActiveOpTerminal,
+  );
+
+  // Single reference-counted poller — zero duplicate polling loops
+  useOperationPoller(activeOperationId, Boolean(activeOperationId) && !isActiveOpTerminal);
+
+  const plan = inspection?.plan ?? null;
+  const blockers = plan?.manual_blockers ?? [];
+  const clientHeavyInfo = parseClientHeavyWarning(plan?.warnings);
+  const replaceWarningInfo = parseReplaceModpackWarnings(plan?.warnings);
+  const bytecodeWarnings = useMemo(
+    () => extractBytecodeWarnings(plan?.warnings),
+    [plan?.warnings],
+  );
+  const downgradeWarnings = useMemo(
+    () => extractDowngradeWarnings(plan?.warnings),
+    [plan?.warnings],
+  );
+  const displayWarnings = useMemo(
+    () => (plan?.warnings ?? []).filter((w) => !isStructuredWarning(w)),
+    [plan?.warnings],
+  );
+
+  // React to terminal operation state from useOperationStore
   useEffect(() => {
-    if (!activeOperationId || typeof api.getOperation !== "function") return;
+    if (!activeOperationId || !activeOperation) return;
+    if (!isOperationTerminalStatus(activeOperation.status)) return;
+    if (handledTerminalOpRef.current === activeOperationId) return;
+    handledTerminalOpRef.current = activeOperationId;
     let cancelled = false;
 
-    async function pollOperation() {
-      if (cancelled || !activeOperationId || typeof api.getOperation !== "function") {
-        return;
-      }
-      try {
-        const detail = await api.getOperation(activeOperationId);
-        if (cancelled) return;
-        setOperation(detail);
-
-        if (detail.status === "COMPLETED") {
-          const base = pendingAsyncBaseRef.current;
-          const stepTotal = detail.steps?.[0]?.context?.total;
-          const completedResult: ModpackInstallResponse = {
-            server_id: base?.server_id ?? serverId,
-            upgrade_id: base?.upgrade_id ?? inspection?.staged_pack_id ?? "",
-            status: "confirmed",
-            mc_version: base?.mc_version ?? inspection?.mc_version ?? "",
-            loader_id: base?.loader_id ?? inspection?.loader_id ?? "",
-            loader_version: base?.loader_version ?? inspection?.loader_version ?? "",
-            lec_key: base?.lec_key ?? null,
-            files_installed:
-              typeof stepTotal === "number" ? stepTotal : (plan?.files.length ?? 0),
-            base_overrides_count: plan?.overrides.length ?? 0,
-            commit_sha: base?.commit_sha ?? null,
-            operation_id: activeOperationId,
-          };
-          pendingAsyncBaseRef.current = null;
-          setActiveOperationId(null);
-          setIsInstalling(false);
-          setInstallResult(completedResult);
-          if (queryClient) {
-            void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
-            void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-            if (effectiveBranch) {
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
-              });
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.versioning.branches(serverId),
-              });
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
-              });
-            }
-          }
-          onInstalled?.(completedResult);
-        } else if (
-          detail.status === "FAILED" ||
-          detail.status === "CANCELLED" ||
-          detail.status === "TIMED_OUT"
-        ) {
-          pendingAsyncBaseRef.current = null;
-          setActiveOperationId(null);
-          setIsInstalling(false);
-          setInstallError(
-            detail.error_message ||
-              `Modpack installation ${detail.status.toLowerCase()}`,
+    queueMicrotask(() => {
+      if (cancelled) return;
+      if (activeOperation.status === "COMPLETED") {
+        const base = pendingAsyncBaseRef.current;
+        const downloadStep = activeOperation.steps?.find(
+          (s) => s.step_id === "DOWNLOAD_MODS" || s.step_id === "INSTALL_MODPACK",
+        );
+        const stepTotal =
+          downloadStep?.context?.total_files ?? downloadStep?.context?.total;
+        const metaCommit =
+          typeof activeOperation.metadata?.commit_sha === "string"
+            ? activeOperation.metadata.commit_sha
+            : null;
+        const completedResult: ModpackInstallResponse = {
+          server_id: base?.server_id ?? serverId,
+          upgrade_id: base?.upgrade_id ?? inspection?.staged_pack_id ?? "",
+          status: "confirmed",
+          mc_version: base?.mc_version ?? inspection?.mc_version ?? "",
+          loader_id: base?.loader_id ?? inspection?.loader_id ?? "",
+          loader_version:
+            base?.loader_version ?? inspection?.loader_version ?? "",
+          lec_key: base?.lec_key ?? null,
+          files_installed:
+            typeof stepTotal === "number"
+              ? stepTotal
+              : Math.max(0, (plan?.files.length ?? 0) - excludedPaths.length),
+          base_overrides_count: plan?.overrides.length ?? 0,
+          commit_sha: metaCommit ?? base?.commit_sha ?? null,
+          operation_id: activeOperationId,
+        };
+        pendingAsyncBaseRef.current = null;
+        setIsSubmittingInstall(false);
+        setIsCancelling(false);
+        setInstallResult(completedResult);
+        if (queryClient) {
+          void invalidateServerMutationQueries(
+            queryClient,
+            serverId,
+            effectiveBranch,
           );
         }
-      } catch {
-        // Keep polling while WebSocket or subsequent poll recovers.
+        onInstalled?.(completedResult);
+      } else {
+        // Failure / Cancelled / Timed Out: DO NOT clear activeOperationId or wipe logs!
+        pendingAsyncBaseRef.current = null;
+        setIsSubmittingInstall(false);
+        setIsCancelling(false);
+        setShowActivityLogs(true);
+        setInstallError(
+          activeOperation.error_message ||
+            (activeOperation.status === "CANCELLED"
+              ? "Modpack installation was cancelled."
+              : activeOperation.status === "TIMED_OUT"
+                ? "Modpack installation timed out."
+                : "Modpack installation failed."),
+        );
+        if (queryClient) {
+          void invalidateServerMutationQueries(
+            queryClient,
+            serverId,
+            effectiveBranch,
+          );
+        }
       }
-    }
-
-    void pollOperation();
-    const timer = setInterval(() => {
-      void pollOperation();
-    }, 1500);
+    });
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
     };
   }, [
+    activeOperation,
     activeOperationId,
-    api,
-    serverId,
     effectiveBranch,
+    excludedPaths.length,
     inspection,
-    plan,
-    setOperation,
     onInstalled,
+    plan?.files.length,
+    plan?.overrides.length,
     queryClient,
+    serverId,
   ]);
 
-  function blockerResolved(blocker: ManualDownloadBlockerItem): boolean {
-    return blocker.resolved || Boolean(resolvedBlockers[blockerKey(blocker)]);
+  const unresolvedBlockers = blockers.filter(
+    (b) => !b.resolved && !resolvedBlockers[getManualBlockerKey(b)],
+  );
+  const hasUnresolvedBlockers =
+    inspection?.has_unresolved_blockers === true &&
+    unresolvedBlockers.length > 0;
+
+  const isMainProtectedBlocker =
+    effectiveMode === "advanced" &&
+    isGitBacked &&
+    (!effectiveBranch || effectiveBranch === "main") &&
+    branchCtx?.isMainProtected === true;
+
+  const isSimpleServerRunning =
+    effectiveMode === "simple" &&
+    (effectiveServerStatus === "running" ||
+      effectiveServerStatus === "starting");
+
+  function cancelInspect() {
+    const controller = inspectAbortRef.current;
+    inspectAbortRef.current = null;
+    controller?.abort();
+    setIsInspecting(false);
+    setUploadPercent(null);
+    setArchiveProgress(null);
   }
 
-  const unresolvedBlockers = blockers.filter((blocker) => !blockerResolved(blocker));
-  const hasUnresolvedBlockers =
-    inspection?.has_unresolved_blockers === true && unresolvedBlockers.length > 0;
+  async function handleInspect(target: File | InitialModrinthModpackVersion | null = file) {
+    if (!target || typeof api.inspectModpack !== "function") return;
+    inspectAbortRef.current?.abort();
+    const controller = new AbortController();
+    inspectAbortRef.current = controller;
+    const local = target instanceof File;
 
-  async function handleInspect() {
-    if (!file || typeof api.inspectModpack !== "function") return;
+    setRemoteSelection(local ? null : target);
     setIsInspecting(true);
+    setUploadPercent(local ? 0 : null);
     setInspectError(null);
+    setArchiveProgress(null);
+    setInstallError(null);
+    pendingAsyncBaseRef.current = null;
+    setActiveOperationId(null);
+    const inspectionId = local ? undefined : Array.from(
+      crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const unlisten = inspectionId
+      ? listenForModpackArchiveProgress(serverId, inspectionId, (progress) => {
+          if (inspectAbortRef.current === controller) setArchiveProgress(progress);
+        })
+      : undefined;
     try {
-      const response = await api.inspectModpack(serverId, file, {
-        format,
-        install_optional_server_files: includeOptional,
-      });
+      const response = await api.inspectModpack(
+        serverId,
+        local ? target : {
+          modrinthVersionId: target.versionId,
+          modrinthProjectId: target.projectId,
+        },
+        {
+          install_optional_server_files: includeOptional,
+          ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+          ...(local ? {
+            format,
+            onUploadProgress: (pct: number) => {
+              if (inspectAbortRef.current === controller) setUploadPercent(pct);
+            },
+          } : {}),
+          ...(inspectionId ? { inspectionId } : {}),
+          signal: controller.signal,
+        },
+      );
+      if (inspectAbortRef.current !== controller) return;
       setInspection(response);
       setResolvedBlockers({});
+      setExcludedPaths([]);
+      setModFilter("");
+      setInspectDetailsOpen(false);
       setInstallResult(null);
-      setInstallError(null);
-      pendingAsyncBaseRef.current = null;
-      setActiveOperationId(null);
     } catch (error) {
-      if (error instanceof ApiError) {
-        setInspectError(error);
-      } else {
+      if (inspectAbortRef.current !== controller) return;
+      if (!(error instanceof ApiError && error.code === "ABORTED")) {
         setInspectError(
-          new ApiError(0, "UNKNOWN", error instanceof Error ? error.message : "Inspection failed"),
+          error instanceof ApiError
+            ? error
+            : new ApiError(0, "UNKNOWN", error instanceof Error ? error.message : "Inspection failed"),
         );
       }
     } finally {
-      setIsInspecting(false);
+      unlisten?.();
+      if (inspectAbortRef.current === controller) {
+        inspectAbortRef.current = null;
+        setIsInspecting(false);
+        setUploadPercent(null);
+        setArchiveProgress(null);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!initialFile || autoInspectedFileRef.current === initialFile) return;
+    autoInspectedFileRef.current = initialFile;
+    setFile(initialFile);
+    void handleInspect(initialFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFile]);
+
+  useEffect(() => {
+    if (
+      !initialModrinthVersion ||
+      autoInspectedModrinthRef.current === initialModrinthVersion.versionId
+    ) {
+      return;
+    }
+    autoInspectedModrinthRef.current = initialModrinthVersion.versionId;
+    void handleInspect(initialModrinthVersion);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialModrinthVersion]);
+
+  function handleSourceSelected(selection: ModpackSourceSelection) {
+    if (selection.source === "modrinth") {
+      void handleInspect(selection);
+      return;
+    }
+    setFile(selection.file);
+    setRemoteSelection(null);
+    setInspectError(null);
+    if (selection.trigger === "drop") {
+      void handleInspect(selection.file);
     }
   }
 
   async function handleManualUpload(
     blocker: ManualDownloadBlockerItem,
-    uploadedFile: File | undefined,
+    uploadedFile: File,
   ) {
-    if (!uploadedFile || !inspection || typeof api.resolveUpgradeManualUpload !== "function") {
+    if (!inspection || typeof api.resolveUpgradeManualUpload !== "function") {
       return;
     }
-    const key = blockerKey(blocker);
-    setUploadingBlockerKey(key);
-    setManualError(null);
-    try {
-      const upgraded = await api.resolveUpgradeManualUpload(
-        serverId,
-        inspection.staged_pack_id,
-        uploadedFile,
-        { file_id: blocker.file_id, path: blocker.path },
-      );
-      setResolvedBlockers((previous) => ({ ...previous, [key]: true }));
-      if (upgraded.manual_blockers && inspection) {
-        setInspection({
-          ...inspection,
-          plan: { ...inspection.plan, manual_blockers: upgraded.manual_blockers },
-          has_unresolved_blockers: upgraded.manual_blockers.some(
-            (item) => !item.resolved && !resolvedBlockers[blockerKey(item)],
-          ),
+    const key = getManualBlockerKey(blocker);
+    const upgraded = await api.resolveUpgradeManualUpload(
+      serverId,
+      inspection.staged_pack_id,
+      uploadedFile,
+      { file_id: blocker.file_id, path: blocker.path },
+    );
+
+    // Functional state updates prevent stale-closure bugs during multi-file drops
+    setResolvedBlockers((prev) => {
+      const nextResolved = { ...prev, [key]: true };
+      if (upgraded.manual_blockers) {
+        setInspection((prevInsp) => {
+          if (!prevInsp) return prevInsp;
+          return {
+            ...prevInsp,
+            plan: {
+              ...prevInsp.plan,
+              manual_blockers: upgraded.manual_blockers ?? prevInsp.plan.manual_blockers,
+            },
+            has_unresolved_blockers: upgraded.manual_blockers!.some(
+              (item) =>
+                !item.resolved && !nextResolved[getManualBlockerKey(item)],
+            ),
+          };
         });
       }
-    } catch (error) {
-      setManualError(error instanceof ApiError ? error.message : "Manual upload failed");
-    } finally {
-      setUploadingBlockerKey(null);
-    }
+      return nextResolved;
+    });
   }
 
-  async function handleInstall() {
+  async function launchInstall() {
     if (!inspection || typeof api.installModpack !== "function") return;
-    setIsInstalling(true);
+    setIsSubmittingInstall(true);
     setInstallError(null);
-    setManualError(null);
-    let keepInstalling = false;
+    setActiveOperationId(null);
+    pendingAsyncBaseRef.current = null;
+    const store = useOperationStore.getState();
+    if (activeOperationId) store.dismissOperation(activeOperationId);
+    for (const operation of Object.values(store.operations)) {
+      if (operation.type === "MODPACK_INSTALL" && operation.target_id === serverId &&
+          operation.metadata?.staged_pack_id === inspection.staged_pack_id &&
+          operation.status !== "COMPLETED") {
+        store.dismissOperation(operation.id);
+      }
+    }
     try {
       const result = await api.installModpack(serverId, {
         staged_pack_id: inspection.staged_pack_id,
         ...(effectiveBranch ? { branch: effectiveBranch } : {}),
         build_lec: buildLec,
-        async_mode: asyncMode,
+        async_mode: true,
+        ...(excludedPaths.length > 0 ? { excluded_paths: excludedPaths } : {}),
+        ...(timeoutSeconds != null ? { timeout_seconds: timeoutSeconds } : {}),
       });
+
       const isBackgroundStarted =
         Boolean(result.operation_id) &&
         (result.status === "installing" ||
           result.status === "queued" ||
-          result.status === "running");
+          result.status === "running" ||
+          result.status === "applying");
 
       if (isBackgroundStarted && result.operation_id) {
-        keepInstalling = true;
         pendingAsyncBaseRef.current = result;
+        const seededOp: OperationDetail = {
+          id: result.operation_id,
+          type: "MODPACK_INSTALL",
+          status: "QUEUED",
+          target_type: "server",
+          target_id: serverId,
+          actor_id: null,
+          idempotency_key: null,
+          current_step_id: "PREPARE_PLAN",
+          last_event_seq: 0,
+          failure_code: null,
+          error_message: null,
+          cancellation_requested: false,
+          timeout_seconds: timeoutSeconds ?? DEFAULT_INSTALL_TIMEOUT_MINUTES * 60,
+          steps: DEFAULT_MODPACK_STEPS,
+          created_at: new Date().toISOString(),
+          started_at: null,
+          finished_at: null,
+          elapsed_ms: 0,
+          metadata: {
+            ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+            staged_pack_id: inspection.staged_pack_id,
+          },
+        };
+        setOperation(seededOp);
         setActiveOperationId(result.operation_id);
         return;
       }
 
+      // Immediate completion (e.g., synchronous response or test mock)
       setInstallResult(result);
       if (queryClient) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-        if (effectiveBranch) {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branches(serverId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
-          });
-        }
+        void invalidateServerMutationQueries(
+          queryClient,
+          serverId,
+          effectiveBranch,
+        );
       }
       onInstalled?.(result);
     } catch (error) {
@@ -542,686 +874,1038 @@ function ModpackInstallWizardModalInner({
         typeof api.getServerUpgrade === "function"
       ) {
         try {
-          const refreshed = await api.getServerUpgrade(serverId, inspection.staged_pack_id);
+          const refreshed = await api.getServerUpgrade(
+            serverId,
+            inspection.staged_pack_id,
+          );
           if (refreshed.manual_blockers) {
-            setInspection({
-              ...inspection,
-              plan: { ...inspection.plan, manual_blockers: refreshed.manual_blockers },
-              has_unresolved_blockers: refreshed.manual_blockers.some(
-                (item) => !item.resolved && !resolvedBlockers[blockerKey(item)],
-              ),
-            });
+            setInspection((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    plan: {
+                      ...prev.plan,
+                      manual_blockers: refreshed.manual_blockers!,
+                    },
+                    has_unresolved_blockers: refreshed.manual_blockers!.some(
+                      (item) =>
+                        !item.resolved &&
+                        !resolvedBlockers[getManualBlockerKey(item)],
+                    ),
+                  }
+                : prev,
+            );
           }
           setInstallError(
-            "CurseForge requires a manual download. Upload the newly blocked file below to continue.",
+            "CurseForge requires a manual download. Upload the blocked file above to continue.",
           );
         } catch {
-          // The refresh is best-effort; the original install error still explains the block.
           setInstallError(error.message);
         }
       } else {
-        setInstallError(error instanceof ApiError ? error.message : "Modpack installation failed");
+        setInstallError(
+          error instanceof ApiError
+            ? error.message
+            : "Modpack installation failed",
+        );
       }
     } finally {
-      if (!keepInstalling) {
-        setIsInstalling(false);
-      }
+      setIsSubmittingInstall(false);
     }
   }
 
-  const blockModalDismiss = isInspecting || (isInstalling && !activeOperationId);
-
-  return (
-    <SidePanel
-      open
-      onClose={onClose}
-      title="Install Modpack (.mrpack / CurseForge)"
-      description="Check the modpack file and upload any manual downloads before changing this server."
-      panelTestId="modpack-install-side-panel"
-      closeButtonTestId="hide-modpack-panel-btn"
-      closeButtonAriaLabel="Hide Install Modpack panel"
-      closeButtonTitle={
-        blockModalDismiss
-          ? "Wait for current step to finish"
-          : "Hide panel (keeps active background tasks running)"
+  async function handleStopAndInstall() {
+    setIsStoppingServer(true);
+    setInstallError(null);
+    try {
+      if (typeof api.stopServer === "function") {
+        await api.stopServer(serverId);
       }
-      scrollable={false}
-      closeOnBackdrop={!blockModalDismiss}
-      closeOnEscape={!blockModalDismiss}
-    >
-      <div className="flex flex-1 flex-col min-h-0 min-w-0 overflow-x-hidden">
-        {installResult ? (
-          <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden pr-1 space-y-4">
-            <Banner
-              variant="success"
-              title={
-                installResult.status === "applied" || installResult.status === "active_pinned"
-                  ? "Modpack installed successfully"
-                  : `Modpack installation ${installResult.status}`
+      setFetchedServerStatus("stopped");
+    } catch (error) {
+      setInstallError(
+        error instanceof ApiError
+          ? `Could not stop server: ${error.message}`
+          : "Could not stop server before installing.",
+      );
+      setIsStoppingServer(false);
+      return;
+    } finally {
+      setIsStoppingServer(false);
+    }
+
+    await launchInstall();
+  }
+
+  async function handleCancelInstall() {
+    if (!activeOperationId || typeof api.cancelOperation !== "function") return;
+    setIsCancelling(true);
+    try {
+      const updated = await api.cancelOperation(activeOperationId);
+      setOperation(updated);
+    } catch (error) {
+      setInstallError(
+        error instanceof ApiError ? error.message : "Cancel request failed",
+      );
+      setIsCancelling(false);
+    }
+  }
+
+  async function handleStartAfterInstall() {
+    setIsStartingAfterInstall(true);
+    setPostInstallError(null);
+    try {
+      if (
+        effectiveMode === "advanced" &&
+        effectiveBranch &&
+        effectiveBranch !== "main" &&
+        typeof api.startBranchRun === "function"
+      ) {
+        await api.startBranchRun(serverId, effectiveBranch, {});
+        onClose();
+        navigate(
+          `/servers/${serverId}/console?branch=${encodeURIComponent(effectiveBranch)}`,
+        );
+      } else if (typeof api.startServer === "function") {
+        await api.startServer(serverId);
+        onClose();
+        navigate(`/servers/${serverId}/console`);
+      }
+    } catch (error) {
+      setPostInstallError(
+        error instanceof ApiError ? error.message : "Failed to start server",
+      );
+    } finally {
+      setIsStartingAfterInstall(false);
+    }
+  }
+
+  // Determine current 1..4 wizard step
+  const currentStep = installResult
+    ? 4
+    : activeOperationId || isSubmittingInstall
+      ? 3
+      : inspection
+        ? 2
+        : 1;
+
+  const blockDismiss =
+    isInspecting || isStoppingServer || (isSubmittingInstall && !activeOperationId);
+
+  const serverModsTotalBytes = useMemo(
+    () => (plan?.files ?? []).reduce((acc, f) => acc + (f.size || 0), 0),
+    [plan?.files],
+  );
+  const filteredClientCount =
+    (plan?.skipped_client_files?.length ?? 0) +
+    (plan?.skipped_client_override_jars?.length ?? 0);
+
+  const filteredModsForExclusion = useMemo(() => {
+    const q = modFilter.trim().toLowerCase();
+    const list = plan?.files ?? [];
+    if (!q) return list;
+    return list.filter((item) => item.path.toLowerCase().includes(q));
+  }, [plan?.files, modFilter]);
+
+  const advancedBadge = useMemo(() => {
+    const parts: string[] = [];
+    if (excludedPaths.length > 0) parts.push(`${excludedPaths.length} excluded`);
+    if (timeoutSeconds != null && timeoutSeconds !== DEFAULT_INSTALL_TIMEOUT_MINUTES * 60) {
+      parts.push(`${Math.round(timeoutSeconds / 60)}m timeout`);
+    }
+    if (buildLec) parts.push("Strict cache");
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }, [excludedPaths.length, timeoutSeconds, buildLec]);
+
+  const combinedActivityLogs = useMemo(() => {
+    const live = (activeOperationLogs ?? []).map((e) => e.line);
+    if (live.length > 0) return live;
+    const raw = activeOperation?.metadata?.logs;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((entry) =>
+      typeof entry === "string"
+        ? entry
+        : typeof entry === "object" && entry !== null && "line" in entry
+          ? String((entry as { line: unknown }).line)
+          : String(entry),
+    );
+  }, [activeOperationLogs, activeOperation?.metadata?.logs]);
+
+  const targetBanner =
+    currentStep < 4 ? (
+      <TargetContextBanner
+        serverMode={effectiveMode}
+        branch={effectiveBranch}
+        isGitBacked={isGitBacked}
+        serverStatus={effectiveServerStatus}
+        isMainProtected={isMainProtectedBlocker}
+        workflow="modpack"
+        onSwitchBranch={() => {
+          onClose();
+          navigate(`/servers/${serverId}/versioning`);
+        }}
+      />
+    ) : null;
+
+  const downloading = isInspecting ? remoteSelection : null;
+
+  // Sticky footer per step
+  const footer =
+    currentStep === 1 ? (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button type="button" variant="ghost" onClick={onClose} disabled={isInspecting}>
+          Cancel
+        </Button>
+        <div className="flex items-center gap-2">
+          {isInspecting && (
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="cancel-modpack-upload-btn"
+              onClick={cancelInspect}
+            >
+              Cancel Upload
+            </Button>
+          )}
+          <Button
+            type="button"
+            data-testid="inspect-modpack-btn"
+            variant="primary"
+            icon="search"
+            loading={isInspecting}
+            disabled={!file || isInspecting}
+            onClick={() => void handleInspect()}
+          >
+            Inspect Modpack
+          </Button>
+        </div>
+      </div>
+    ) : currentStep === 2 ? (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={isSubmittingInstall || isStoppingServer}
+          onClick={() => {
+            setInspection(null);
+            setInspectError(null);
+            setInstallError(null);
+          }}
+        >
+          Back to Selection
+        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {hasUnresolvedBlockers && (
+            <span className="text-xs text-text-muted">
+              Upload required files above to continue
+            </span>
+          )}
+          {isSimpleServerRunning ? (
+            <InlineConfirmButton
+              data-testid="confirm-install-modpack-btn"
+              variant="danger"
+              size="md"
+              icon="stop"
+              label={installError ? "Stop & Retry" : "Stop & Install"}
+              confirmLabel="Sure?"
+              loadingLabel="Stopping server…"
+              isLoading={isSubmittingInstall || isStoppingServer}
+              disabled={
+                hasUnresolvedBlockers ||
+                isSubmittingInstall ||
+                isStoppingServer ||
+                isMainProtectedBlocker
               }
-              description={`${installResult.files_installed} server files installed, ${installResult.base_overrides_count} extra files added.`}
+              onConfirm={handleStopAndInstall}
             />
-            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <dt className="text-[11px] uppercase tracking-wider text-text-muted">Target</dt>
-                <dd className="mt-1 font-medium text-text-primary">
-                  MC {installResult.mc_version} · {installResult.loader_id}{" "}
-                  {installResult.loader_version}
-                </dd>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                  Upgrade ID
-                </dt>
-                <dd className="mt-1 font-mono text-xs text-text-primary break-all">
-                  {installResult.upgrade_id}
-                </dd>
-              </div>
-              {installResult.lec_key && (
-                <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                  <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Prepared Loader
-                  </dt>
-                  <dd className="mt-1 font-mono text-xs text-text-primary break-all">
-                    {installResult.lec_key}
-                  </dd>
-                </div>
-              )}
-              {installResult.commit_sha && (
-                <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                  <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Snapshot ID
-                  </dt>
-                  <dd className="mt-1 font-mono text-xs text-text-primary break-all">
-                    {installResult.commit_sha}
-                  </dd>
-                </div>
-              )}
-              {installResult.operation_id && (
-                <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                  <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Task ID
-                  </dt>
-                  <dd className="mt-1 font-mono text-xs text-text-primary break-all">
-                    {installResult.operation_id}
-                  </dd>
-                </div>
-              )}
-            </dl>
-            <div className="flex justify-end">
-              <Button type="button" variant="primary" onClick={onClose}>
-                Close
-              </Button>
-            </div>
-          </div>
-        ) : !inspection ? (
-          <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden pr-1 space-y-5">
-            <StepHeader step={1} title="Upload & Inspect Archive" />
-
-            <div className="rounded-xl border border-dashed border-border-default bg-surface-page/60 p-5 space-y-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <label
-                  htmlFor="modpack-file-input"
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-sm font-medium text-text-primary hover:bg-surface-hover"
-                >
-                  <Icon name="upload" size={16} />
-                  Choose .mrpack / .zip
-                </label>
-                <input
-                  id="modpack-file-input"
-                  data-testid="modpack-file-input"
-                  type="file"
-                  accept=".mrpack,.zip"
-                  onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-                  className="sr-only"
-                />
-                <span className="text-xs text-text-muted break-all">
-                  {file ? `${file.name} (${formatBytes(file.size)})` : "No archive selected yet."}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="modpack-format"
-                    className="mb-1 block text-[11px] font-medium text-text-muted"
-                  >
-                    Archive Format
-                  </label>
-                  <select
-                    id="modpack-format"
-                    value={format}
-                    onChange={(event) => setFormat(event.target.value as ModpackFormat)}
-                    className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
-                  >
-                    <option value="auto">Auto-detect</option>
-                    <option value="mrpack">Modrinth (.mrpack)</option>
-                    <option value="curseforge">CurseForge (.zip)</option>
-                  </select>
-                </div>
-                <label className="flex items-end gap-2 pb-1.5 text-xs text-text-secondary">
-                  <input
-                    type="checkbox"
-                    checked={includeOptional}
-                    onChange={(event) => {
-                      optionalTouchedRef.current = true;
-                      setIncludeOptional(event.target.checked);
-                    }}
-                    className="h-4 w-4 rounded border-border-default"
-                  />
-                  Include optional server mods
-                </label>
-              </div>
-            </div>
-
-            {inspectError && (
-              <InspectErrorCallout error={inspectError} onDismiss={() => setInspectError(null)} />
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-text-muted">
-                Checks the modpack file and previews what will be installed without changing your live server.
-              </p>
-              <Button
-                type="button"
-                data-testid="inspect-modpack-btn"
-                variant="primary"
-                icon="search"
-                loading={isInspecting}
-                disabled={!file}
-                onClick={handleInspect}
-              >
-                Inspect Modpack
-              </Button>
-            </div>
-          </div>
+          ) : (
+            <Button
+              type="button"
+              data-testid="confirm-install-modpack-btn"
+              variant="primary"
+              icon="download"
+              loading={isSubmittingInstall || isStoppingServer}
+              disabled={
+                hasUnresolvedBlockers ||
+                isSubmittingInstall ||
+                isStoppingServer ||
+                isMainProtectedBlocker
+              }
+              onClick={() => void launchInstall()}
+            >
+              {installError ? "Retry Install" : "Install Modpack"}
+            </Button>
+          )}
+        </div>
+      </div>
+    ) : currentStep === 3 ? (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {isSubmittingInstall ? (
+          <span role="status" className="text-sm text-text-secondary">Starting installation…</span>
+        ) : isActiveOpRunning ? (
+          <>
+            <Button
+              type="button"
+              variant="danger"
+              data-testid="cancel-modpack-install-btn"
+              loading={isCancelling}
+              disabled={isCancelling}
+              onClick={() => void handleCancelInstall()}
+            >
+              Cancel Install
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="minimize-modpack-install-btn"
+              onClick={onClose}
+            >
+              Minimize to Background
+            </Button>
+          </>
         ) : (
           <>
-            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden pr-1 space-y-4">
-            <StepHeader step={2} title="Review Modpack & Manual Downloads" />
+            <Button
+              type="button"
+              variant="ghost"
+              data-testid="back-to-review-btn"
+              onClick={() => {
+                setActiveOperationId(null);
+                setInstallError(null);
+              }}
+            >
+              Back to Review
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="secondary" onClick={onClose}>
+                Close
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                icon="restart"
+                data-testid="retry-modpack-install-btn"
+                loading={isSubmittingInstall}
+                onClick={() => void launchInstall()}
+              >
+                Retry Install
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    ) : (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {effectiveMode === "advanced" &&
+        effectiveBranch &&
+        effectiveBranch !== "main" ? (
+          <>
+            <Button
+              type="button"
+              variant="primary"
+              icon="play"
+              data-testid="modpack-done-start-btn"
+              loading={isStartingAfterInstall}
+              onClick={() => void handleStartAfterInstall()}
+            >
+              Start Branch Test
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="modpack-done-view-mods-btn"
+              onClick={() => {
+                onClose();
+                navigate(
+                  `/servers/${serverId}/mods?branch=${encodeURIComponent(effectiveBranch)}`,
+                );
+              }}
+            >
+              View Branch Mods
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="modpack-done-git-btn"
+              onClick={() => {
+                onClose();
+                navigate(
+                  `/servers/${serverId}/versioning?branch=${encodeURIComponent(effectiveBranch)}`,
+                );
+              }}
+            >
+              Open Git &amp; Versioning
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              type="button"
+              variant="primary"
+              icon="play"
+              data-testid="modpack-done-start-btn"
+              loading={isStartingAfterInstall}
+              onClick={() => void handleStartAfterInstall()}
+            >
+              Start Server
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="modpack-done-view-mods-btn"
+              onClick={() => {
+                onClose();
+                navigate(`/servers/${serverId}/mods`);
+              }}
+            >
+              View Mods
+            </Button>
+          </>
+        )}
+        <Button type="button" variant="ghost" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+    );
 
-            {clientHeavyInfo && (
-              <div data-testid="client-heavy-modpack-banner">
-                <Banner
-                  variant="warning"
-                  title="Client-side modpack detected"
-                  description={`This archive appears to be a client-side modpack (${clientHeavyInfo.skipped} of ${clientHeavyInfo.total} mods are client-only and will be skipped).`}
-                />
+  return (
+    <LifecycleWizardModal
+      open
+      onClose={onClose}
+      icon="download"
+      title="Install Modpack"
+      subtitle="Import a Modrinth .mrpack or CurseForge .zip pack onto this server."
+      steps={MODPACK_WIZARD_STEPS}
+      currentStep={currentStep}
+      blockDismiss={blockDismiss}
+      footer={currentStep === 1 && downloading ? null : footer}
+      modalTestId="modpack-install-modal"
+    >
+      {targetBanner}
+
+      {/* STEP 1: Select Source & Inspect */}
+      {currentStep === 1 && (downloading ? (
+        <RemoteInspectionCard
+          key={downloading.versionId}
+          title={downloading.title}
+          iconUrl={downloading.iconUrl}
+          transfer={archiveProgress}
+          onCancel={cancelInspect}
+        />
+      ) : (
+        <div className="space-y-4">
+          {(file || remoteSelection) && (
+            <div className="flex items-center gap-3 text-sm font-semibold text-text-primary">
+              <PackIcon url={remoteSelection?.iconUrl} />
+              <span className="min-w-0 break-words">{remoteSelection?.title ?? file?.name}</span>
+            </div>
+          )}
+          {inspectError && (
+            <InspectErrorCallout
+              error={inspectError}
+              onDismiss={() => setInspectError(null)}
+              onRetry={() => void handleInspect(remoteSelection ?? file)}
+            />
+          )}
+          <ModpackSourcePicker
+            defaultTab={remoteSelection || initialModrinthVersion ? "modrinth" : "file"}
+            disabled={isInspecting}
+            selectedFile={file}
+            selectedModrinthVersionId={remoteSelection?.versionId ?? null}
+            onSelect={handleSourceSelected}
+          />
+
+          {isInspecting && (
+            <div
+              data-testid="modpack-upload-progress"
+              className="rounded-xl border border-border-subtle bg-surface-muted p-4 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-text-primary">
+                  {uploadPercent != null && uploadPercent < 100
+                    ? `Uploading ${uploadPercent}%`
+                    : "Inspecting modpack…"}
+                </span>
+                {uploadPercent != null && (
+                  <span className="font-mono text-text-muted">
+                    {uploadPercent}%
+                  </span>
+                )}
               </div>
-            )}
+              <TransferProgressBar
+                label="Modpack archive upload"
+                progress={uploadPercent === null ? null : uploadPercent / 100}
+              />
+            </div>
+          )}
 
-            {replaceWarningInfo && (
-              <div data-testid="modpack-replace-warning">
-                <Banner
-                  variant="warning"
-                  title={
-                    replaceWarningInfo.existingTarget
-                      ? "Existing mods and configs will be replaced"
-                      : "Server version or loader will change"
+          <AdvancedOptionsDisclosure
+            title="Inspect options"
+            showTimeoutControl={false}
+            testId="modpack-inspect-options"
+          >
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="modpack-format"
+                  className="mb-1 block text-[11px] font-medium text-text-muted"
+                >
+                  Archive Format
+                </label>
+                <select
+                  id="modpack-format"
+                  value={format}
+                  onChange={(event) =>
+                    setFormat(event.target.value as ModpackFormat)
                   }
-                  description={
-                    <div className="space-y-1">
-                      {replaceWarningInfo.existingTarget && (
-                        <p>
-                          Installing this modpack will replace existing mods (
-                          {replaceWarningInfo.existingTarget}) and previous modpack configs.
-                        </p>
-                      )}
-                      {replaceWarningInfo.versionChange && (
-                        <p>
-                          Server runtime will change from{" "}
-                          <strong>{replaceWarningInfo.versionChange.from}</strong> →{" "}
-                          <strong>{replaceWarningInfo.versionChange.to}</strong>.
-                        </p>
-                      )}
-                      {replaceWarningInfo.worldBackupRecommended && (
-                        <p>
-                          Your existing <code>world/</code> folder is preserved untouched, but
-                          switching modpacks on an existing world can cause compatibility issues —
-                          take a backup first.
-                        </p>
-                      )}
-                    </div>
-                  }
+                  className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+                >
+                  <option value="auto">Auto-detect</option>
+                  <option value="mrpack">Modrinth (.mrpack)</option>
+                  <option value="curseforge">CurseForge (.zip)</option>
+                </select>
+                {format === "curseforge" && (
+                  <p data-testid="curseforge-experimental-note" className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+                    <span className="font-semibold text-status-warning">Experimental</span>
+                    {" "}— CurseForge packs need your own developer API key and may need
+                    manual downloads. Modrinth is recommended for built-in support.
+                  </p>
+                )}
+              </div>
+              <label className="flex items-end gap-2 pb-1.5 text-xs text-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeOptional}
+                  onChange={(event) => {
+                    optionalTouchedRef.current = true;
+                    setIncludeOptional(event.target.checked);
+                  }}
+                  className="h-4 w-4 rounded border-border-default accent-accent-primary"
                 />
-              </div>
-            )}
+                Include optional server mods
+              </label>
+            </div>
+          </AdvancedOptionsDisclosure>
+        </div>
+      ))}
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Source</p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {formatLabel(inspection.source)}
-                </p>
+      {/* STEP 2: Clean Review & Collapsed Advanced Options */}
+      {currentStep === 2 && inspection && plan && (
+        <div className="space-y-4">
+          {/* Compact Pack Header + 3-Stat Strip */}
+          <div
+            data-testid="modpack-summary-header"
+            className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <PackIcon url={remoteSelection?.iconUrl ?? plan.modrinth_icon_url} />
+                  <h3 className="text-sm font-bold text-text-primary truncate">
+                    {plan.version_label || file?.name || `MC ${inspection.mc_version}`}
+                  </h3>
+                  <span className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-[10px] font-semibold text-text-secondary">
+                    {formatLabel(inspection.source)}
+                  </span>
+                </div>
               </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Pack Version</p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {plan?.version_label ?? inspection.mc_version}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Target MC</p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {inspection.mc_version}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Target Loader</p>
-                <p className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-text-primary">
-                  <LoaderBadge loader={inspection.loader_id} />
-                  <span className="font-mono text-xs">{inspection.loader_version}</span>
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Server Files</p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {plan?.files.length ?? 0}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Extra Files</p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {plan?.overrides.length ?? 0}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">
-                  Skipped Client-Only
-                </p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {(plan?.skipped_client_files.length ?? 0) +
-                    (plan?.skipped_client_override_jars.length ?? 0)}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">
-                  Skipped Optional
-                </p>
-                <p className="mt-1 text-sm font-semibold text-text-primary">
-                  {plan?.skipped_optional_files.length ?? 0}
-                </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md border border-border-subtle bg-surface-page px-2 py-0.5 font-mono text-xs font-semibold text-text-primary">
+                  MC {inspection.mc_version}
+                </span>
+                <LoaderBadge loader={inspection.loader_id} />
+                <span className="font-mono text-xs text-text-secondary">
+                  {inspection.loader_version}
+                </span>
               </div>
             </div>
 
-            {displayWarnings.length > 0 && (
-              <details
-                data-testid="modpack-skipped-paths-details"
-                className="rounded-xl border border-border-subtle bg-surface-card"
-              >
-                <summary className="cursor-pointer px-4 py-2.5 text-xs font-medium text-text-secondary flex items-center justify-between gap-2 select-none">
-                  <span>Skipped non-server paths &amp; notes ({displayWarnings.length})</span>
-                  <span className="text-[11px] text-text-muted">Click to inspect</span>
-                </summary>
-                <ul className="max-h-36 overflow-y-auto overflow-x-hidden border-t border-border-subtle divide-y divide-border-subtle/60 text-left">
-                  {displayWarnings.map((warning, idx) => (
-                    <li
-                      key={`${idx}-${warning}`}
-                      className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
-                    >
-                      {warning}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-
-            <details className="rounded-xl border border-border-subtle bg-surface-card">
-              <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                Server files ({plan?.files.length ?? 0})
-              </summary>
-              <ul className="max-h-44 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
-                {plan?.files.map((item) => (
-                  <li key={item.path} className="px-4 py-2 text-xs flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-[11px] text-text-primary break-all">
-                      {item.path}
-                    </span>
-                    <span className="text-text-muted">{formatBytes(item.size)}</span>
-                    {item.optional && (
-                      <span className="rounded bg-status-warning-bg px-1.5 py-0.5 text-[10px] font-semibold text-status-warning">
-                        optional
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </details>
-
-            <details className="rounded-xl border border-border-subtle bg-surface-card">
-              <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                Extra files &amp; configs ({plan?.overrides.length ?? 0})
-              </summary>
-              <ul className="max-h-44 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
-                {plan?.overrides.map((item) => (
-                  <li key={item.path} className="px-4 py-2 text-xs flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-[11px] text-text-primary break-all">
-                      {item.path}
-                    </span>
-                    <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-[10px] font-semibold text-text-secondary">
-                      {item.classification === "routed_cas" ? "Cached File" : "Config / Extra"}
-                    </span>
-                    <span className="text-text-muted">{formatBytes(item.size)}</span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-
-            <details className="rounded-xl border border-border-subtle bg-surface-card">
-              <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                Filtered client-only files ({plan?.skipped_client_files.length ?? 0})
-              </summary>
-              <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
-                {plan?.skipped_client_files.map((path) => (
-                  <li key={path} className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all">
-                    {path}
-                  </li>
-                ))}
-              </ul>
-            </details>
-
-            {plan && plan.skipped_client_override_jars.length > 0 && (
-              <details
-                data-testid="skipped-client-override-jars-details"
-                className="rounded-xl border border-border-subtle bg-surface-card"
-              >
-                <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                  Skipped client-only mod files ({plan.skipped_client_override_jars.length})
-                </summary>
-                <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
-                  {plan.skipped_client_override_jars.map((path) => (
-                    <li
-                      key={path}
-                      className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
-                    >
-                      {path}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-
-            {plan && plan.skipped_optional_files.length > 0 && (
-              <details
-                data-testid="skipped-optional-files-details"
-                className="rounded-xl border border-border-subtle bg-surface-card"
-              >
-                <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                  Skipped optional server files ({plan.skipped_optional_files.length})
-                </summary>
-                <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
-                  {plan.skipped_optional_files.map((path) => (
-                    <li
-                      key={path}
-                      className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
-                    >
-                      {path}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-
-            {blockers.length > 0 && (
-              <div
-                data-testid="modpack-manual-blockers"
-                className="rounded-xl border border-status-warning-border bg-status-warning-bg/40 p-4 space-y-3"
-              >
-                <div className="flex items-center gap-2">
-                  <Icon name="alert" size={16} className="text-status-warning" />
-                  <h4 className="text-sm font-bold text-text-primary">
-                    CurseForge Manual Downloads Required
-                  </h4>
-                </div>
-                <p className="text-xs text-text-secondary">
-                  These files cannot be downloaded automatically. Download them from their
-                  project page and upload them here; each file is verified before installing.
+            <div
+              data-testid="modpack-stat-strip"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3 pt-1 border-t border-border-subtle"
+            >
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">Server mods</p>
+                <p className="text-sm font-semibold text-text-primary">
+                  {plan.files.length}{" "}
+                  <span className="text-xs font-normal text-text-muted">
+                    (~{formatBytes(serverModsTotalBytes)})
+                  </span>
                 </p>
-                {manualError && (
-                  <p className="text-xs font-medium text-status-danger">{manualError}</p>
-                )}
-                <div className="space-y-2">
-                  {blockers.map((blocker, index) => {
-                    const key = blockerKey(blocker);
-                    const isResolved = blockerResolved(blocker);
+              </div>
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">Configs &amp; files</p>
+                <p className="text-sm font-semibold text-text-primary">
+                  {plan.overrides.length}
+                </p>
+              </div>
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">
+                  Filtered client-only
+                </p>
+                <p className="text-sm font-semibold text-text-primary">
+                  {filteredClientCount}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Calm Contextual Warnings */}
+          {clientHeavyInfo && (
+            <div data-testid="client-heavy-modpack-banner">
+              <Banner
+                variant="warning"
+                title="Client-side modpack detected"
+                description={`${clientHeavyInfo.skipped} of ${clientHeavyInfo.total} mods are client-only and will be skipped automatically.`}
+              />
+            </div>
+          )}
+
+          {replaceWarningInfo && (
+            <div data-testid="modpack-replace-warning">
+              <Banner
+                variant="warning"
+                title={
+                  replaceWarningInfo.existingTarget
+                    ? "Existing mods and configs will be replaced"
+                    : "Server version or loader will change"
+                }
+                description={
+                  <div className="space-y-1">
+                    {replaceWarningInfo.existingTarget && (
+                      <p>
+                        Current mods ({replaceWarningInfo.existingTarget}) and
+                        previous modpack configs will be replaced.
+                      </p>
+                    )}
+                    {replaceWarningInfo.versionChange && (
+                      <p>
+                        Runtime changes from{" "}
+                        <strong>{replaceWarningInfo.versionChange.from}</strong>{" "}
+                        → <strong>{replaceWarningInfo.versionChange.to}</strong>.
+                      </p>
+                    )}
+                    {replaceWarningInfo.worldBackupRecommended && (
+                      <p>
+                        Your <code>world/</code> folder is kept, but switching
+                        modpacks on an existing world can cause issues — take a
+                        backup first.
+                      </p>
+                    )}
+                  </div>
+                }
+              />
+            </div>
+          )}
+
+          {bytecodeWarnings.length > 0 && (
+            <Banner
+              variant="warning"
+              title="Java compatibility notice"
+              description={bytecodeWarnings.join(" ")}
+            />
+          )}
+
+          {downgradeWarnings.length > 0 && (
+            <Banner
+              variant="warning"
+              title="Minecraft downgrade notice"
+              description="Downgrading Minecraft can break existing worlds — keep a backup first."
+            />
+          )}
+
+          {/* Shared Manual Blocker Upload List (hoisted when CurseForge downloads needed) */}
+          {blockers.length > 0 && (
+            <ManualBlockerUploadList
+              blockers={blockers}
+              resolvedKeys={resolvedBlockers}
+              onUploadFile={handleManualUpload}
+              title="CurseForge Manual Downloads Required"
+              description="Download the files below from CurseForge, then drop them anywhere on this list or pick each file."
+              testId="modpack-manual-blockers"
+              inputTestIdPrefix="manual-upload-input-"
+            />
+          )}
+
+          {/* Single Collapsed Tabbed "Inspect pack files" Disclosure */}
+          <div
+            data-testid="modpack-inspect-files-disclosure"
+            className="rounded-xl border border-border-subtle bg-surface-card overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid="modpack-inspect-files-toggle"
+              aria-expanded={inspectDetailsOpen}
+              onClick={() => setInspectDetailsOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-semibold text-text-secondary hover:bg-surface-hover transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Icon name="file" size={13} className="text-text-muted" />
+                <span>Inspect pack files</span>
+              </span>
+              <Icon
+                name={inspectDetailsOpen ? "chevron-up" : "chevron-down"}
+                size={14}
+                className="text-text-muted"
+              />
+            </button>
+
+            {inspectDetailsOpen && (
+              <div className="border-t border-border-subtle">
+                <div
+                  role="tablist"
+                  className="flex flex-wrap gap-1 border-b border-border-subtle bg-surface-muted/50 px-3 py-2"
+                >
+                  {(
+                    [
+                      ["mods", `Server Mods (${plan.files.length})`],
+                      ["overrides", `Configs & Overrides (${plan.overrides.length})`],
+                      ["client", `Filtered Client-Only (${filteredClientCount})`],
+                      ["warnings", `Warnings (${displayWarnings.length})`],
+                    ] as Array<[InspectFileTab, string]>
+                  ).map(([tabId, label]) => (
+                    <button
+                      key={tabId}
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectTab === tabId}
+                      onClick={() => setInspectTab(tabId)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        inspectTab === tabId
+                          ? "bg-surface-card text-text-primary shadow-2xs"
+                          : "text-text-muted hover:text-text-primary"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <ul className="max-h-48 overflow-y-auto divide-y divide-border-subtle/60">
+                  {inspectTab === "mods" &&
+                    (plan.files.length === 0 ? (
+                      <li className="px-4 py-3 text-xs text-text-muted">
+                        No server mods listed.
+                      </li>
+                    ) : (
+                      plan.files.map((item) => (
+                        <li
+                          key={item.path}
+                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
+                        >
+                          <span className="font-mono text-[11px] text-text-primary break-all">
+                            {item.path}
+                          </span>
+                          <span className="text-text-muted">
+                            {formatBytes(item.size)}
+                          </span>
+                        </li>
+                      ))
+                    ))}
+
+                  {inspectTab === "overrides" &&
+                    (plan.overrides.length === 0 ? (
+                      <li className="px-4 py-3 text-xs text-text-muted">
+                        No config or override files.
+                      </li>
+                    ) : (
+                      plan.overrides.map((item) => (
+                        <li
+                          key={item.path}
+                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
+                        >
+                          <span className="font-mono text-[11px] text-text-primary break-all">
+                            {item.path}
+                          </span>
+                          <span className="text-text-muted">
+                            {formatBytes(item.size)}
+                          </span>
+                        </li>
+                      ))
+                    ))}
+
+                  {inspectTab === "client" &&
+                    (filteredClientCount === 0 ? (
+                      <li className="px-4 py-3 text-xs text-text-muted">
+                        No client-only files filtered.
+                      </li>
+                    ) : (
+                      [
+                        ...plan.skipped_client_files,
+                        ...plan.skipped_client_override_jars,
+                      ].map((path) => (
+                        <li
+                          key={path}
+                          className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
+                        >
+                          {path}
+                        </li>
+                      ))
+                    ))}
+
+                  {inspectTab === "warnings" &&
+                    (displayWarnings.length === 0 ? (
+                      <li className="px-4 py-3 text-xs text-text-muted">
+                        No warnings.
+                      </li>
+                    ) : (
+                      displayWarnings.map((warning, idx) => (
+                        <li
+                          key={`${idx}-${warning}`}
+                          className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
+                        >
+                          {warning}
+                        </li>
+                      ))
+                    ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {/* Collapsed Advanced Options (Timeout + Strict LEC + Per-Mod Exclusions) */}
+          <AdvancedOptionsDisclosure
+            title="Advanced Options"
+            summaryBadge={advancedBadge}
+            timeoutSeconds={timeoutSeconds}
+            defaultTimeoutMinutes={DEFAULT_INSTALL_TIMEOUT_MINUTES}
+            onTimeoutSecondsChange={setTimeoutSeconds}
+            disabled={isSubmittingInstall || isStoppingServer}
+            testId="modpack-advanced-options"
+          >
+            <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="modpack-build-lec-checkbox"
+                checked={buildLec}
+                disabled={isSubmittingInstall || isStoppingServer}
+                onChange={(event) => setBuildLec(event.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-border-default accent-accent-primary"
+              />
+              <span>
+                <span className="block font-semibold text-text-primary">
+                  Require loader cache pre-build
+                </span>
+                <span className="block text-[11px] text-text-muted">
+                  Loader caching runs automatically on best-effort. Enable this
+                  to fail the install if caching cannot complete.
+                </span>
+              </span>
+            </label>
+
+            {plan.files.length > 0 && (
+              <div className="space-y-2 border-t border-border-subtle pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-text-primary">
+                    Server Mods to Install ({plan.files.length - excludedPaths.length} /{" "}
+                    {plan.files.length})
+                  </span>
+                  {excludedPaths.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setExcludedPaths([])}
+                      className="text-[11px] font-medium text-accent-primary hover:underline cursor-pointer"
+                    >
+                      Include all
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={modFilter}
+                  onChange={(e) => setModFilter(e.target.value)}
+                  placeholder="Filter mods by filename…"
+                  data-testid="modpack-exclude-filter-input"
+                  className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none"
+                />
+                <div className="max-h-40 overflow-y-auto rounded-lg border border-border-subtle divide-y divide-border-subtle/60">
+                  {filteredModsForExclusion.map((item) => {
+                    const isIncluded = !excludedPaths.includes(item.path);
                     return (
-                      <div
-                        key={key}
-                        className="rounded-lg border border-border-subtle bg-surface-card p-3 space-y-2"
+                      <label
+                        key={item.path}
+                        className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-surface-hover cursor-pointer"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-text-primary break-all">
-                              {blocker.filename}
-                            </p>
-                            <p className="font-mono text-[10px] text-text-muted break-all">
-                              {blocker.path}
-                            </p>
-                          </div>
-                          {isResolved ? (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[10px] font-semibold text-status-success">
-                              <Icon name="check" size={10} />
-                              Verified
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[10px] font-semibold text-status-warning">
-                              Download required
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3 text-[10px] text-text-muted">
-                          <span>Reason: {blocker.reason}</span>
-                          <span>Size: {formatBytes(blocker.expected_size)}</span>
-                          {blocker.expected_sha1 && (
-                            <span className="font-mono break-all">sha1 {blocker.expected_sha1}</span>
-                          )}
-                          {blocker.webpage_url && (
-                            <a
-                              href={blocker.webpage_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-accent-primary hover:underline"
-                            >
-                              Open download page
-                            </a>
-                          )}
-                        </div>
-                        {!isResolved && (
-                          <div className="flex items-center gap-2">
-                            <input
-                              data-testid={`manual-upload-input-${blocker.file_id ?? index}`}
-                              type="file"
-                              onChange={(event) => {
-                                void handleManualUpload(blocker, event.target.files?.[0]);
-                                event.target.value = "";
-                              }}
-                              className="block w-full text-[11px] text-text-secondary file:mr-2 file:rounded-md file:border-0 file:bg-surface-elevated file:px-2.5 file:py-1 file:text-[11px] file:font-medium file:text-text-primary"
-                            />
-                            {uploadingBlockerKey === key && (
-                              <span className="text-[10px] text-text-muted">Verifying…</span>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            data-testid={`modpack-include-mod-${item.path}`}
+                            checked={isIncluded}
+                            onChange={(event) => {
+                              const checked = event.target.checked;
+                              setExcludedPaths((prev) =>
+                                checked
+                                  ? prev.filter((p) => p !== item.path)
+                                  : [...new Set([...prev, item.path])],
+                              );
+                            }}
+                            className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary"
+                          />
+                          <span
+                            className={`font-mono text-[11px] truncate ${
+                              isIncluded
+                                ? "text-text-primary"
+                                : "text-text-muted line-through"
+                            }`}
+                          >
+                            {item.path}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[10px] text-text-muted">
+                          {formatBytes(item.size)}
+                        </span>
+                      </label>
                     );
                   })}
                 </div>
               </div>
             )}
+          </AdvancedOptionsDisclosure>
 
-            <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-text-secondary">
-                  Install Options
-                </h4>
-                {effectiveBranch && (
-                  <span
-                    data-testid="modpack-target-branch"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-text-secondary"
-                  >
-                    Target branch:{" "}
-                    <span className="font-mono font-semibold text-text-primary">
-                      {effectiveBranch}
-                    </span>
-                  </span>
+          {installError && (
+            <Banner variant="danger" className="min-w-0 break-all" title={installError} />
+          )}
+        </div>
+      )}
+
+      {/* STEP 3: Live Multi-Stage Progress */}
+      {currentStep === 3 && activeOperationId && (
+        <div data-testid="modpack-live-progress" className="space-y-4">
+          <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <PackIcon url={remoteSelection?.iconUrl ?? plan?.modrinth_icon_url} />
+                {isActiveOpRunning && (
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
                 )}
+                <h3 className="text-sm font-semibold text-text-primary">
+                  {isActiveOpRunning
+                    ? "Installing modpack…"
+                    : activeOperation?.status === "CANCELLED"
+                      ? "Modpack installation cancelled"
+                      : activeOperation?.status === "TIMED_OUT"
+                        ? "Modpack installation timed out"
+                        : "Modpack installation failed"}
+                </h3>
               </div>
-              <label className="flex items-start gap-2 text-xs text-text-secondary">
-                <input
-                  type="checkbox"
-                  checked={buildLec}
-                  disabled={isInstalling}
-                  onChange={(event) => setBuildLec(event.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-default"
-                />
-                Prepare server loader now (faster first start)
-              </label>
-              <label className="flex items-start gap-2 text-xs text-text-secondary">
-                <input
-                  type="checkbox"
-                  data-testid="modpack-async-checkbox"
-                  checked={asyncMode}
-                  disabled={isInstalling}
-                  onChange={(event) => setAsyncMode(event.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-default"
-                />
-                Install in background (keep using the panel)
-              </label>
+              <span className="rounded-full border border-border-subtle bg-surface-muted px-2.5 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
+                {activeOperation?.status ?? "QUEUED"}
+              </span>
             </div>
 
-            {activeOperationId ? (
+            <OperationStepper
+              steps={
+                activeOperation?.steps && activeOperation.steps.length > 0
+                  ? activeOperation.steps
+                  : DEFAULT_MODPACK_STEPS
+              }
+              currentStepId={activeOperation?.current_step_id}
+              operationStatus={activeOperation?.status ?? "QUEUED"}
+              serverMode={effectiveMode}
+            />
+          </div>
+
+          {installError && (
+            <Banner
+              variant="danger"
+              className="min-w-0 break-all"
+              title={installError}
+              description="You can retry immediately — already-downloaded files are cached."
+            />
+          )}
+
+          {/* Collapsible Activity Log (always retained on failure) */}
+          <div className="rounded-xl border border-border-subtle bg-surface-card overflow-hidden">
+            <button
+              type="button"
+              data-testid="modpack-activity-log-toggle"
+              aria-expanded={showActivityLogs}
+              onClick={() => setShowActivityLogs((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-xs font-semibold text-text-secondary hover:bg-surface-hover cursor-pointer"
+            >
+              <span>Activity Log ({combinedActivityLogs.length})</span>
+              <Icon
+                name={showActivityLogs ? "chevron-up" : "chevron-down"}
+                size={14}
+                className="text-text-muted"
+              />
+            </button>
+            {showActivityLogs && (
               <div
-                data-testid="modpack-live-progress"
-                className="rounded-xl border border-accent-primary/40 bg-surface-page p-4 space-y-3 min-w-0"
+                data-testid="modpack-live-logs"
+                className="max-h-44 overflow-y-auto border-t border-border-subtle bg-surface-page p-3 font-mono text-[11px] text-text-secondary space-y-1"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
-                    <span className="text-xs font-bold text-text-primary truncate">
-                      {formatModpackStepLabel(activeOperation?.steps?.[0])}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="rounded-full bg-surface-elevated px-2 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
-                      {activeOperation?.status ?? "QUEUED"}
-                      {typeof activeOperation?.steps?.[0]?.progress === "number"
-                        ? ` · ${Math.min(100, Math.max(0, Math.round(activeOperation.steps[0].progress)))}%`
-                        : ""}
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      data-testid="open-modpack-op-drawer-btn"
-                      onClick={() => {
-                        handedOffToDrawerRef.current = true;
-                        openOperationDrawer(activeOperationId);
-                        onClose();
-                      }}
-                    >
-                      View Progress
-                    </Button>
-                  </div>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-elevated">
-                  <div
-                    className="h-full rounded-full bg-accent-primary transition-all duration-300"
-                    style={{
-                      width: `${
-                        typeof activeOperation?.steps?.[0]?.progress === "number"
-                          ? Math.min(100, Math.max(4, Math.round(activeOperation.steps[0].progress)))
-                          : 15
-                      }%`,
-                    }}
-                  />
-                </div>
-                {typeof activeOperation?.steps?.[0]?.context?.current_file === "string" && (
-                  <p className="font-mono text-[11px] text-text-muted break-all">
-                    Downloading: {activeOperation.steps[0].context.current_file}
-                  </p>
-                )}
-                {activeOperationLogs && activeOperationLogs.length > 0 && (
-                  <div
-                    data-testid="modpack-live-logs"
-                    className="max-h-32 overflow-y-auto overflow-x-hidden rounded-lg border border-border-subtle bg-black/50 p-2.5 font-mono text-[11px] text-text-secondary space-y-1"
-                  >
-                    {activeOperationLogs.slice(-6).map((entry, idx) => (
-                      <div key={`${entry.timestamp}-${idx}`} className="break-all">
-                        {entry.line}
-                      </div>
-                    ))}
-                  </div>
+                {combinedActivityLogs.length === 0 ? (
+                  <p className="text-text-muted">Waiting for log output…</p>
+                ) : (
+                  combinedActivityLogs.map((line, idx) => (
+                    <div key={idx} className="break-all">
+                      {line}
+                    </div>
+                  ))
                 )}
               </div>
-            ) : isInstalling ? (
-              <div
-                data-testid="modpack-foreground-progress"
-                className="rounded-xl border border-border-subtle bg-surface-page p-3 text-xs text-text-secondary flex items-center gap-2.5"
-              >
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
-                <span>
-                  Downloading and verifying server mods &amp; files… This may take a
-                  moment for large packs.
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* STEP 4: Completion Handoff */}
+      {currentStep === 4 && installResult && (
+        <div data-testid="modpack-install-complete" className="space-y-4">
+          <Banner
+            variant="success"
+            title="Modpack installed"
+            description={`${installResult.files_installed} server mods and ${installResult.base_overrides_count} config/override files installed.`}
+          />
+
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-sm">
+            <div className="rounded-xl border border-border-subtle bg-surface-page p-3.5">
+              <dt className="text-[11px] uppercase tracking-wider text-text-muted">
+                Server Runtime
+              </dt>
+              <dd className="mt-1 flex flex-wrap items-center gap-2 font-semibold text-text-primary">
+                <span>MC {installResult.mc_version}</span>
+                <LoaderBadge loader={installResult.loader_id} />
+                <span className="font-mono text-xs text-text-secondary">
+                  {formatLoaderDisplayName(installResult.loader_id)}{" "}
+                  {installResult.loader_version}
                 </span>
-              </div>
-            ) : null}
-
-            {installError && <Banner variant="danger" title={installError} />}
+              </dd>
             </div>
-
-            <div className="shrink-0 mt-4 pt-3 border-t border-border-subtle flex flex-wrap items-center justify-between gap-3">
-              <Button
-                type="button"
-                variant="ghost"
-                disabled={isInstalling && !activeOperationId}
-                onClick={() => {
-                  pendingAsyncBaseRef.current = null;
-                  setActiveOperationId(null);
-                  setIsInstalling(false);
-                  setInspection(null);
-                  setInspectError(null);
-                  setManualError(null);
-                  setInstallError(null);
-                }}
-              >
-                Back to Upload
-              </Button>
-              <div className="flex flex-wrap items-center gap-2">
-                {hasUnresolvedBlockers && (
-                  <span className="text-xs text-text-muted">
-                    Upload all required files above to enable installation
-                  </span>
-                )}
-                {activeOperationId && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    data-testid="close-while-installing-btn"
-                    onClick={onClose}
-                  >
-                    Continue in Background
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  data-testid="confirm-install-modpack-btn"
-                  variant="primary"
-                  icon="download"
-                  loading={isInstalling}
-                  disabled={hasUnresolvedBlockers || isInstalling}
-                  onClick={handleInstall}
-                >
-                  {activeOperationId ? "Installing…" : "Install Modpack"}
-                </Button>
-              </div>
+            <div className="rounded-xl border border-border-subtle bg-surface-page p-3.5">
+              <dt className="text-[11px] uppercase tracking-wider text-text-muted">
+                Files Installed
+              </dt>
+              <dd className="mt-1 font-semibold text-text-primary">
+                {installResult.files_installed} mods ·{" "}
+                {installResult.base_overrides_count} configs
+              </dd>
             </div>
-          </>
-        )}
-      </div>
-    </SidePanel>
+            {installResult.commit_sha && (
+              <div className="rounded-xl border border-border-subtle bg-surface-page p-3.5 sm:col-span-2">
+                <dt className="text-[11px] uppercase tracking-wider text-text-muted">
+                  Commit
+                </dt>
+                <dd className="mt-1 font-mono text-xs text-text-primary break-all">
+                  {installResult.commit_sha}
+                </dd>
+              </div>
+            )}
+          </dl>
+
+          {postInstallError && (
+            <Banner variant="danger" title={postInstallError} />
+          )}
+        </div>
+      )}
+    </LifecycleWizardModal>
   );
 }
 
-export function ModpackInstallWizardModal(props: ModpackInstallWizardModalProps) {
+export function ModpackInstallWizardModal(
+  props: ModpackInstallWizardModalProps,
+) {
   if (!props.isOpen) return null;
   return <ModpackInstallWizardModalInner {...props} />;
 }

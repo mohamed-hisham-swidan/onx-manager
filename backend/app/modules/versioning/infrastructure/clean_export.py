@@ -1,4 +1,4 @@
-"""Clean Export service for Advanced servers (P2-3).
+"""Clean Export service for Advanced servers.
 
 The export is the only container root used by branch/test runs. It is built from
 a pinned Git commit with the normative five-step order:
@@ -43,7 +43,6 @@ from app.core.allowlist import (
     CLASS_D_PANEL_KEYS,
     SymlinkEscapeError,
     classify,
-    open_safe_path_fd,
     validate_canonical_relpath,
 )
 from app.core.exceptions import (
@@ -54,6 +53,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
+from app.core.safe_paths import open_safe_path_fd
 from app.modules.versioning.domain.lockfile import (
     LecKeyParts,
     LockfileFile,
@@ -111,6 +111,13 @@ _LEC_TREES: dict[str, tuple[str, ...]] = {
 _DENIED_ARCHIVE_FILES = frozenset({".git", "run.sh", "run.bat", "user_jvm_args.txt"})
 _DENIED_ARCHIVE_PREFIXES = (".git/", "libraries/", ".fabric/")
 
+_ARGFILE_LOADERS = frozenset({"forge", "neoforge", "quilt"})
+_ARGFILE_UNIX_ARGS_PATTERNS = (
+    "libraries/net/neoforged/neoforge/*/unix_args.txt",
+    "libraries/net/minecraftforge/forge/*/unix_args.txt",
+    "libraries/org/quiltmc/quilt-loader/*/unix_args.txt",
+)
+
 
 @dataclass(frozen=True)
 class CleanExportRequest:
@@ -123,6 +130,9 @@ class CleanExportRequest:
     lockfile: LockfileV21
     panel_properties: Mapping[str, str] = field(default_factory=dict)
     jvm_args: str = ""
+    memory_min_mb: int | None = None
+    memory_max_mb: int | None = None
+    cpu_cores: int | None = None
     secrets: Mapping[str, str] = field(default_factory=dict)
     data_template_dir: str | os.PathLike[str] | None = None
     class_c_overlay_dir: str | os.PathLike[str] | None = None
@@ -180,6 +190,8 @@ def _hash_fd(fd: int) -> str:
 
 
 def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
@@ -249,13 +261,18 @@ def _parse_properties(data: bytes) -> dict[str, str]:
         line = raw_line.strip()
         if not line or line.startswith(("#", "!")):
             continue
-        if "=" not in line:
+        eq_idx = line.find("=")
+        colon_idx = line.find(":")
+        if eq_idx == -1 and colon_idx == -1:
             raise ValidationError(
-                "server.properties contains a line that is not key=value",
+                "server.properties contains a line without a key/value separator",
                 field="path",
                 details={"line": line[:128]},
             )
-        key, value = line.split("=", 1)
+        if eq_idx != -1 and (colon_idx == -1 or eq_idx < colon_idx):
+            key, value = line[:eq_idx], line[eq_idx + 1 :]
+        else:
+            key, value = line[:colon_idx], line[colon_idx + 1 :]
         key = key.strip()
         value = value.strip()
         if not key:
@@ -346,7 +363,13 @@ class CleanExportService:
             file_count, total_bytes = self._measure_export(destination)
             if fencing_verifier is not None:
                 fencing_verifier()
-            marker_path = self._write_marker(destination, file_count, total_bytes, export_id)
+            marker_path = self._write_marker(
+                destination,
+                file_count,
+                total_bytes,
+                export_id,
+                target_main_sha=commit_sha,
+            )
             return CleanExportResult(
                 root=destination,
                 marker_path=marker_path,
@@ -367,6 +390,70 @@ class CleanExportService:
         finally:
             if archive_dir is not None:
                 shutil.rmtree(archive_dir, ignore_errors=True)
+
+    def refresh_branch(self, request: CleanExportRequest, previous_commit: str) -> None:
+        """Stage committed settings before replacing files in a stopped export."""
+        if os.name != "posix":
+            raise ServerModeVersioningDisabledError()
+        root = Path(request.destination)
+        if root.resolve() != root or not root.is_dir():
+            raise ValidationError("Invalid branch export directory")
+        runner = self._branch_service.open_runner(
+            validate_server_segment(request.server_id), validate_server_root(request.server_root)
+        )
+        commit = self._resolve_commit(runner, request.commit_sha)
+        deleted: set[str] = set()
+        if previous_commit and previous_commit != commit:
+            old = self._resolve_commit(runner, previous_commit)
+            changes = runner.run(
+                "diff", "--no-renames", "--name-only", "--diff-filter=D", "-z", old, commit, "--"
+            )
+            deleted = {p for p in changes.stdout.split("\0") if p}
+        with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+            stage = Path(tmp) / "settings"
+            stage.mkdir()
+            archive = Path(tmp) / "export.tar"
+            runner.run(
+                "archive", "--format=tar", "--no-worktree-attributes", f"--output={archive}", commit
+            )
+            self._extract_archive(archive, stage)
+            self._inject_class_d(stage, request)
+            if request.lockfile is not None:
+                self._materialize_class_a(root, request.lockfile, overwrite=True)
+            files = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
+            for path in sorted(files | deleted):
+                rel = _validate_export_relpath(path)
+                always_refresh = {
+                    "server.properties",
+                    "onx-jars.lock.json",
+                    "user_jvm_args.txt",
+                    "eula.txt",
+                }
+                if rel not in always_refresh and (
+                    classify(rel, dynamic_class_c=request.dynamic_class_c) != "B"
+                ):
+                    continue
+                parent, _, name = rel.rpartition("/")
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                if parent:
+                    # Create missing parents through the descriptor-relative safe walker.
+                    if rel in files:
+                        self._copy_tree_file(stage, root, rel, rel, overwrite=True)
+                        continue
+                    try:
+                        fd = open_safe_path_fd(str(root), parent, flags=flags)
+                    except FileNotFoundError:
+                        continue
+                else:
+                    fd = os.open(root, flags)
+                try:
+                    if rel in files:
+                        os.replace(stage / rel, name, dst_dir_fd=fd)
+                    else:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=fd)
+                finally:
+                    os.close(fd)
 
     def assert_no_unresolved_secrets(
         self,
@@ -601,10 +688,13 @@ class CleanExportService:
         lockfile: LockfileV21,
         *,
         overwrite: bool = False,
+        checkpoint: Callable[[], None] | None = None,
     ) -> None:
         for relpath in lockfile.base_overrides:
             _validate_export_relpath(relpath)
         for entry in lockfile.files:
+            if checkpoint is not None:
+                checkpoint()
             self._materialize_one(destination, entry, overwrite=overwrite)
 
     def _materialize_one(
@@ -718,9 +808,98 @@ class CleanExportService:
     # Step 3: LEC attach
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _discover_unix_args_relpath(root: Path) -> str | None:
+        for pattern in _ARGFILE_UNIX_ARGS_PATTERNS:
+            for match in sorted(root.glob(pattern)):
+                try:
+                    if (
+                        match.is_file()
+                        and not match.is_symlink()
+                        and match.stat().st_size > 0
+                    ):
+                        return match.relative_to(root).as_posix()
+                except OSError:
+                    continue
+        return None
+
+    def _synthesized_lec_root(
+        self, request: CleanExportRequest, synthesized_key: str
+    ) -> Path | None:
+        try:
+            parse_lec_key(synthesized_key)
+        except Exception:
+            return None
+        bases: list[Path] = []
+        if request.lec_root is not None:
+            bases.append(Path(os.path.abspath(os.fspath(request.lec_root))))
+        bases.append(self._layout.lec)
+        for base in bases:
+            for candidate in (base / synthesized_key, base):
+                if candidate.is_symlink():
+                    continue
+                libraries = candidate / "libraries"
+                if candidate.is_dir() and libraries.is_dir() and not libraries.is_symlink():
+                    return candidate
+        return None
+
+    def _attach_argfile_libraries_without_lec(
+        self, destination: Path, request: CleanExportRequest
+    ) -> None:
+        loader_id = str(getattr(request.lockfile.loader, "id", "") or "").lower()
+        if loader_id not in _ARGFILE_LOADERS:
+            return
+        lockfile = request.lockfile
+        synthesized_key = f"{loader_id}/{lockfile.mc}/{lockfile.loader.version}"
+        lec_root = self._synthesized_lec_root(request, synthesized_key)
+        if lec_root is not None:
+            self._copy_tree(
+                lec_root / "libraries",
+                destination,
+                overwrite=False,
+                label="LEC libraries",
+                dest_prefix="libraries",
+            )
+            if self._discover_unix_args_relpath(destination) is None:
+                raise ValidationError(
+                    "LEC export has no non-empty unix_args.txt",
+                    field="lec",
+                    details={"key": synthesized_key[:128]},
+                )
+            return
+        live_libraries = Path(request.server_root) / "libraries"
+        if live_libraries.is_dir() and not live_libraries.is_symlink():
+            self._copy_tree(
+                live_libraries,
+                destination,
+                overwrite=False,
+                label="live libraries",
+                dest_prefix="libraries",
+            )
+            if self._discover_unix_args_relpath(destination) is None:
+                raise LecMissingError(
+                    lec_key=synthesized_key,
+                    message=(
+                        f"Live libraries/ for argfile loader '{loader_id}' contains no "
+                        "non-empty unix_args.txt; the server cannot boot from an "
+                        "argfile launch without its loader libraries"
+                    ),
+                )
+            return
+        raise LecMissingError(
+            lec_key=synthesized_key,
+            message=(
+                f"Argfile loader '{loader_id}' has no LEC entry and no live "
+                "libraries/ tree with unix_args.txt; stage the loader "
+                "libraries (run the loader installer or pre-warm the LEC "
+                "cache) before starting a branch runtime"
+            ),
+        )
+
     def _attach_lec(self, destination: Path, request: CleanExportRequest) -> None:
         lec = request.lockfile.lec
         if lec is None:
+            self._attach_argfile_libraries_without_lec(destination, request)
             return
         parts = parse_lec_key(lec.key)
         if request.lec_root is not None:
@@ -937,7 +1116,21 @@ class CleanExportService:
         props = {key: _substitute_secrets(value, request.secrets) for key, value in props.items()}
         self._write_export_file(destination, "server.properties", _render_properties(props))
         self._write_export_file(destination, "eula.txt", b"eula=true\n")
-        jvm_args = request.jvm_args
+        jvm_parts: list[str] = []
+        raw_jvm = (request.jvm_args or "").strip()
+        if request.memory_min_mb and "-Xms" not in raw_jvm:
+            jvm_parts.append(f"-Xms{int(request.memory_min_mb)}M")
+        if request.memory_max_mb and "-Xmx" not in raw_jvm:
+            jvm_parts.append(f"-Xmx{int(request.memory_max_mb)}M")
+        if (
+            request.cpu_cores
+            and int(request.cpu_cores) > 0
+            and "-XX:ActiveProcessorCount" not in raw_jvm
+        ):
+            jvm_parts.append(f"-XX:ActiveProcessorCount={int(request.cpu_cores)}")
+        if raw_jvm:
+            jvm_parts.append(raw_jvm)
+        jvm_args = "\n".join(jvm_parts)
         if jvm_args and not jvm_args.endswith("\n"):
             jvm_args += "\n"
         self._write_export_file(
@@ -1131,13 +1324,22 @@ class CleanExportService:
         return file_count, total_bytes
 
     @staticmethod
-    def _write_marker(root: Path, file_count: int, total_bytes: int, export_id: str) -> Path:
-        payload = {
+    def _write_marker(
+        root: Path,
+        file_count: int,
+        total_bytes: int,
+        export_id: str,
+        *,
+        target_main_sha: str | None = None,
+    ) -> Path:
+        payload: dict[str, object] = {
             "completed_at": _utc_now(),
             "total_bytes": total_bytes,
             "file_count": file_count,
             "export_id": export_id,
         }
+        if target_main_sha and str(target_main_sha).strip():
+            payload["target_main_sha"] = str(target_main_sha).strip()
         data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             fd = open_safe_path_fd(
@@ -1158,13 +1360,11 @@ class CleanExportService:
 
 
 def _unix_args_relpath(parts: LecKeyParts) -> str:
-    if parts.loader == "neoforge":
-        return f"libraries/net/neoforged/neoforge/{parts.version}/unix_args.txt"
-    if parts.loader == "forge":
-        return f"libraries/net/minecraftforge/forge/{parts.mc}-{parts.version}/unix_args.txt"
-    if parts.loader == "quilt":
-        return f"libraries/org/quiltmc/quilt-loader/{parts.version}/unix_args.txt"
-    raise ValidationError("Loader has no unix_args.txt contract", field="lec")
+    from app.modules.versioning.infrastructure.lec_store import (
+        _unix_args_relpath as lec_unix_args_relpath,
+    )
+
+    return lec_unix_args_relpath(parts)
 
 
 __all__ = [

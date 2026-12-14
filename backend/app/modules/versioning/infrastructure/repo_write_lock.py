@@ -1,4 +1,4 @@
-"""Single per-repository write lock with monotonic fencing (P5-1, D-J).
+"""Single per-repository write lock with monotonic fencing.
 
 ``RepoWriteLock`` composes :class:`RepoLeaseManager` rather than duplicating its
 database/fencing/heartbeat logic. One lease covers every repository write

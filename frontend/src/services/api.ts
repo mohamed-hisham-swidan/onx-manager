@@ -3,6 +3,7 @@ import type {
   ApiKeyCreateRequest,
   ApiKeyResponse,
   BackupResponse,
+  BrowserSession,
   CreateAlertRuleRequest,
   CreateBackupRequest,
   CreateScheduleRequest,
@@ -14,11 +15,13 @@ import type {
   InstallModrinthPluginResponse,
   LoginRequest,
   LoginResponse,
+  LogoutResponse,
   PluginResponse,
   PluginProjectResponse,
+  MarketplaceFacets,
   PluginSearchResultsResponse,
   PluginVersionsResponse,
-  RefreshTokenRequest,
+  RefreshResponse,
   SettingsResponse,
   SettingsUpdateRequest,
   SettingsUpdateResponse,
@@ -34,6 +37,8 @@ import type {
   BootstrapRequest,
   BootstrapResponse,
   ConfigureCredentialsRequest,
+  ConfigureCredentialsResponse,
+  WSTicketResponse,
   CreateInviteRequest,
   CreateInviteResponse,
   VerifyInviteResponse,
@@ -44,6 +49,8 @@ import type {
   PanelExposureResponse,
   PanelExposureUpdateRequest,
   AgentStatusResponse,
+  ClaimAction,
+  ConnectivityStatus,
   ClaimResponse,
   ServerExposureResponse,
   ServerExposureUpdateRequest,
@@ -55,14 +62,11 @@ import type {
   RegisteredPortCreateRequest,
   StopAllResponse,
 } from "@/types";
-import { useAuthStore } from "@/stores/authStore";
+import { getAuthSessionSnapshot, useAuthStore } from "@/stores/authStore";
+import type { EditPreview, EditSelection } from "@/server_manager/types/editPreview";
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
-  AutoCommitLiveChangesRequest,
-  AutoCommitLiveChangesResponse,
-  BotSettings,
-  BotSettingsRequest,
   BranchConsoleCommandRequest,
   BranchConsoleCommandResponse,
   BranchConsoleLogsResponse,
@@ -71,6 +75,9 @@ import type {
   BranchRuntimeStatus,
   ClassCSnapshot,
   CreateDataTemplateRequest,
+  DeleteServerArtifacts,
+  RuntimeDrainResult,
+  RuntimeDrainTarget,
   DataTemplate,
   DeleteDataTemplateResponse,
   ConfirmUpgradeRequest,
@@ -95,10 +102,8 @@ import type {
   CreateCommitRequest,
   CreateMaterializationRequest,
   CreateTagRequest,
-  CreateTestDefinitionRequest,
   ConnectGitHubRequest,
   DiffResponse,
-  EvidenceBundle,
   GenerateGitHubDeployKeyRequest,
   GenerateGitHubDeployKeyResponse,
   GetActivityParams,
@@ -108,16 +113,17 @@ import type {
   GitHubSyncResponse,
   GitHubWebhookDeliveryResponse,
   GitHubWebhookIngestResponse,
-  ImportReviewActionResponse,
   MaterializationCreateResponse,
   MaterializationFileResponse,
   MaterializationListItemResponse,
   MaterializationTreeResponse,
   PreflightStatus,
+  VersioningSettings,
+  VersioningSettingsRequest,
   PushGitHubBranchRequest,
   RotateGitHubCredentialsRequest,
-  RunIsolatedTestRequest,
   ApplyUpgradeRequest,
+  CacheUsageResponse,
   CurseForgeIntegrationKeySetRequest,
   CurseForgeIntegrationStatusResponse,
   LecEntryResponse,
@@ -132,6 +138,8 @@ import type {
   PrepareUpgradeTestRequest,
   PrepareUpgradeTestResponse,
   RollbackUpgradeRequest,
+  ResolveAddonConfigRequest,
+  ResolveAddonConfigResponse,
   SaveBranchDataTemplateRequest,
   ScanLiveChangesResponse,
   ScanResult,
@@ -146,7 +154,6 @@ import type {
   ServerTag,
   ServerUpgradeListResponse,
   ServerUpgradeResponse,
-  ServerTestRun,
   ServerUpdateRequest,
   SetBranchProtectionRequest,
   SetEditModeResponse,
@@ -156,7 +163,6 @@ import type {
   StartBranchRunResponse,
   StopBranchRunRequest,
   StopBranchRunResponse,
-  TestDefinition,
 } from "@/server_manager/types";
 import type {
   CreateOperationRequest,
@@ -176,20 +182,33 @@ export class ApiError extends Error {
   }
 }
 
-export function isTokenExpiredOrNearExpiry(token: string | null, thresholdSeconds = 30): boolean {
-  if (!token) return true;
-  try {
-    const parts = token.split(".");
-    if (parts.length === 3) {
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      if (typeof payload.exp === "number") {
-        return Date.now() >= (payload.exp - thresholdSeconds) * 1000;
-      }
-    }
-  } catch {
-    // Non-JWT token
+export interface SessionSnapshot {
+  generation: number;
+  userId: string | null;
+  authType?: string | null;
+  sessionId?: string | null;
+  syncRevision?: string | null;
+  syncSignalType?: "logout" | "session-updated" | "refresh" | null;
+}
+
+export interface ApiClientOptions {
+  onUnauthorized?: () => Promise<boolean>;
+  getSessionSnapshot?: () => SessionSnapshot;
+}
+
+function getCurrentOrigin(): string {
+  if (typeof window !== "undefined" && window.location && window.location.origin) {
+    return window.location.origin;
   }
-  return false;
+  return "http://localhost:8000";
+}
+
+function isSameOriginUrl(targetUrl: string): boolean {
+  try {
+    return new URL(targetUrl, getCurrentOrigin()).origin === getCurrentOrigin();
+  } catch {
+    return false;
+  }
 }
 
 let sharedAuthenticatedApi: ReturnType<typeof createApiClient> | null = null;
@@ -200,31 +219,17 @@ export function resetAuthenticatedApi(): void {
 
 export function createAuthenticatedApi() {
   if (!sharedAuthenticatedApi) {
-    const origin =
-      typeof window !== "undefined" && window.location && window.location.origin
-        ? window.location.origin
-        : "http://localhost:8000";
-    sharedAuthenticatedApi = createApiClient(
-      origin,
-      () => useAuthStore.getState().getAccessToken(),
-      async () => {
-        const s = useAuthStore.getState();
-        if (!s.refreshToken) return null;
-        const api = createApiClient(origin, () => null);
-        try {
-          const result = await api.refreshToken({ refresh_token: s.refreshToken });
-          s.setTokens(result.access_token, result.refresh_token, result.expires_in);
-          return { accessToken: result.access_token, refreshToken: result.refresh_token, expiresIn: result.expires_in };
-        } catch {
-          s.logout();
-          return null;
-        }
-      },
-    );
+    const origin = getCurrentOrigin();
+    sharedAuthenticatedApi = createApiClient(origin, {
+      onUnauthorized: () => useAuthStore.getState().refreshAuth(),
+      getSessionSnapshot: () => getAuthSessionSnapshot(),
+    });
   }
   return sharedAuthenticatedApi;
 }
 
+
+export type RequestKind = "user" | "poll";
 
 interface RequestConfig {
   method?: string;
@@ -234,6 +239,21 @@ interface RequestConfig {
   responseType?: "json" | "blob" | "text";
   headers?: Record<string, string>;
   onResponse?: (response: Response) => void;
+  requestKind?: RequestKind;
+  signal?: AbortSignal;
+}
+
+const SAFE_RETRY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const NO_REFRESH_PATHS = new Set([
+  "/api/v1/auth/refresh",
+  "/api/v1/auth/login",
+  "/api/v1/auth/logout",
+  "/api/v1/auth/me",
+  "/api/v1/ws/ticket",
+]);
+
+function isAuthRequestPath(path: string): boolean {
+  return path.startsWith("/api/v1/auth/") || path === "/api/v1/ws/ticket";
 }
 
 function buildUrl(base: string, path: string, params?: Record<string, string | undefined>): string {
@@ -246,21 +266,26 @@ function buildUrl(base: string, path: string, params?: Record<string, string | u
   return url.toString();
 }
 
+function serverFileDownloadPath(serverId: string): string {
+  return `/api/v1/servers/${encodeURIComponent(serverId)}/files/download`;
+}
+
+export function getServerFileDownloadUrl(serverId: string, path: string, branch?: string, scope?: string): string {
+  return buildUrl(getCurrentOrigin(), serverFileDownloadPath(serverId), { path, branch, scope });
+}
+
 export function createApiClient(
   baseUrl: string,
-  getToken: () => string | null,
-  onRefresh?: () => Promise<{ accessToken: string; refreshToken: string; expiresIn: number } | null>,
-  isTokenExpiring?: (token: string | null) => boolean,
+  options?: ApiClientOptions,
 ) {
   let refreshing: Promise<boolean> | null = null;
 
   async function refreshAuth(): Promise<boolean> {
-    if (!onRefresh) return false;
+    if (!options?.onUnauthorized) return false;
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {
-        const result = await onRefresh();
-        return result !== null;
+        return await options.onUnauthorized!();
       } catch {
         return false;
       } finally {
@@ -270,26 +295,64 @@ export function createApiClient(
     return refreshing;
   }
 
-  async function request<T>(path: string, config: RequestConfig = {}): Promise<T> {
-    let token = getToken();
-
-    // Proactively refresh expired token before making authenticated request
-    const shouldProactivelyRefresh = isTokenExpiring
-      ? isTokenExpiring(token)
-      : (!token || isTokenExpiredOrNearExpiry(token, 30) || (useAuthStore.getState().isTokenExpiringSoon ? useAuthStore.getState().isTokenExpiringSoon(30) : false));
-
-    if (
-      shouldProactivelyRefresh &&
-      onRefresh &&
-      path !== "/api/v1/auth/refresh" &&
-      path !== "/api/v1/auth/login" &&
-      !path.startsWith("/api/v1/invites/verify")
-    ) {
-      const refreshed = await refreshAuth();
-      if (refreshed) {
-        token = getToken();
-      }
+  function hasSessionAuthorityChanged(
+    before: SessionSnapshot | undefined,
+    after: SessionSnapshot | undefined,
+  ): boolean {
+    if (!before || !after) {
+      return false;
     }
+    if (before.generation !== after.generation) {
+      return true;
+    }
+    if (
+      before.syncRevision !== undefined &&
+      after.syncRevision !== undefined &&
+      before.syncRevision !== after.syncRevision &&
+      after.syncSignalType !== "refresh"
+    ) {
+      return true;
+    }
+    // Safe initial hydration may update identity from null to a live authority
+    // as long as generation and non-refresh sync revision did not change.
+    if (before.userId === null) {
+      return false;
+    }
+    if (after.userId === null || before.userId !== after.userId) {
+      return true;
+    }
+    if (
+      before.authType != null &&
+      after.authType != null &&
+      before.authType !== after.authType
+    ) {
+      return true;
+    }
+    if (
+      before.sessionId !== undefined &&
+      after.sessionId !== undefined &&
+      before.sessionId !== after.sessionId
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function assertSessionUnchanged(before: SessionSnapshot | undefined): void {
+    if (!before || !options?.getSessionSnapshot) {
+      return;
+    }
+    const current = options.getSessionSnapshot();
+    if (hasSessionAuthorityChanged(before, current)) {
+      throw new ApiError(401, "SESSION_CHANGED", "Session changed while request was in flight.");
+    }
+  }
+
+  async function request<T>(path: string, config: RequestConfig = {}): Promise<T> {
+    const method = (config.method ?? "GET").toUpperCase();
+    const url = buildUrl(baseUrl, path, config.params);
+    const sameOrigin = isSameOriginUrl(url);
+    const beforeSnapshot = options?.getSessionSnapshot?.();
 
     const headers: Record<string, string> = {
       ...config.headers,
@@ -297,44 +360,79 @@ export function createApiClient(
     if (!headers["Content-Type"] && !(config.body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
     }
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (sameOrigin) {
+      headers["X-ONX-Intent"] = "1";
+      if (config.requestKind === "poll") {
+        headers["X-ONX-Request-Kind"] = "poll";
+      }
+    } else {
+      delete headers["X-ONX-Intent"];
+      delete headers["X-ONX-Request-Kind"];
+    }
 
-    const url = buildUrl(baseUrl, path, config.params);
+    const requestBody =
+      config.body instanceof FormData
+        ? config.body
+        : typeof config.body === "string"
+          ? config.body
+          : config.body
+            ? JSON.stringify(config.body)
+            : undefined;
+
+    const fetchInit: RequestInit = {
+      method,
+      headers,
+      body: requestBody,
+      credentials: sameOrigin ? "same-origin" : "omit",
+      cache: config.cache ?? "no-store",
+      ...(isAuthRequestPath(path) ? { redirect: "error" as const } : {}),
+      ...(config.signal ? { signal: config.signal } : {}),
+    };
 
     let response: Response;
     try {
-      response = await fetch(url, {
-        method: config.method ?? "GET",
-        headers,
-        body: config.body instanceof FormData ? config.body : (typeof config.body === "string" ? config.body : (config.body ? JSON.stringify(config.body) : undefined)),
-        cache: config.cache ?? "no-store",
-      });
-    } catch {
+      response = await fetch(url, fetchInit);
+    } catch (err) {
+      assertSessionUnchanged(beforeSnapshot);
+      if (config.signal?.aborted) {
+        throw err;
+      }
       throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
     }
 
-    if (response.status === 401 && onRefresh && path !== "/api/v1/auth/refresh") {
+    assertSessionUnchanged(beforeSnapshot);
+
+    if (
+      response.status === 401 &&
+      sameOrigin &&
+      options?.onUnauthorized &&
+      SAFE_RETRY_METHODS.has(method) &&
+      !NO_REFRESH_PATHS.has(path) &&
+      !path.startsWith("/api/v1/invites/verify")
+    ) {
       const refreshed = await refreshAuth();
+      assertSessionUnchanged(beforeSnapshot);
+
       if (refreshed) {
-        const newToken = getToken();
-        if (newToken) {
-          headers["Authorization"] = `Bearer ${newToken}`;
-          try {
-            response = await fetch(url, {
-              method: config.method ?? "GET",
-              headers,
-              body: config.body instanceof FormData ? config.body : (typeof config.body === "string" ? config.body : (config.body ? JSON.stringify(config.body) : undefined)),
-              cache: config.cache ?? "no-store",
-            });
-          } catch {
-            throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
+        try {
+          response = await fetch(url, {
+            ...fetchInit,
+            credentials: "same-origin",
+          });
+        } catch (err) {
+          assertSessionUnchanged(beforeSnapshot);
+          if (config.signal?.aborted) {
+            throw err;
           }
+          throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
         }
+        assertSessionUnchanged(beforeSnapshot);
       }
     }
 
     console.debug(`%c${config.method ?? "GET"} %c${path} %c${response.status}`, "color:#64b5f6", "color:#e0e0e0", `color:${response.status < 400 ? "#81c784" : "#e57373"}`);
 
+    assertSessionUnchanged(beforeSnapshot);
     if (response.status === 204) return undefined as T;
 
     let data: unknown;
@@ -347,11 +445,14 @@ export function createApiClient(
         data = await response.json();
       }
     } catch {
+      assertSessionUnchanged(beforeSnapshot);
       if (!response.ok) {
         throw new ApiError(response.status, "UNKNOWN", `Request failed with status ${response.status}`);
       }
       throw new ApiError(0, "PARSE_ERROR", "Invalid response from server");
     }
+
+    assertSessionUnchanged(beforeSnapshot);
 
     if (!response.ok) {
       const body = data as Record<string, unknown>;
@@ -402,18 +503,32 @@ export function createApiClient(
 
   return {
     // Health
-    health: () => request<HealthResponse>("/health"),
-    getHealthDashboard: () => request<HealthDashboardResponse>("/api/v1/health/dashboard"),
+    health: () => request<HealthResponse>("/health", { requestKind: "poll" }),
+    connectivity: (refresh = false) =>
+      request<ConnectivityStatus>(
+        `/api/v1/system/connectivity${refresh ? "?refresh=true" : ""}`,
+        { requestKind: "poll" },
+      ),
+    getHealthDashboard: (requestKind: RequestKind = "poll") =>
+      request<HealthDashboardResponse>("/api/v1/health/dashboard", { requestKind }),
 
     // Auth
     login: (body: LoginRequest) =>
       request<LoginResponse>("/api/v1/auth/login", { method: "POST", body }),
-    refreshToken: (body: RefreshTokenRequest) =>
-      request<LoginResponse>("/api/v1/auth/refresh", { method: "POST", body }),
-    logout: (body: { refresh_token: string }) =>
-      request<Record<string, unknown>>("/api/v1/auth/logout", { method: "POST", body }),
+    refreshSession: () =>
+      request<RefreshResponse>("/api/v1/auth/refresh", { method: "POST" }),
+    logout: () =>
+      request<LogoutResponse>("/api/v1/auth/logout", { method: "POST" }),
     getMe: () =>
       request<CurrentUserResponse>("/api/v1/auth/me"),
+    getWsTicket: (signal?: AbortSignal) =>
+      request<WSTicketResponse>("/api/v1/ws/ticket", { method: "POST", requestKind: "poll", signal }),
+    listBrowserSessions: () =>
+      request<BrowserSession[]>("/api/v1/auth/sessions"),
+    revokeBrowserSession: (sessionId: string) =>
+      request<void>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
+    revokeOtherBrowserSessions: () =>
+      request<{ revoked_count: number }>("/api/v1/auth/sessions/revoke-others", { method: "POST" }),
     listApiKeys: () =>
       request<ApiKeyResponse[]>("/api/v1/auth/api-keys"),
     createApiKey: (body: ApiKeyCreateRequest) =>
@@ -456,22 +571,53 @@ export function createApiClient(
       request<{ server_id: string; discarded: boolean }>(`/api/v1/servers/${serverId}/settings/pending`, {
         method: "DELETE",
       }),
-    deleteServer: (serverId: string) =>
-      request<void>(`/api/v1/servers/${serverId}`, { method: "DELETE" }),
-    getServerRuntime: (serverId: string) =>
-      request<import("@/server_manager/types").RuntimeDiagnosticsResponse>(`/api/v1/servers/${serverId}/runtime`),
-    startServer: (serverId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, { method: "POST" }),
+    deleteServer: (serverId: string, artifacts?: DeleteServerArtifacts) =>
+      request<void>(`/api/v1/servers/${serverId}`, {
+        method: "DELETE",
+        params: artifacts && {
+          backup_disposition: artifacts.backup_disposition,
+          template_disposition: artifacts.template_disposition,
+        },
+      }),
+    previewRuntimeDrain: () =>
+      request<{ targets: RuntimeDrainTarget[]; confirmation: string }>("/api/v1/runtime/drain"),
+    executeRuntimeDrain: (confirmation: string) =>
+      request<{ results: RuntimeDrainResult[] }>("/api/v1/runtime/drain", {
+        method: "POST",
+        body: { confirmation },
+      }),
+    getUpdate: () =>
+      request<{ current: string; native: boolean; receipt: { tag: string; revision: string } | null }>("/api/v1/update"),
+    previewUpdate: (body: { tag: string; sha256: string }) =>
+      request<{ authorization: string; current: string; tag: string; revision: string; minimum_bytes: number }>(
+        "/api/v1/update/preview", { method: "POST", body },
+      ),
+    getServerRuntime: (serverId: string, branch?: string) =>
+      request<import("@/server_manager/types").RuntimeDiagnosticsResponse>(
+        `/api/v1/servers/${serverId}/runtime`,
+        branch ? { params: { branch } } : undefined,
+      ),
+    startServer: (serverId: string, lastCommit = false) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, {
+        method: "POST", params: lastCommit ? { start_on_last_commit: "true" } : undefined,
+      }),
+    getServerIsolation: (serverId: string) =>
+      request<{ isolated: boolean }>(`/api/v1/servers/${serverId}/isolation`),
+    isolateServer: (serverId: string) =>
+      request<{ isolated: boolean }>(`/api/v1/servers/${serverId}/isolation`, { method: "POST" }),
     stopServer: (serverId: string, reason?: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/stop`, { method: "POST", body: { reason: reason ?? "" } }),
-    restartServer: (serverId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/restart`, { method: "POST" }),
+    restartServer: (serverId: string, lastCommit = false) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/restart`, {
+        method: "POST", params: lastCommit ? { start_on_last_commit: "true" } : undefined,
+      }),
     retryProvisioning: (serverId: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/retry-provisioning`, { method: "POST" }),
-    getServerConsole: (serverId: string, tail?: number, branch?: string) =>
+    getServerConsole: (serverId: string, tail?: number, branch?: string, sinceStart = false) =>
       request<ConsoleResponse>(`/api/v1/servers/${serverId}/console`, {
         params: {
           tail: tail?.toString(),
+          since_start: sinceStart ? "true" : undefined,
           branch: branch && branch !== "main" ? branch : undefined,
         },
       }),
@@ -524,32 +670,15 @@ export function createApiClient(
         method: "POST",
         body,
       }),
-    runIsolatedTest: (serverId: string, body: RunIsolatedTestRequest) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/tests`, {
-        method: "POST",
-        body,
-      }),
-    getServerTestRuns: (serverId: string, limit?: number) =>
-      request<ServerTestRun[]>(`/api/v1/servers/${serverId}/versioning/tests`, {
-        params: { limit: limit?.toString() },
-      }),
-    getTestStatus: (serverId: string, testId: string) =>
-      request<ServerTestRun>(`/api/v1/servers/${serverId}/versioning/tests/${testId}`),
-    discardTest: (serverId: string, testId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/tests/${testId}/discard`, {
-        method: "POST",
-      }),
-    getBotSettings: (serverId: string) =>
-      request<BotSettings>(`/api/v1/servers/${serverId}/versioning/settings`),
-    updateBotSettings: (serverId: string, body: BotSettingsRequest) =>
-      request<BotSettings>(`/api/v1/servers/${serverId}/versioning/settings`, {
+    getVersioningSettings: (serverId: string) =>
+      request<VersioningSettings>(`/api/v1/servers/${serverId}/versioning/settings`),
+    updateVersioningSettings: (serverId: string, body: VersioningSettingsRequest) =>
+      request<VersioningSettings>(`/api/v1/servers/${serverId}/versioning/settings`, {
         method: "PUT",
         body,
       }),
-    getPreflightStatus: (serverId: string, botCount?: number) =>
-      request<PreflightStatus>(`/api/v1/servers/${serverId}/versioning/preflight`, {
-        params: { bot_count: botCount?.toString() },
-      }),
+    getPreflightStatus: (serverId: string) =>
+      request<PreflightStatus>(`/api/v1/servers/${serverId}/versioning/preflight`),
 
     // Live refresh, snapshots & secret vault
     mergeServerCommits: (serverId: string, body: MergeCommitsRequest) =>
@@ -559,10 +688,14 @@ export function createApiClient(
       }),
     getRefreshState: (serverId: string) =>
       request<RefreshStateResponse>(`/api/v1/servers/${serverId}/versioning/refresh`),
-    refreshServer: (serverId: string, body?: RefreshServerRequest) =>
+    previewVersioningRefresh: (serverId: string, targetMainSha?: string) =>
+      request<EditPreview>(`/api/v1/servers/${serverId}/versioning/refresh/preview`, {
+        params: { target_main_sha: targetMainSha },
+      }),
+    refreshServer: (serverId: string, body: RefreshServerRequest) =>
       request<RefreshActionResponse>(`/api/v1/servers/${serverId}/versioning/refresh`, {
         method: "POST",
-        body: body ?? {},
+        body,
       }),
     rollbackRefresh: (serverId: string, body?: RollbackRefreshRequest) =>
       request<RefreshActionResponse>(`/api/v1/servers/${serverId}/versioning/rollback`, {
@@ -591,11 +724,22 @@ export function createApiClient(
         `/api/v1/servers/${serverId}/versioning/class-c/snapshots/${encodeURIComponent(snapshotId)}/restore`,
         { method: "POST" },
       ),
-    deleteClassCSnapshot: (serverId: string, snapshotId: string) =>
-      request<{ status: string; server_id: string; snapshot_id: string }>(
+    deleteClassCSnapshot: (
+      serverId: string,
+      snapshotId: string,
+      opts?: { unpinOnly?: boolean; force?: boolean },
+    ) => {
+      const params: Record<string, string> = {};
+      if (opts?.unpinOnly) params.unpin_only = "true";
+      if (opts?.force) params.force = "true";
+      return request<{ status: string; server_id: string; snapshot_id: string }>(
         `/api/v1/servers/${serverId}/versioning/class-c/snapshots/${encodeURIComponent(snapshotId)}`,
-        { method: "DELETE" },
-      ),
+        {
+          method: "DELETE",
+          params: Object.keys(params).length > 0 ? params : undefined,
+        },
+      );
+    },
     listDynamicClassC: (serverId: string) =>
       request<DynamicClassCEntry[]>(`/api/v1/servers/${serverId}/versioning/class-c/dynamic`),
     resetDynamicClassC: (serverId: string, path: string) =>
@@ -813,36 +957,6 @@ export function createApiClient(
         },
       ),
 
-    // Test Definitions & Evidence
-    getTestDefinitions: (serverId: string) =>
-      request<TestDefinition[]>(`/api/v1/servers/${serverId}/versioning/test-definitions`),
-    createTestDefinition: (serverId: string, body: CreateTestDefinitionRequest) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/test-definitions`, {
-        method: "POST",
-        body,
-      }),
-    updateTestDefinition: (
-      serverId: string,
-      definitionId: string,
-      body: Partial<CreateTestDefinitionRequest>,
-    ) =>
-      request<Record<string, unknown>>(
-        `/api/v1/servers/${serverId}/versioning/test-definitions/${definitionId}`,
-        {
-          method: "PUT",
-          body,
-        },
-      ),
-    deleteTestDefinition: (serverId: string, definitionId: string) =>
-      request<Record<string, unknown>>(
-        `/api/v1/servers/${serverId}/versioning/test-definitions/${definitionId}`,
-        {
-          method: "DELETE",
-        },
-      ),
-    getTestEvidence: (serverId: string, testId: string) =>
-      request<EvidenceBundle>(`/api/v1/servers/${serverId}/versioning/tests/${testId}/evidence`),
-
     // Materializations & Import Reviews
     getMaterializations: (serverId: string) =>
       request<MaterializationListItemResponse[]>(
@@ -903,36 +1017,6 @@ export function createApiClient(
           body: { source },
         },
       ),
-    autoCommitLiveChanges: (serverId: string, body?: AutoCommitLiveChangesRequest) =>
-      request<AutoCommitLiveChangesResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/auto-commit`,
-        {
-          method: "POST",
-          body: body || { branch: "main" },
-        },
-      ),
-    confirmImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/confirm`,
-        {
-          method: "POST",
-        },
-      ),
-    dismissImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/dismiss`,
-        {
-          method: "POST",
-        },
-      ),
-    revertImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/revert`,
-        {
-          method: "POST",
-        },
-      ),
-
     // Branch Management, Tags & Diffing
     archiveBranch: (serverId: string, branchName: string) =>
       request<Record<string, unknown>>(
@@ -983,9 +1067,12 @@ export function createApiClient(
       request<Record<string, unknown>>(`/api/v1/backups/${backupId}/restore`, { method: "POST" }),
     verifyBackup: (backupId: string) =>
       request<VerifyBackupResponse>(`/api/v1/backups/${backupId}/verify`, { method: "POST" }),
-    convertToAdvanced: (serverId: string) =>
+    previewConversion: (serverId: string, direction: "to-advanced" | "to-simple") =>
+      request<EditPreview>(`/api/v1/servers/${serverId}/convert/preview`, { params: { direction } }),
+    convertToAdvanced: (serverId: string, body: { edit_selection: EditSelection }) =>
       request<ConvertToAdvancedResponse>(`/api/v1/servers/${serverId}/convert/to-advanced`, {
         method: "POST",
+        body,
       }),
     convertToSimple: (serverId: string, body: ConvertToSimpleRequest) =>
       request<ConvertToSimpleResponse>(`/api/v1/servers/${serverId}/convert/to-simple`, {
@@ -994,6 +1081,10 @@ export function createApiClient(
       }),
 
     // Plugins
+    reconcilePlugins: (serverId: string) =>
+      request<{ server_id: string; added: string[]; removed: string[] }>(
+        `/api/v1/servers/${serverId}/plugins/reconcile`, { method: "POST" },
+      ),
     listPlugins: async (serverId: string, branch?: string) => {
       let hasUncommitted = false;
       const items = await request<PluginResponse[]>(`/api/v1/servers/${serverId}/plugins`, {
@@ -1061,6 +1152,8 @@ export function createApiClient(
       sort?: string,
       gameVersion?: string,
       compatibleOnly?: boolean,
+      branch?: string,
+      facets?: MarketplaceFacets,
     ) =>
       request<PluginSearchResultsResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/search`, {
         params: {
@@ -1071,7 +1164,10 @@ export function createApiClient(
           loader,
           sort: sort && sort !== "relevance" ? sort : undefined,
           game_version: gameVersion || undefined,
+          category: facets?.category,
+          server_side: facets?.serverSide,
           compatible_only: compatibleOnly ? "true" : undefined,
+          branch: branch || undefined,
         },
       }),
     // Global variant: server-independent marketplace search (no server_id in the path).
@@ -1083,6 +1179,7 @@ export function createApiClient(
       loader?: string,
       sort?: string,
       gameVersion?: string,
+      facets?: MarketplaceFacets,
     ) =>
       request<PluginSearchResultsResponse>(`/api/v1/marketplace/search`, {
         params: {
@@ -1093,6 +1190,8 @@ export function createApiClient(
           loader,
           sort: sort && sort !== "relevance" ? sort : undefined,
           game_version: gameVersion || undefined,
+          category: facets?.category,
+          server_side: facets?.serverSide,
         },
       }),
     getMarketplaceProject: (projectId: string) =>
@@ -1101,9 +1200,15 @@ export function createApiClient(
       request<PluginVersionsResponse>(`/api/v1/marketplace/projects/${projectId}/versions`, {
         params: { limit: limit?.toString(), offset: offset?.toString() },
       }),
-    getProjectVersions: (serverId: string, projectId: string, limit?: number, offset?: number) =>
+    getProjectVersions: (
+      serverId: string,
+      projectId: string,
+      limit?: number,
+      offset?: number,
+      branch?: string,
+    ) =>
       request<PluginVersionsResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/projects/${projectId}/versions`, {
-        params: { limit: limit?.toString(), offset: offset?.toString() },
+        params: { limit: limit?.toString(), offset: offset?.toString(), branch: branch || undefined },
       }),
     installFromMarketplace: (serverId: string, body: InstallModrinthPluginRequest, branch?: string) =>
       request<InstallModrinthPluginResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/install`, {
@@ -1113,10 +1218,13 @@ export function createApiClient(
       }),
 
     // Monitoring & Health
-    getMetrics: (serverId: string, limit?: number) =>
-      request<MetricsSnapshot[]>("/api/v1/monitoring/metrics", { params: { server_id: serverId, limit: limit?.toString() } }),
-    getServerHealthStatus: (serverId: string) =>
-      request<ServerHealthStatusResponse>(`/api/v1/health/status/${serverId}`),
+    getMetrics: (serverId: string, limit?: number, requestKind: RequestKind = "poll", branch?: string) =>
+      request<MetricsSnapshot[]>("/api/v1/monitoring/metrics", {
+        params: { server_id: serverId, limit: limit?.toString(), branch },
+        requestKind,
+      }),
+    getServerHealthStatus: (serverId: string, requestKind: RequestKind = "poll") =>
+      request<ServerHealthStatusResponse>(`/api/v1/health/status/${serverId}`, { requestKind }),
     listAlerts: () =>
       request<Record<string, unknown>[]>("/api/v1/monitoring/alerts"),
     createAlertRule: (serverId: string, body: CreateAlertRuleRequest) =>
@@ -1152,26 +1260,16 @@ export function createApiClient(
       const formData = new FormData();
       formData.append("file", file);
 
-      let token = getToken();
-      const shouldProactivelyRefresh = isTokenExpiring
-        ? isTokenExpiring(token)
-        : (!token || isTokenExpiredOrNearExpiry(token, 30) || (useAuthStore.getState().isTokenExpiringSoon ? useAuthStore.getState().isTokenExpiringSoon(30) : false));
-
-      if (shouldProactivelyRefresh && onRefresh) {
-        const refreshed = await refreshAuth();
-        if (refreshed) {
-          token = getToken();
-        }
-      }
-
       if (typeof XMLHttpRequest !== "undefined") {
         return new Promise<ScanResult>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
           const url = buildUrl(baseUrl, "/api/v1/servers/import/upload");
+          const sameOrigin = isSameOriginUrl(url);
           xhr.open("POST", url);
+          xhr.withCredentials = sameOrigin;
 
-          if (token) {
-            xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+          if (sameOrigin) {
+            xhr.setRequestHeader("X-ONX-Intent", "1");
           }
 
           if (xhr.upload && onProgress) {
@@ -1183,13 +1281,26 @@ export function createApiClient(
             };
           }
 
+          const snapshot = getAuthSessionSnapshot();
+          function assertSessionUnchangedForUpload() {
+            try {
+              assertSessionUnchanged(snapshot);
+            } catch (error) {
+              reject(error);
+            }
+          }
+
           xhr.onload = () => {
+            assertSessionUnchangedForUpload();
             let json: Record<string, unknown>;
             try {
               json = JSON.parse(xhr.responseText);
             } catch {
               if (xhr.status >= 200 && xhr.status < 300) {
                 return reject(new ApiError(0, "PARSE_ERROR", "Invalid response from server"));
+              }
+              if (xhr.status === 413) {
+                return reject(new ApiError(413, "UPLOAD_TOO_LARGE", "The upload is larger than the limit configured by the panel proxy."));
               }
               return reject(new ApiError(xhr.status, "UNKNOWN", `Request failed with status ${xhr.status}`));
             }
@@ -1202,7 +1313,8 @@ export function createApiClient(
                   ? json.detail
                   : ((json?.error as string) || `Upload failed with status ${xhr.status}`);
               const errDetail = (json?.detail as Record<string, unknown> | unknown[] | string | null) ?? null;
-              reject(new ApiError(xhr.status, "UPLOAD_FAILED", errMsg, errDetail));
+              const errCode = typeof json?.error_code === "string" ? json.error_code : "UPLOAD_FAILED";
+              reject(new ApiError(xhr.status, errCode, errMsg, errDetail));
             }
           };
 
@@ -1233,8 +1345,18 @@ export function createApiClient(
       request<import("@/server_manager/types").FileItem[]>(`/api/v1/servers/${serverId}/files`, { params: { path, branch, scope } }),
     readServerFileContent: (serverId: string, path: string, branch?: string, scope?: string) =>
       request<import("@/server_manager/types").FileContentResponse>(`/api/v1/servers/${serverId}/files/content`, { params: { path, branch, scope } }),
-    writeServerFileContent: (serverId: string, path: string, content: string, branch?: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/content`, { method: "PUT", params: { path, branch }, body: { content } }),
+    writeServerFileContent: (
+      serverId: string,
+      path: string,
+      content: string,
+      branch?: string,
+      options?: { createOnly?: boolean },
+    ) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/content`, {
+        method: "PUT",
+        params: { path, branch },
+        body: options?.createOnly ? { content, create_only: true } : { content },
+      }),
     deleteServerFile: (serverId: string, path: string, branch?: string) =>
       request<void>(`/api/v1/servers/${serverId}/files`, { method: "DELETE", params: { path, branch } }),
     uploadServerFile: (serverId: string, path: string, file: File, branch?: string) => {
@@ -1243,7 +1365,7 @@ export function createApiClient(
       return request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/upload`, { method: "POST", params: { path, branch }, body: formData });
     },
     downloadServerFile: (serverId: string, path: string, branch?: string, scope?: string) =>
-      request<Blob>(`/api/v1/servers/${serverId}/files/download`, { params: { path, branch, scope }, responseType: "blob" }),
+      request<Blob>(serverFileDownloadPath(serverId), { params: { path, branch, scope }, responseType: "blob" }),
     mkdirServerDirectory: (serverId: string, path: string, folderName?: string, branch?: string) => {
       const fullPath = folderName
         ? (path ? `${path.replace(/\/+$/, "")}/${folderName.replace(/^\/+/, "")}` : folderName)
@@ -1253,6 +1375,12 @@ export function createApiClient(
         params: { path: fullPath, branch },
       });
     },
+
+    resolveAddonConfig: (serverId: string, body: ResolveAddonConfigRequest) =>
+      request<ResolveAddonConfigResponse>(`/api/v1/servers/${serverId}/files/resolve-addon-config`, {
+        method: "POST",
+        body,
+      }),
 
     // Live State Files (Class C)
     listLiveStateFiles: (serverId: string, path: string = "/") =>
@@ -1288,9 +1416,14 @@ export function createApiClient(
       });
     },
     configureCredentials: (body: ConfigureCredentialsRequest) =>
-      request<BootstrapResponse>("/api/v1/setup/credentials", { method: "POST", body }),
+      request<ConfigureCredentialsResponse>("/api/v1/setup/credentials", { method: "POST", body }),
     updateAccessMode: (body: { access_mode: string }) =>
       request<SystemStatusResponse>("/api/v1/setup/access-mode", { method: "PUT", body }),
+    setLocalCapabilityRequired: (required: boolean) =>
+      request<{ require_local_capability: boolean }>("/api/v1/setup/local-capability", {
+        method: "PUT",
+        body: { require_local_capability: required },
+      }),
     listInvites: () =>
       request<InvitationItem[]>("/api/v1/invites"),
     createInvite: (body: CreateInviteRequest) =>
@@ -1306,31 +1439,37 @@ export function createApiClient(
       request<AcceptInviteResponse>("/api/v1/invites/accept", { method: "POST", body }),
 
     // Exposure - Panel & Agent
-    getPanelExposure: () =>
-      request<PanelExposureResponse>("/api/v1/exposure/panel"),
+    getPanelExposure: (requestKind: RequestKind = "poll") =>
+      request<PanelExposureResponse>("/api/v1/exposure/panel", { requestKind }),
     setPanelExposure: (body: PanelExposureUpdateRequest) =>
       request<PanelExposureResponse>("/api/v1/exposure/panel", {
         method: "PUT",
         body,
       }),
-    getAgentStatus: () =>
-      request<AgentStatusResponse>("/api/v1/exposure/agent"),
-    generateClaim: () =>
-      request<ClaimResponse>("/api/v1/exposure/agent/claim", {
-        method: "POST",
-      }),
+    getAgentStatus: (requestKind: RequestKind = "poll") =>
+      request<AgentStatusResponse>("/api/v1/exposure/agent", { requestKind }),
+    generateClaim: (action: ClaimAction = "authorize") => {
+      const query = action === "authorize" ? "" : `?${action}=true`;
+      return request<ClaimResponse>(`/api/v1/exposure/agent/claim${query}`, { method: "POST" });
+    },
     resetAgent: () =>
       request<AgentStatusResponse>("/api/v1/exposure/agent/reset", {
         method: "POST",
       }),
 
     // Server Exposure & Targets
-    getServerExposure: (serverId: string, branch?: string, probe?: boolean) => {
+    getServerExposure: (
+      serverId: string,
+      branch?: string,
+      probe?: boolean,
+      requestKind: RequestKind = "poll",
+    ) => {
       const params: Record<string, string | undefined> = {};
       if (branch && branch !== "main") params.branch = branch;
       if (probe) params.probe = "true";
       return request<ServerExposureResponse>(`/api/v1/servers/${serverId}/exposure`, {
         params: Object.keys(params).length > 0 ? params : undefined,
+        requestKind,
       });
     },
     setServerExposure: (serverId: string, body: ServerExposureUpdateRequest, branch?: string) =>
@@ -1366,9 +1505,10 @@ export function createApiClient(
         params: branch && branch !== "main" ? { branch } : undefined,
         body,
       }),
-    deleteExposureTarget: (serverId: string, targetId: string) =>
+    deleteExposureTarget: (serverId: string, targetId: string, branch?: string) =>
       request<void>(`/api/v1/servers/${serverId}/ports/${targetId}`, {
         method: "DELETE",
+        params: branch && branch !== "main" ? { branch } : undefined,
       }),
     listServerPorts: (serverId: string) =>
       request<RegisteredPortResponse[]>(`/api/v1/servers/${serverId}/ports`),
@@ -1411,6 +1551,8 @@ export function createApiClient(
     // Host Loader Environment Cache
     listLecEntries: () =>
       request<LecEntryResponse[]>("/api/v1/lec/entries"),
+    getCacheUsage: () =>
+      request<CacheUsageResponse>("/api/v1/lec/usage"),
     prewarmLecEntry: (body: LecPrewarmRequest) =>
       request<LecPrewarmResponse>("/api/v1/lec/prewarm", {
         method: "POST",
@@ -1434,19 +1576,31 @@ export function createApiClient(
       ),
 
     // Modpack inspect & install
-    inspectModpack: (
+    inspectModpack: async (
       serverId: string,
-      file: File,
+      source: File | { modrinthVersionId: string; modrinthProjectId?: string },
       options?: {
         format?: "auto" | "mrpack" | "curseforge";
         project_id?: string;
         version_id?: string;
         install_optional_server_files?: boolean;
+        branch?: string | null;
+        onUploadProgress?: (percent: number) => void;
+        inspectionId?: string;
+        signal?: AbortSignal;
       },
-    ) => {
+    ): Promise<ModpackInspectResponse> => {
       const formData = new FormData();
-      formData.append("file", file);
-      if (options?.format) formData.append("format", options.format);
+      if (source instanceof File) {
+        formData.append("file", source);
+        if (options?.format) formData.append("format", options.format);
+      } else {
+        formData.append("modrinth_version_id", source.modrinthVersionId);
+        if (source.modrinthProjectId) {
+          formData.append("modrinth_project_id", source.modrinthProjectId);
+        }
+        if (options?.inspectionId) formData.append("inspection_id", options.inspectionId);
+      }
       if (options?.project_id) formData.append("project_id", options.project_id);
       if (options?.version_id) formData.append("version_id", options.version_id);
       if (options?.install_optional_server_files !== undefined) {
@@ -1455,10 +1609,125 @@ export function createApiClient(
           options.install_optional_server_files ? "true" : "false",
         );
       }
-      return request<ModpackInspectResponse>(
-        `/api/v1/servers/${serverId}/modpacks/inspect`,
-        { method: "POST", body: formData },
-      );
+      if (options?.branch && options.branch.trim()) {
+        formData.append("branch", options.branch.trim());
+      }
+
+      const path = `/api/v1/servers/${serverId}/modpacks/inspect`;
+
+      if (typeof XMLHttpRequest !== "undefined") {
+        if (options?.signal?.aborted) {
+          throw new ApiError(0, "ABORTED", "Modpack upload cancelled.");
+        }
+
+        return new Promise<ModpackInspectResponse>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          const url = buildUrl(baseUrl, path);
+          const sameOrigin = isSameOriginUrl(url);
+          xhr.open("POST", url);
+          xhr.withCredentials = sameOrigin;
+
+          if (sameOrigin) {
+            xhr.setRequestHeader("X-ONX-Intent", "1");
+          }
+
+          const cleanupSignal = () => {
+            if (options?.signal) {
+              options.signal.removeEventListener("abort", handleAbort);
+            }
+          };
+
+          const handleAbort = () => {
+            xhr.abort();
+          };
+
+          if (options?.signal) {
+            options.signal.addEventListener("abort", handleAbort, { once: true });
+          }
+
+          if (xhr.upload && options?.onUploadProgress) {
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable && event.total > 0) {
+                const percent = Math.min(
+                  100,
+                  Math.max(0, Math.round((event.loaded / event.total) * 100)),
+                );
+                options.onUploadProgress?.(percent);
+              }
+            };
+          }
+
+          xhr.onload = () => {
+            cleanupSignal();
+            let json: Record<string, unknown>;
+            try {
+              json = JSON.parse(xhr.responseText);
+            } catch {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                return reject(
+                  new ApiError(0, "PARSE_ERROR", "Invalid response from server"),
+                );
+              }
+              return reject(
+                new ApiError(
+                  xhr.status,
+                  "UNKNOWN",
+                  `Request failed with status ${xhr.status}`,
+                ),
+              );
+            }
+
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(json as unknown as ModpackInspectResponse);
+            } else {
+              const nestedErr =
+                typeof json?.error === "object" && json.error !== null
+                  ? (json.error as Record<string, unknown>)
+                  : null;
+              const errCode =
+                (typeof nestedErr?.code === "string" && nestedErr.code) ||
+                (typeof json?.code === "string" && json.code) ||
+                (typeof json?.error_code === "string" && json.error_code) ||
+                "UPLOAD_FAILED";
+              const errMsg =
+                (typeof nestedErr?.message === "string" && nestedErr.message) ||
+                (typeof json?.message === "string" && json.message) ||
+                (typeof json?.detail === "string" ? json.detail : null) ||
+                (typeof json?.error === "string" ? json.error : null) ||
+                `Modpack inspect failed with status ${xhr.status}`;
+              const errDetail =
+                ((nestedErr?.details ??
+                  nestedErr?.detail ??
+                  json?.detail ??
+                  null) as Record<string, unknown> | unknown[] | string | null);
+              reject(new ApiError(xhr.status, errCode, errMsg, errDetail));
+            }
+          };
+
+          xhr.onerror = () => {
+            cleanupSignal();
+            reject(
+              new ApiError(
+                0,
+                "NETWORK_ERROR",
+                "Unable to reach server. Check your connection.",
+              ),
+            );
+          };
+
+          xhr.onabort = () => {
+            cleanupSignal();
+            reject(new ApiError(0, "ABORTED", "Modpack upload cancelled."));
+          };
+
+          xhr.send(formData);
+        });
+      }
+
+      return request<ModpackInspectResponse>(path, {
+        method: "POST",
+        body: formData,
+      });
     },
     installModpack: (serverId: string, body: ModpackInstallRequest) =>
       request<ModpackInstallResponse>(
@@ -1537,9 +1806,12 @@ export function createApiClient(
         body,
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       }),
-    getOperation: (operationId: string) =>
-      request<OperationDetail>(`/api/v1/operations/${operationId}`),
-    listOperations: (params?: { target_type?: string; target_id?: string; status?: string; limit?: number }) =>
+    getOperation: (operationId: string, signal?: AbortSignal) =>
+      request<OperationDetail>(`/api/v1/operations/${operationId}`, { signal }),
+    listOperations: (
+      params?: { target_type?: string; target_id?: string; status?: string; limit?: number },
+      signal?: AbortSignal,
+    ) =>
       request<OperationSummary[]>("/api/v1/operations", {
         params: params
           ? {
@@ -1549,6 +1821,7 @@ export function createApiClient(
               limit: params.limit !== undefined ? String(params.limit) : undefined,
             }
           : undefined,
+        signal,
       }),
     cancelOperation: (operationId: string, idempotencyKey?: string) =>
       request<OperationDetail>(`/api/v1/operations/${operationId}/cancel`, {
@@ -1560,7 +1833,8 @@ export function createApiClient(
         method: "POST",
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       }),
-    getHostResources: () => request<HostResourceBudget>("/api/v1/monitoring/host-resources"),
+    getHostResources: (requestKind: RequestKind = "poll") =>
+      request<HostResourceBudget>("/api/v1/monitoring/host-resources", { requestKind }),
   };
 }
 

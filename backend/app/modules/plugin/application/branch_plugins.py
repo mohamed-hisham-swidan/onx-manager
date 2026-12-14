@@ -1,7 +1,8 @@
 """Branch-scoped plugin and mod management via host CAS and branch ``onx-jars.lock.json``.
 
 In Advanced mode:
-- ``main`` is strictly read-only for plugins/mods (fails closed with ``BranchProtectedError``).
+- A protected ``main`` is read-only for plugins/mods (fails closed with
+  ``BranchProtectedError``); an unprotected ``main`` is writable like any branch.
 - Working branches (``branch != "main"``) read from and write to
   ``<server_root>/.onx/worktrees/<branch>/onx-jars.lock.json`` and ingest JAR
   bytes into the host SHA-256 ``ArtifactCas``. They NEVER read or mutate
@@ -19,6 +20,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,6 @@ from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
     BranchProtectedError,
-    BranchRuntimeActiveError,
     ConflictError,
     CorruptedDownloadError,
     DownloadError,
@@ -62,6 +63,7 @@ from app.modules.plugin.infrastructure.addon_fs import (
 )
 from app.modules.plugin.infrastructure.jar_metadata_parser import (
     ModMetadata,
+    check_jar_java_compatibility,
     parse_jar_metadata,
     validate_addon_jar,
 )
@@ -69,6 +71,7 @@ from app.modules.plugin.infrastructure.providers import build_plugin_catalog_pro
 from app.modules.plugin.infrastructure.providers.base import PluginFile
 from app.modules.server.domain.aggregate import Server
 from app.modules.versioning.application.lockfile_service import LockfileService
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.domain.lockfile import (
     EnvServer,
     LoaderRef,
@@ -189,8 +192,19 @@ def resolve_branch_lockfile(
 ) -> LockfileV21 | None:
     """Resolve the authoritative lockfile for ``branch_name`` (worktree -> Git ref -> host)."""
     eff_layout = layout or resolve_host_state_layout()
+    if commit_sha:
+        repo_dir = eff_layout.repo_dir(server_id)
+        repo_git = repo_dir / "repo.git"
+        if not repo_git.is_dir() or not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit_sha):
+            return None
+        runner = GitRunner(repo_path=repo_git, config_path=repo_dir / "gitconfig")
+        result = runner.run("show", f"{commit_sha}:{LOCKFILE_RELPATH}", check=False)
+        return parse_lockfile(result.stdout.encode("utf-8")) if result.returncode == 0 else None
+
     branch_svc = GitBranchService(eff_layout)
-    git_info = branch_svc.get_branch(server_id, server_root, branch_name)
+    git_info = None
+    with contextlib.suppress(Exception):
+        git_info = branch_svc.get_branch(server_id, server_root, branch_name)
     if git_info is not None and git_info.worktree_path and git_info.worktree_path.is_dir():
         with contextlib.suppress(Exception):
             check_not_symlink_or_reparse(git_info.worktree_path)
@@ -198,21 +212,15 @@ def resolve_branch_lockfile(
             if raw_bytes is not None:
                 return parse_lockfile(raw_bytes)
 
-    ref_candidates = [commit_sha, f"refs/heads/{branch_name}"]
-    for ref in ref_candidates:
-        if not ref:
-            continue
-        with contextlib.suppress(Exception):
-            repo_dir = eff_layout.repo_dir(server_id)
-            runner = GitRunner(
-                repo_path=repo_dir / "repo.git",
-                config_path=repo_dir / "gitconfig",
-            )
-            res = runner.run("show", f"{ref}:{LOCKFILE_RELPATH}", check=False)
-            if res.returncode == 0 and res.stdout:
-                return parse_lockfile(res.stdout.encode("utf-8"))
+    head = _read_head_lockfile(eff_layout, server_id, branch_name)
+    if head is not None:
+        return head
 
-    return LockfileService(eff_layout).read(server_id)
+    # Fail closed for non-main branches instead of silently leaking host
+    # main lockfile when the target branch lockfile is explicitly missing.
+    if branch_name == "main":
+        return LockfileService(eff_layout).read(server_id)
+    return None
 
 
 def sync_lockfile_addons_to_dir(
@@ -374,17 +382,17 @@ def _resolve_worktree_and_lockfile(
     if git_info is None:
         raise NotFoundError(f"Branch '{branch_name}' not found on server '{server.id}'")
 
-    if require_writable:
-        if branch_name == MAIN_BRANCH:
+    if require_writable and branch_name == MAIN_BRANCH:
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            branch_blocks_direct_commit_sync,
+        )
+
+        if branch_blocks_direct_commit_sync(str(server.id), branch_name):
             raise BranchProtectedError(
                 "Branch 'main' is protected in Advanced Mode. Switch to or create a working "
                 "branch to install, toggle, or remove plugins."
             )
-        if git_info.worktree_locked:
-            raise BranchRuntimeActiveError(
-                f"Cannot modify plugins while branch '{branch_name}' runtime is active "
-                f"({git_info.worktree_lock_reason or 'locked'}). Stop the branch container first."
-            )
+
 
     worktree = git_info.worktree_path
     if worktree is None or not worktree.is_dir():
@@ -648,6 +656,34 @@ def list_branch_plugins(
     return results, has_uncommitted
 
 
+def _branch_mutation(operation):
+    @wraps(operation)
+    async def run(*, server: Server, branch_name: str, layout=None, **kwargs):
+        from sqlalchemy import select
+
+        from app.core.persistence.db import database
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        layout = layout or resolve_host_state_layout()
+        async with RepoLeaseManager(locks_dir=layout.locks).acquire(
+            str(server.id), holder=operation.__name__
+        ):
+            if branch_name != MAIN_BRANCH:
+                async with database.session_factory() as session:
+                    row = await session.scalar(
+                        select(ServerBranchModel).where(
+                            ServerBranchModel.server_id == str(server.id),
+                            ServerBranchModel.name == branch_name,
+                        )
+                    )
+                    if row and (row.status == "archived" or row.is_protected):
+                        raise BranchProtectedError(f"Branch '{branch_name}' is read-only")
+            return await operation(server=server, branch_name=branch_name, layout=layout, **kwargs)
+
+    return run
+
+
+@_branch_mutation
 async def install_branch_modrinth_plugin(
     *,
     server: Server,
@@ -672,6 +708,7 @@ async def install_branch_modrinth_plugin(
 
     eff_provider = provider or build_plugin_catalog_provider()
     mc_ver = minecraft_version or _effective_branch_mc(lockfile, server)
+    all_candidates: list[Any] = []
     if version_id:
         try:
             ver = await eff_provider.get_version(version_id)
@@ -708,6 +745,7 @@ async def install_branch_modrinth_plugin(
                 f"Minecraft {mc_ver} compatibility."
             )
             notice_kind = "version_mismatch"
+        all_candidates = [ver]
     else:
         try:
             page = await eff_provider.get_project_versions(project_id)
@@ -721,37 +759,9 @@ async def install_branch_modrinth_plugin(
         ver = selection.selected
         notice = selection.notice
         notice_kind = selection.notice_kind
-
-    plugin_file: PluginFile | None = None
-    for f in ver.files:
-        if f.primary:
-            plugin_file = f
-            break
-    if plugin_file is None and ver.files:
-        plugin_file = ver.files[0]
-    if plugin_file is None:
-        raise InvalidValueError(
-            field="version.files",
-            value=ver.version_id,
-            reason="version has no downloadable file",
-        )
-
-    raw_filename = plugin_file.filename
-    if not raw_filename or ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename:
-        raise InvalidValueError(
-            field="filename", value=raw_filename, reason="Invalid plugin filename"
-        )
+        all_candidates = list(selection.available)
 
     addon_dir_name = get_addon_dir_name(server_type)
-    target_path = sanitize_addon_filename(raw_filename, worktree / addon_dir_name)
-    safe_filename = target_path.name
-    relpath = validate_canonical_relpath(f"{addon_dir_name}/{safe_filename}")
-
-    if any(f.path.casefold() == relpath.casefold() for f in lockfile.files):
-        raise ConflictError(
-            f"A file named '{safe_filename}' already exists on branch '{branch_name}'"
-        )
-
     project_info = None
     if hasattr(eff_provider, "get_project"):
         with contextlib.suppress(Exception):
@@ -776,65 +786,174 @@ async def install_branch_modrinth_plugin(
             http_status=422,
         )
 
-    if not plugin_file.sha1 and not plugin_file.sha512:
-        raise CorruptedDownloadError(
-            plugin_file.url,
-            "catalog supplied neither sha1 nor sha512 checksum for verification",
-        )
-    content = await eff_provider.download(
-        plugin_file.url,
-        expected_sha1=plugin_file.sha1 or None,
-        expected_sha512=plugin_file.sha512 or None,
-    )
-
-    try:
-        meta = validate_addon_jar(
-            safe_filename,
-            content,
-            server_type=server_type,
-        )
-    except (InvalidJarError, InvalidPluginJarError) as exc:
-        raise MCSError(
-            message=(
-                f"Downloaded addon '{safe_filename}' is incompatible with "
-                f"'{server_type}': {exc.message}"
-            ),
-            code="NO_COMPATIBLE_VERSION",
-            http_status=422,
-        ) from exc
-
     allowed_loaders = compatible_loaders_for_server(server_type)
-    meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
-    if (
-        meta_loader
-        and server_type.strip().lower() in LOADER_COMPATIBILITY
-        and allowed_loaders
-        and meta_loader not in allowed_loaders
-    ):
+    tried_version_ids: set[str] = set()
+    skipped_java_build: tuple[str, int, int] | None = None
+    max_java_fallback_attempts = 1 if version_id else 5
+
+    plugin_file: PluginFile | None = None
+    safe_filename = ""
+    relpath = ""
+    content = b""
+    meta: ModMetadata | None = None
+    meta_loader: str | None = None
+
+    for _attempt in range(max_java_fallback_attempts):
+        tried_version_ids.add(ver.version_id)
+        plugin_file = None
+        for f in ver.files:
+            if f.primary:
+                plugin_file = f
+                break
+        if plugin_file is None and ver.files:
+            plugin_file = ver.files[0]
+        if plugin_file is None:
+            raise InvalidValueError(
+                field="version.files",
+                value=ver.version_id,
+                reason="version has no downloadable file",
+            )
+
+        raw_filename = plugin_file.filename
+        if not raw_filename or ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename:
+            raise InvalidValueError(
+                field="filename", value=raw_filename, reason="Invalid plugin filename"
+            )
+
+        target_path = sanitize_addon_filename(raw_filename, worktree / addon_dir_name)
+        safe_filename = target_path.name
+        relpath = validate_canonical_relpath(f"{addon_dir_name}/{safe_filename}")
+
+        if any(f.path.casefold() == relpath.casefold() for f in lockfile.files):
+            raise ConflictError(
+                f"A file named '{safe_filename}' already exists on branch '{branch_name}'"
+            )
+
+        if not plugin_file.sha1 and not plugin_file.sha512:
+            raise CorruptedDownloadError(
+                plugin_file.url,
+                "catalog supplied neither sha1 nor sha512 checksum for verification",
+            )
+        content = await eff_provider.download(
+            plugin_file.url,
+            expected_sha1=plugin_file.sha1 or None,
+            expected_sha512=plugin_file.sha512 or None,
+        )
+
+        try:
+            meta = validate_addon_jar(
+                safe_filename,
+                content,
+                server_type=server_type,
+            )
+        except (InvalidJarError, InvalidPluginJarError) as exc:
+            raise MCSError(
+                message=(
+                    f"Downloaded addon '{safe_filename}' is incompatible with "
+                    f"'{server_type}': {exc.message}"
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            ) from exc
+
+        meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
+        if (
+            meta_loader
+            and server_type.strip().lower() in LOADER_COMPATIBILITY
+            and allowed_loaders
+            and meta_loader not in allowed_loaders
+        ):
+            raise MCSError(
+                message=(
+                    f"Downloaded addon '{safe_filename}' targets loader '{meta_loader}', "
+                    f"which is incompatible with '{server_type}'."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+
+        if meta.is_client_only:
+            mod_title = (
+                (getattr(project_info, "title", None) or "").strip()
+                or meta.name
+                or meta.mod_id
+                or safe_filename
+            )
+            raise MCSError(
+                message=(
+                    f"{mod_title} is a client-only mod and cannot be installed "
+                    "on a dedicated server"
+                ),
+                code="CLIENT_ONLY_MOD",
+                http_status=422,
+            )
+
+        java_ok, target_java, _java_reason = check_jar_java_compatibility(
+            meta.required_java_version,
+            minecraft_version=mc_ver,
+        )
+        if java_ok:
+            break
+
+        assert meta.required_java_version is not None and target_java is not None
+        if skipped_java_build is None:
+            skipped_java_build = (
+                ver.version_number,
+                meta.required_java_version,
+                target_java,
+            )
+        if version_id:
+            raise MCSError(
+                message=(
+                    f"Version '{ver.version_number}' ({safe_filename}) requires "
+                    f"Java {meta.required_java_version}, but this branch runs "
+                    f"Java {target_java} (Minecraft {mc_ver})."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+
+        remaining = [v for v in all_candidates if v.version_id not in tried_version_ids]
+        next_sel = (
+            select_best_version(server_type, mc_ver, remaining)
+            if remaining
+            else None
+        )
+        if next_sel is None or next_sel.selected is None:
+            first_ver, first_req_java, first_srv_java = skipped_java_build
+            raise MCSError(
+                message=(
+                    f"No compatible build found for Java {first_srv_java} "
+                    f"(Minecraft {mc_ver}): build '{first_ver}' requires "
+                    f"Java {first_req_java}, but this branch runs Java {first_srv_java}."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+        ver = next_sel.selected
+        notice = next_sel.notice
+        notice_kind = next_sel.notice_kind
+    else:
+        assert skipped_java_build is not None
+        first_ver, first_req_java, first_srv_java = skipped_java_build
         raise MCSError(
             message=(
-                f"Downloaded addon '{safe_filename}' targets loader '{meta_loader}', "
-                f"which is incompatible with '{server_type}'."
+                f"No compatible build found for Java {first_srv_java} "
+                f"(Minecraft {mc_ver}): build '{first_ver}' requires "
+                f"Java {first_req_java}, but this branch runs Java {first_srv_java}."
             ),
             code="NO_COMPATIBLE_VERSION",
             http_status=422,
         )
 
-    if meta.is_client_only:
-        mod_title = (
-            (getattr(project_info, "title", None) or "").strip()
-            or meta.name
-            or meta.mod_id
-            or safe_filename
+    assert plugin_file is not None and meta is not None
+    if skipped_java_build is not None:
+        skipped_ver, skipped_req_java, target_srv_java = skipped_java_build
+        notice = (
+            f"Skipped {skipped_ver} (requires Java {skipped_req_java}, branch runs "
+            f"Java {target_srv_java}) — installed compatible version {ver.version_number}."
         )
-        raise MCSError(
-            message=(
-                f"{mod_title} is a client-only mod and cannot be installed "
-                "on a dedicated server"
-            ),
-            code="CLIENT_ONLY_MOD",
-            http_status=422,
-        )
+        notice_kind = "java_fallback"
 
     cas = ArtifactCas(eff_layout.cas)
     sha256_digest = cas.put_bytes(content)
@@ -912,6 +1031,7 @@ async def install_branch_modrinth_plugin(
     }
 
 
+@_branch_mutation
 async def upload_branch_addon(
     *,
     server: Server,
@@ -926,11 +1046,21 @@ async def upload_branch_addon(
         server, branch_name, layout=layout, require_writable=True
     )
     branch_loader = _effective_branch_loader(lockfile, server)
+    branch_mc = _effective_branch_mc(lockfile, server)
     meta = validate_addon_jar(
         filename,
         file_content,
         server_type=branch_loader,
     )
+    java_ok, target_java, _java_reason = check_jar_java_compatibility(
+        meta.required_java_version,
+        minecraft_version=branch_mc,
+    )
+    if not java_ok and meta.required_java_version is not None and target_java is not None:
+        raise InvalidPluginJarError(
+            f"Uploaded addon '{filename}' requires Java {meta.required_java_version}, "
+            f"but branch '{branch_name}' runs Java {target_java} (Minecraft {branch_mc})."
+        )
     addon_dir_name = get_addon_dir_name(branch_loader)
     target_path = sanitize_addon_filename(filename, worktree / addon_dir_name)
     safe_filename = target_path.name
@@ -984,6 +1114,7 @@ async def upload_branch_addon(
     }
 
 
+@_branch_mutation
 async def remove_branch_plugin(
     *,
     server: Server,
@@ -1046,6 +1177,7 @@ async def remove_branch_plugin(
         )
 
 
+@_branch_mutation
 async def toggle_branch_plugin(
     *,
     server: Server,

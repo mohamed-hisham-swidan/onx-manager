@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
@@ -67,7 +67,12 @@ let mockError: Error | null = null;
 
 let mockRuntimeData: RuntimeDiagnosticsResponse | null = null;
 let mockMetricsData: MetricsSnapshot[] | null = null;
-let mockExposureData: { desired_state: string; aggregate_status: string; method?: string; targets?: Array<{ public_address: string | null }> } | null = null;
+let mockExposureData: {
+  desired_state: string;
+  aggregate_status: string;
+  method?: string;
+  targets: Array<{ service_type: string; protocol: string; public_address: string | null }>;
+} | null = null;
 
 vi.mock("@/server_manager/hooks/useServerExposure", () => ({
   useServerExposure: vi.fn(() => ({
@@ -100,12 +105,52 @@ vi.mock("@/server_manager/hooks/useServerMetrics", () => ({
   })),
 }));
 
+let mockBranchContext: {
+  branch: string;
+  gitBacked: boolean;
+  isMainBranch: boolean;
+  isReadOnly: boolean;
+  setBranch: ReturnType<typeof vi.fn>;
+  selectedDataTemplateId: string;
+  setSelectedDataTemplateId: ReturnType<typeof vi.fn>;
+} | null = null;
+
+vi.mock("@/server_manager/context/ServerBranchContext", () => ({
+  useServerBranchContext: vi.fn(() => mockBranchContext),
+}));
+
 vi.mock("@/server_manager/components/ServerConsole", () => ({
-  ServerConsole: () => <div data-testid="server-console">Console</div>,
+  ServerConsole: (props: { readOnly?: boolean; readOnlyBadge?: string; branch?: string }) => (
+    <div
+      data-testid="server-console"
+      data-readonly={props.readOnly ? "true" : "false"}
+      data-readonly-badge={props.readOnlyBadge ?? ""}
+      data-branch={props.branch ?? ""}
+    >
+      Console
+    </div>
+  ),
 }));
 
 vi.mock("@/server_manager/components/Sparkline", () => ({
   Sparkline: () => <div data-testid="sparkline">Sparkline</div>,
+}));
+
+vi.mock("@/server_manager/components/p55/SafeUpgradeWizardModal", () => ({
+  SafeUpgradeWizardModal: (props: {
+    isOpen?: boolean;
+    serverId?: string;
+    serverType?: string;
+    currentMc?: string;
+  }) =>
+    props.isOpen ? (
+      <div
+        data-testid="safe-upgrade-wizard-modal"
+        data-server-id={props.serverId ?? ""}
+        data-server-type={props.serverType ?? ""}
+        data-current-mc={props.currentMc ?? ""}
+      />
+    ) : null,
 }));
 
 vi.mock("@/hooks/useClipboard", () => ({
@@ -155,8 +200,13 @@ describe("ServerDetailPage", () => {
     mockRuntimeData = null;
     mockMetricsData = null;
     mockExposureData = null;
+    mockBranchContext = null;
     subscribeChannelsMock.mockClear();
     unsubscribeChannelsMock.mockClear();
+  });
+
+  afterEach(() => {
+    window.localStorage.removeItem("onx_console_vitals_open_v1");
   });
 
   it("shows loading skeletons", () => {
@@ -184,62 +234,104 @@ describe("ServerDetailPage", () => {
     expect(screen.queryByText("Request failed with status 404")).not.toBeInTheDocument();
   });
 
-  it("opens Diagnostics & Runtime Info drawer with server configuration and no Zone ID placeholder", async () => {
+  it("toggles Runtime Info as a compact inline panel above the console with technical fields only", async () => {
     const user = userEvent.setup();
+    mockData = { ...mockServer, root_path: "/data/servers/srv-1" };
+    mockRuntimeData = {
+      server_id: "srv-1",
+      server_name: "Test Server",
+      status: "running",
+      alive: true,
+      pid: 4242,
+      provider: "docker",
+      uptime_seconds: 3661,
+      heartbeat_age_seconds: null,
+      startup_duration_seconds: null,
+      restart_count: 2,
+      failure_code: null,
+      failure_reason: null,
+      last_logs: null,
+      last_exception: null,
+      last_verification_timestamp: null,
+      supervised: false,
+      runtime_handle: "onx-srv-1",
+      provider_status: "running",
+      last_crash_time: null,
+      port: 25565,
+      port_owner: null,
+      tmux_session: null,
+      jvm_command: null,
+      internal_ip: "172.20.0.5",
+      container_id: "abcdef0123456789" + "0".repeat(48),
+      container_name: "onx-srv-1",
+      java_version: "21",
+      rcon_port: 25575,
+      started_at: null,
+      image: "eclipse-temurin:21-jre-jammy",
+      owner_conflicts: [],
+      validation_chain: [],
+    };
     renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    expect(
-      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
-    ).toBeInTheDocument();
-    const drawer = screen.getByTestId("server-diagnostics-drawer");
-    expect(drawer).toBeInTheDocument();
-    expect(drawer).toHaveTextContent("1.20.4");
-    expect(drawer).toHaveTextContent("25565");
-    expect(drawer).toHaveTextContent("Runtime & Process");
-    expect(drawer).toHaveTextContent("Gameplay Snapshot");
-    expect(drawer).not.toHaveTextContent("Zone ID");
-    expect(drawer).not.toHaveTextContent("Coming Soon");
+    const toggle = screen.getByTestId("open-runtime-info-btn");
+    expect(screen.queryByTestId("server-runtime-info-panel")).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("dialog", { name: "Runtime Info" })).not.toBeInTheDocument();
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent("PID");
+    expect(panel).toHaveTextContent("4242");
+    expect(panel).toHaveTextContent("Internal IP");
+    expect(panel).toHaveTextContent("172.20.0.5");
+    expect(panel).toHaveTextContent("Java 21 (OpenJDK)");
+    expect(panel).toHaveTextContent("Game 25565");
+    expect(panel).toHaveTextContent("RCON 25575");
+    expect(panel).toHaveTextContent("1024 MB – 2048 MB");
+    expect(panel).toHaveTextContent("/data/servers/srv-1");
+    expect(panel).not.toHaveTextContent("MOTD");
+    expect(panel).not.toHaveTextContent("Gamemode");
+    expect(panel).not.toHaveTextContent("Difficulty");
+    expect(panel).not.toHaveTextContent("Max Players");
+    expect(panel).not.toHaveTextContent("View / Sim Distance");
+    await user.click(toggle);
+    expect(screen.queryByTestId("server-runtime-info-panel")).not.toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("opens Install Modpack as a complementary side panel and switches cleanly with Diagnostics", async () => {
+  it("opens Install Modpack modal and switches cleanly with Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, server_type: "fabric" };
     renderPage();
 
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    expect(
-      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
-    ).toBeInTheDocument();
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
+    expect(screen.getByTestId("server-runtime-info-panel")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("detail-open-modpack-wizard-btn"));
     expect(
-      screen.queryByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+      screen.queryByTestId("server-runtime-info-panel"),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      screen.getByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
+    // Install Modpack remains in-place on the detail page (no navigation).
+    expect(screen.queryByTestId("settings-route-target")).not.toBeInTheDocument();
 
-    await user.click(screen.getByTestId("hide-modpack-panel-btn"));
+    await user.click(screen.getByRole("button", { name: "Close Install Modpack" }));
     expect(
-      screen.queryByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      screen.queryByRole("dialog", { name: "Install Modpack" }),
     ).not.toBeInTheDocument();
   });
 
-  it("renders a cleaned MOTD inside Diagnostics drawer", async () => {
+  it("does not render MOTD or gameplay settings inside the Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, motd: "\u00a7bWelcome\u00a7r &6to &ethe server" };
     renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    expect(screen.getByText("Welcome to the server")).toBeInTheDocument();
-  });
-
-  it("shows a placeholder MOTD when empty inside Diagnostics drawer", async () => {
-    const user = userEvent.setup();
-    mockData = { ...mockServer, motd: "" };
-    renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    const motdRow = screen.getByText("MOTD").parentElement!;
-    expect(motdRow.querySelector("dd")!.textContent).toBe("—");
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).not.toHaveTextContent("Welcome to the server");
+    expect(panel).not.toHaveTextContent("MOTD");
+    expect(panel).not.toHaveTextContent("survival");
+    expect(panel).not.toHaveTextContent("normal");
   });
 
   it("renders TPS Usage card with live metric value when running", () => {
@@ -254,8 +346,40 @@ describe("ServerDetailPage", () => {
       },
     ];
     renderPage();
-    expect(screen.getByText("TPS & Tick Rate")).toBeInTheDocument();
-    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("20.0 (100%)");
+    expect(screen.getByText("Server TPS")).toBeInTheDocument();
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("20.0 TPS");
+  });
+
+  it("moves the live summary out of the facts strip when Vitals is shown without remounting the console", async () => {
+    const user = userEvent.setup();
+    mockMetricsData = [
+      {
+        tps: 19.8,
+        players: 3,
+        ram_used_mb: 1024,
+        cpu_percent: 10.0,
+        timestamp: "2026-08-18T19:00:00Z",
+      },
+    ];
+    renderPage();
+    const strip = screen.getByTestId("console-live-facts-strip");
+    const terminal = screen.getByTestId("server-console");
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("3 / 20");
+    expect(strip).not.toHaveTextContent(/19\.8 TPS|3 \/ 20/);
+
+    await user.click(screen.getByRole("button", { name: "Hide Vitals" }));
+    expect(screen.queryByRole("region", { name: "Server vitals and players" })).not.toBeInTheDocument();
+    expect(strip).toHaveTextContent("19.8 TPS");
+    expect(strip).toHaveTextContent("3 / 20");
+    expect(screen.getByTestId("server-console")).toBe(terminal);
+
+    await user.click(screen.getByRole("button", { name: "Show Vitals" }));
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8");
+    expect(strip).not.toHaveTextContent(/19\.8 TPS|3 \/ 20/);
+    expect(screen.getByTestId("server-console")).toBe(terminal);
+    expect(
+      document.getElementById("server-vitals-panel")?.parentElement?.className,
+    ).toContain("min-[1480px]:grid-cols-[minmax(0,1fr)_288px]");
   });
 
   it("renders — for TPS Usage card when server is stopped despite metrics history", () => {
@@ -325,10 +449,12 @@ describe("ServerDetailPage", () => {
       desired_state: "ENABLED",
       aggregate_status: "ACTIVE",
       method: "playit",
-      targets: [{ public_address: "craft.ply.gg:54321" }],
+      targets: [{ service_type: "java", protocol: "tcp", public_address: "craft.ply.gg:54321" }],
     };
     renderPage();
     expect(screen.getByText("craft.ply.gg:54321")).toBeInTheDocument();
+    expect(screen.queryByTestId("server-port-widget")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server Port")).not.toBeInTheDocument();
   });
 
   it("renders dedicated Server Port widget with copyable port value", () => {
@@ -433,7 +559,7 @@ describe("ServerDetailPage", () => {
     expect(subscribeChannelsMock).toHaveBeenCalledWith(["metrics:srv-2"]);
   });
 
-  it("filters Docker bridge IP from join address while showing Internal Container IP in Diagnostics drawer", async () => {
+  it("filters Docker bridge IP from join address while showing the real Internal IP in the Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = {
       ...mockServer,
@@ -442,26 +568,54 @@ describe("ServerDetailPage", () => {
       deployment_port: 25569,
       port: 25569,
     };
-    renderPage();
-    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("localhost:25569");
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    expect(screen.getByText("Internal Container IP")).toBeInTheDocument();
-    expect(screen.getByText("172.17.0.3:25569")).toBeInTheDocument();
-  });
-
-  it("renders LAN Host in join address and Diagnostics drawer for host process server", async () => {
-    const user = userEvent.setup();
-    mockData = {
-      ...mockServer,
-      provider: "local",
-      deployment_host: "192.168.1.253",
-      deployment_port: 25565,
-      port: 25565,
+    mockRuntimeData = {
+      server_id: "srv-1",
+      server_name: "Test Server",
+      status: "running",
+      alive: true,
+      pid: 777,
+      provider: "docker",
+      uptime_seconds: 90061,
+      heartbeat_age_seconds: null,
+      startup_duration_seconds: null,
+      restart_count: 0,
+      failure_code: null,
+      failure_reason: null,
+      last_logs: null,
+      last_exception: null,
+      last_verification_timestamp: null,
+      supervised: false,
+      runtime_handle: "onx-srv-1",
+      provider_status: "running",
+      last_crash_time: null,
+      port: 25569,
+      port_owner: null,
+      tmux_session: null,
+      jvm_command: null,
+      internal_ip: "172.20.0.9",
+      container_id: "abcdef0123456789" + "0".repeat(48),
+      java_version: "21",
+      owner_conflicts: [],
+      validation_chain: [],
     };
     renderPage();
-    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("192.168.1.253:25565");
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
-    expect(screen.getByText("Host")).toBeInTheDocument();
+    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("localhost:25569");
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toHaveTextContent("Internal IP");
+    expect(panel).toHaveTextContent("172.20.0.9");
+    expect(panel).not.toHaveTextContent("172.17.0.3");
+  });
+
+  it("shows Not running for live fields in the Runtime Info panel when the server is stopped", async () => {
+    const user = userEvent.setup();
+    mockData = { ...mockServer, status: "stopped" };
+    renderPage();
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toHaveTextContent("Stopped");
+    expect(panel).toHaveTextContent("Not running");
+    expect(panel).not.toHaveTextContent("PID—");
   });
 
   it("renders page root with flex-1 min-h-0 for full-height viewport stretching", () => {
@@ -491,15 +645,22 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("detail-open-safe-upgrade-wizard-btn")).toBeInTheDocument();
   });
 
-  it("navigates to Settings Change Version drawer when Change Version is clicked", async () => {
+  it("opens SafeUpgradeWizardModal in place when Change Version is clicked (no navigation)", async () => {
     const user = userEvent.setup();
     renderPage("srv-1");
     const btn = screen.getByTestId("detail-open-safe-upgrade-wizard-btn");
     expect(btn).toHaveTextContent("Change Version");
+    expect(screen.queryByTestId("safe-upgrade-wizard-modal")).not.toBeInTheDocument();
+
     await user.click(btn);
-    expect(screen.getByTestId("settings-route-target")).toHaveTextContent(
-      "/servers/srv-1/settings?tab=lifecycle&action=change-version",
-    );
+
+    const modal = screen.getByTestId("safe-upgrade-wizard-modal");
+    expect(modal).toBeInTheDocument();
+    expect(modal).toHaveAttribute("data-server-id", "srv-1");
+    expect(modal).toHaveAttribute("data-server-type", "vanilla");
+    expect(modal).toHaveAttribute("data-current-mc", "1.20.4");
+    // In-place: no navigation to Settings.
+    expect(screen.queryByTestId("settings-route-target")).not.toBeInTheDocument();
   });
 
   it("acknowledges a crashed server when opening its console and clears acknowledgment when running", () => {
@@ -533,4 +694,43 @@ describe("ServerDetailPage", () => {
 
     expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-1"]).toBeUndefined();
   });
+
+  it("displays live CPU and RAM vitals during starting while keeping status Starting and TPS/Uptime gated", () => {
+    mockData = {
+      ...mockServer,
+      status: "starting",
+      max_memory_mb: 4096,
+      uptime_seconds: 120,
+      updated_at: new Date().toISOString(),
+    };
+    mockMetricsData = [
+      {
+        timestamp: "2026-12-07T10:00:00Z",
+        cpu_percent: 48.5,
+        ram_used_mb: 1536,
+        tps: 20.0,
+        players: 2,
+      },
+    ];
+
+    renderPage("srv-1");
+
+    // Live CPU and RAM values render during starting
+    const perfCard = screen.getByTestId("live-performance-card");
+    expect(perfCard).toHaveTextContent("48.5%");
+    expect(perfCard).toHaveTextContent("1.5 GB (37.5%)");
+
+    // TPS and Uptime stay gated until status === "running"
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("—");
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("—");
+
+    // Header badge stays Starting (never Online)
+    expect(screen.queryByText(/• Online/i)).not.toBeInTheDocument();
+
+    // Starting monitor is inline in the facts strip (600s default), not a banner card.
+    expect(screen.getByTestId("starting-monitor-inline")).toBeInTheDocument();
+    expect(screen.queryByTestId("starting-monitor-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:00 / 10:00");
+  });
+
 });

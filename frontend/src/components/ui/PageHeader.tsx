@@ -4,6 +4,7 @@ import { Icon, type IconName } from "./Icon";
 
 export interface PageHeaderProps {
   title: string;
+  as?: "h1" | "h2";
   description?: string;
   icon?: IconName;
   badge?: ReactNode;
@@ -16,6 +17,7 @@ export interface PageHeaderProps {
 
 export function PageHeader({
   title,
+  as: Heading = "h1",
   description,
   icon,
   badge,
@@ -64,13 +66,13 @@ export function PageHeader({
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
-              <h1 className="truncate text-xl font-bold tracking-tight text-text-primary">
+              <Heading className="text-2xl font-semibold tracking-tight text-text-primary">
                 {title}
-              </h1>
+              </Heading>
               {badge}
             </div>
             {description && (
-              <p className="mt-0.5 truncate text-xs text-text-muted sm:text-sm">
+              <p className="mt-0.5 text-xs text-text-muted sm:text-sm">
                 {description}
               </p>
             )}

@@ -20,9 +20,14 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { Chip } from "@/components/ui/Chip";
 import { Button } from "@/components/ui/Button";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import { OperationDrawer } from "@/operations/components/OperationDrawer";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
+import { OperationDetailsModal } from "@/operations/components/OperationDetailsModal";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import {
+  isOperationActiveStatus,
+  useServerActiveOperation,
+} from "@/operations/hooks/useServerActiveOperation";
+import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
 import { useUIStore } from "@/stores/uiStore";
 import { useClipboard } from "@/hooks/useClipboard";
 import { subscribeChannels, unsubscribeChannels } from "@/hooks/useWebSocket";
@@ -46,8 +51,12 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinnedBanner";
+import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
+import { ConflictResolutionModal } from "@/server_manager/components/versioning/ConflictResolutionModal";
+import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
+import { useBranchRuntimeQuery } from "@/server_manager/hooks/useVersioning";
 
 function useSafeServersList() {
   const queryClient = useContext(QueryClientContext);
@@ -269,17 +278,11 @@ export function ServerShell() {
   const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
-  const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
-  const rightPanelCount = useUIStore((s) => s.rightPanelCount);
-  const syncRightPanelSidebarCollapse = useUIStore((s) => s.syncRightPanelSidebarCollapse);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
-  const closeDrawer = useOperationStore((s) => s.closeDrawer);
-  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
-
-  useEffect(() => {
-    syncRightPanelSidebarCollapse(rightPanelOpen);
-  }, [rightPanelOpen, syncRightPanelSidebarCollapse]);
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
+  const closeDetails = useOperationStore((s) => s.closeDetails);
+  const openDetails = useOperationStore((s) => s.openDetails);
+  const setOperation = useOperationStore((s) => s.setOperation);
   const location = useLocation();
   const { copy } = useClipboard();
   const permissions = useFleetPermissions();
@@ -294,12 +297,17 @@ export function ServerShell() {
       : null;
   const candidateBranch = urlBranch || persistedBranch || "main";
 
-  const { data: server } = useServerDetail(
+  const { data: server, isLoading: isServerLoading } = useServerDetail(
     serverId!,
     candidateBranch !== "main" ? candidateBranch : undefined,
   );
-  const { supportsMods, supportsPlugins } = getServerCapabilities(server?.server_type);
-  const serverMode = resolveServerMode(server?.mode);
+  const cachedListServer = useMemo(
+    () => (serverId ? servers.find((s) => s.server_id === serverId) ?? null : null),
+    [servers, serverId],
+  );
+  const effectiveServerType = server?.server_type ?? cachedListServer?.server_type;
+  const { supportsMods, supportsPlugins } = getServerCapabilities(effectiveServerType);
+  const serverMode = resolveServerMode(server?.mode ?? cachedListServer?.mode);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
   const branchesQuery = useQuery({
@@ -318,16 +326,52 @@ export function ServerShell() {
   const isNonMainBranch = gitBacked && selectedBranch !== "main";
 
   const queryClient = useQueryClient();
-  const branchRuntimeQuery = useQuery({
-    queryKey: queryKeys.versioning.branchRuntime(serverId ?? "", selectedBranch),
+  const { data: branchRuntime } = useBranchRuntimeQuery(serverId ?? "", selectedBranch, isNonMainBranch);
+  const templateScope = JSON.stringify([serverId, selectedBranch]);
+  const [selectionScope, setSelectionScope] = useState(templateScope);
+  const [selectedDataTemplateId, setSelectedDataTemplateId] = useState("");
+  if (selectionScope !== templateScope) {
+    setSelectionScope(templateScope);
+    setSelectedDataTemplateId("");
+  }
+
+  const mainBranchRecord = branches.find((b) => b.name === "main") ?? null;
+  const mainIsProtected = mainBranchRecord?.is_protected === true;
+  const mainHeadSha = mainBranchRecord?.head_commit_id ?? null;
+
+  const refreshStateQuery = useQuery({
+    queryKey: queryKeys.versioning.refresh(serverId ?? ""),
     queryFn: () =>
-      typeof api.getBranchRuntime === "function"
-        ? api.getBranchRuntime(serverId!, selectedBranch)
+      typeof api.getRefreshState === "function"
+        ? api.getRefreshState(serverId!)
         : Promise.resolve(null),
-    enabled: !!serverId && isNonMainBranch,
-    refetchInterval: 5000,
+    enabled: !!serverId && serverMode === "advanced" && gitBacked,
   });
-  const branchRuntime = branchRuntimeQuery.data ?? null;
+  const liveCommitSha = refreshStateQuery.data?.live_commit_sha ?? null;
+  const mainHasUnapplied = Boolean(
+    mainHeadSha && mainHeadSha !== liveCommitSha,
+  );
+
+  const changesQuery = useQuery({
+    queryKey: queryKeys.versioning.liveChanges(serverId ?? "", selectedBranch),
+    queryFn: () => api.getLiveChanges(serverId!, selectedBranch),
+    enabled: !!serverId && gitBacked && (isNonMainBranch || !mainIsProtected),
+  });
+  const dirty = gitBacked && (isNonMainBranch || !mainIsProtected) &&
+    Boolean(changesQuery.data?.changes?.length);
+  const [pendingPowerKind, setPendingPowerKind] = useState<"start" | "restart" | null>(null);
+  const powerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!pendingPowerKind) return;
+    const close = (event: Event) => {
+      if (!powerRef.current?.contains(event.target as Node)) setPendingPowerKind(null);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [pendingPowerKind]);
+  const [pendingPowerBusy, setPendingPowerBusy] = useState(false);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [conflictWasRestart, setConflictWasRestart] = useState(false);
 
   // Subscribe to per-server status channel so Viewer/Console roles get live state updates
   useEffect(() => {
@@ -337,16 +381,85 @@ export function ServerShell() {
     return () => unsubscribeChannels([channel]);
   }, [serverId]);
 
+  // Hydrate active server operations on mount / server switch so F5 reload restores TopBar, lock, and operation details.
+  useEffect(() => {
+    if (!serverId || typeof api.listOperations !== "function") return;
+    let cancelled = false;
+    void Promise.resolve(
+      api.listOperations({ target_type: "server", target_id: serverId, limit: 15 }),
+    )
+      .then((ops) => {
+        if (cancelled || !Array.isArray(ops)) return;
+        const activeOps = ops.filter((op) => isOperationActiveStatus(op.status));
+        for (const summary of activeOps) {
+          const existing = useOperationStore.getState().operations[summary.id];
+          if (!existing) {
+            setOperation({
+              id: summary.id,
+              type: summary.type,
+              target_type: summary.target_type,
+              target_id: summary.target_id,
+              actor_id: null,
+              status: summary.status,
+              idempotency_key: null,
+              current_step_id: summary.current_step_id,
+              last_event_seq: summary.last_event_seq,
+              failure_code: summary.failure_code,
+              error_message: summary.error_message,
+              cancellation_requested: summary.status === "CANCEL_REQUESTED",
+              timeout_seconds: 900,
+              created_at: summary.created_at,
+              started_at: summary.started_at,
+              finished_at: summary.finished_at,
+              elapsed_ms: summary.elapsed_ms,
+              steps: [],
+              metadata: {},
+            });
+          }
+          if (typeof api.getOperation === "function") {
+            void Promise.resolve(api.getOperation(summary.id))
+              .then((detail) => {
+                if (!cancelled && detail) {
+                  setOperation(detail);
+                }
+              })
+              .catch(() => {
+                // Best-effort detail hydration
+              });
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking hydration
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, serverId, setOperation]);
+
+  const {
+    activeOperation: activeLifecycleOp,
+    isServerLocked,
+    lockLabel: activeLockLabel,
+  } = useServerActiveOperation(serverId);
+
+  // Single shared poller keeps hydrated active lifecycle ops fresh even when the details modal is closed.
+  useOperationPoller(activeLifecycleOp?.id, Boolean(activeLifecycleOp));
+
+  const invalidateBranchLifecycle = (_: unknown, _error: unknown, target: { id: string; branch: string }) => {
+    const { id, branch } = target;
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(id, branch) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(id) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(id, branch) });
+    queryClient.invalidateQueries({ queryKey: [...queryKeys.servers.detail(id), "runtime", branch] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.console.history(id, branch) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.monitoring.metrics(id, branch) });
+  };
+  const branchTarget = { id: serverId!, branch: selectedBranch };
   const branchStartMutation = useMutation({
-    mutationFn: () => api.startBranchRun(serverId!, selectedBranch),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    mutationFn: ({ id, branch, template }: typeof branchTarget & { template?: string }) =>
+      template ? api.startBranchRun(id, branch, { data_template_id: template }) : api.startBranchRun(id, branch),
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -357,15 +470,8 @@ export function ServerShell() {
   });
 
   const branchStopMutation = useMutation({
-    mutationFn: () => api.stopBranchRun(serverId!, selectedBranch),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    mutationFn: ({ id, branch }: typeof branchTarget) => api.stopBranchRun(id, branch),
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -376,18 +482,11 @@ export function ServerShell() {
   });
 
   const branchRestartMutation = useMutation({
-    mutationFn: async () => {
-      await api.stopBranchRun(serverId!, selectedBranch);
-      return api.startBranchRun(serverId!, selectedBranch);
+    mutationFn: async ({ id, branch }: typeof branchTarget) => {
+      await api.stopBranchRun(id, branch);
+      return api.startBranchRun(id, branch);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -428,17 +527,19 @@ export function ServerShell() {
     () => ({
       branch: selectedBranch,
       setBranch: selectBranch,
+      selectedDataTemplateId,
+      setSelectedDataTemplateId,
       gitBacked,
       serverMode,
+      isMainProtected: mainIsProtected,
     }),
-    [selectedBranch, selectBranch, gitBacked, serverMode],
+    [selectedBranch, selectedDataTemplateId, selectBranch, gitBacked, serverMode, mainIsProtected],
   );
 
   const startMutation = useStartServer();
   const stopMutation = useStopServer();
   const restartMutation = useRestartServer();
 
-  const [showStopDialog, setShowStopDialog] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
 
   useEffect(() => {
@@ -476,8 +577,11 @@ export function ServerShell() {
   const fileName = searchFile ? searchFile.split("/").pop() : "";
 
   const effectiveServerId = serverId || "";
-  const serverName = server?.name || effectiveServerId || "Server";
+  const resolvedServerName = server?.name || cachedListServer?.name || null;
+  const isResolvingServerName = !resolvedServerName && isServerLoading;
+  const serverName = resolvedServerName || "Server";
   const canPowerServer = permissions.canPower(effectiveServerId);
+  const canWriteServer = permissions.canWrite(effectiveServerId);
   const canAccessFiles = permissions.canFiles(effectiveServerId);
   const canViewExposure = permissions.canViewExposure(effectiveServerId);
   const { exposure } = useServerExposure(
@@ -491,21 +595,27 @@ export function ServerShell() {
 
   // Canonical playable join address (filters Docker 172.16-31.x.x & 0.0.0.0; honors public_address)
   const branchGamePort = branchRuntime?.port_set?.game_port;
-  const resolvedHeaderAccess = server
-    ? resolveAccessAddress(server, exposure ?? null)
-    : { address: null, kind: null };
-  const fallbackHeaderJoin = server ? resolveJoinAddress(server) : { address: "", isPublic: false };
-  const serverAddress = server
-    ? isNonMainBranch
-      ? exposure?.targets?.[0]?.public_address ||
-        (branchGamePort ? `localhost:${branchGamePort}` : "")
-      : resolvedHeaderAccess.address ?? fallbackHeaderJoin.address
-    : "";
-  const isHeaderAddressPublic = isNonMainBranch
-    ? Boolean(exposure?.targets?.[0]?.public_address)
-    : resolvedHeaderAccess.kind === "playit" ||
-      resolvedHeaderAccess.kind === "cloudflare" ||
-      fallbackHeaderJoin.isPublic;
+  const branchOnline = branchRuntime?.container_provisioned &&
+    ["running", "starting"].includes(branchRuntime.runtime_status);
+  const publicAddress = exposure?.desired_state === "ENABLED" &&
+    exposure.aggregate_status === "ACTIVE" && (!isNonMainBranch || branchOnline)
+    ? exposure.targets.find((target) => target.service_type === "java" && target.status === "ACTIVE")?.public_address
+    : null;
+  const mainFallbackServer = server
+    ? (exposure !== undefined ? { ...server, public_address: null } : server)
+    : null;
+  const resolvedMainAccess = mainFallbackServer ? resolveAccessAddress(mainFallbackServer) : null;
+  const fallbackMainJoin = mainFallbackServer ? resolveJoinAddress(mainFallbackServer) : null;
+  const serverAddress = publicAddress || (isNonMainBranch
+    ? (branchOnline && branchGamePort ? `localhost:${branchGamePort}` : "")
+    : resolvedMainAccess?.address ?? fallbackMainJoin?.address ?? "");
+  const isHeaderAddressPublic = Boolean(
+    publicAddress ||
+      (!isNonMainBranch &&
+        (resolvedMainAccess?.kind === "playit" ||
+          resolvedMainAccess?.kind === "cloudflare" ||
+          fallbackMainJoin?.isPublic)),
+  );
 
   const handleCopyAddress = () => {
     if (!serverAddress) return;
@@ -516,7 +626,7 @@ export function ServerShell() {
 
   const activeStatus = isNonMainBranch
     ? (branchRuntime?.runtime_status || "stopped")
-    : (server?.status || "stopped");
+    : (server?.status || cachedListServer?.status || "stopped");
   const isStatusRunning = activeStatus === "running" || activeStatus === "RUNNING";
   const isStatusStarting = activeStatus === "starting" || activeStatus === "STARTING";
   const isRunning = isStatusRunning;
@@ -576,24 +686,167 @@ export function ServerShell() {
       ? "console"
       : location.pathname.split("/").pop() || "console");
 
+  const canConsoleView = permissions.canConsoleView
+    ? permissions.canConsoleView(effectiveServerId)
+    : permissions.canConsole(effectiveServerId);
+  const canFilesNav = canAccessFiles || Boolean(permissions.canViewLogs?.(effectiveServerId));
+  const canSettingsNav = permissions.canSettings
+    ? permissions.canSettings(effectiveServerId)
+    : permissions.canWrite(effectiveServerId);
+  const canPluginsView = permissions.canViewPlugins
+    ? permissions.canViewPlugins(effectiveServerId)
+    : permissions.canManagePlugins(effectiveServerId);
+  const canExposureView = permissions.canViewExposure(effectiveServerId);
+  const canBackupsView = permissions.canViewBackups
+    ? permissions.canViewBackups(effectiveServerId)
+    : true;
+  const canVersioningView = permissions.canViewVersioning
+    ? permissions.canViewVersioning(effectiveServerId)
+    : Boolean(permissions.canManageVersioning);
+
   const navPills = [
-    { id: "console", label: "Console", path: withBranch(`/servers/${effectiveServerId}/console`), icon: "dashboard" as const },
-    ...(canAccessFiles ? [{ id: "files", label: "Files", path: withBranch(`/servers/${effectiveServerId}/files`), icon: "folder" as const }] : []),
-    ...(supportsPlugins ? [{ id: "plugins", label: "Plugins", path: withBranch(`/servers/${effectiveServerId}/plugins`), icon: "plugin" as const }] : []),
-    ...(supportsMods ? [{ id: "mods", label: "Mods", path: withBranch(`/servers/${effectiveServerId}/mods`), icon: "plugin" as const }] : []),
-    ...(serverMode === "advanced"
+    ...(canConsoleView
+      ? [{ id: "console", label: "Console", path: withBranch(`/servers/${effectiveServerId}/console`), icon: "terminal" as const }]
+      : []),
+    ...(canFilesNav
+      ? [{ id: "files", label: "Files", path: withBranch(`/servers/${effectiveServerId}/files`), icon: "folder" as const }]
+      : []),
+    ...(canPluginsView && supportsPlugins
+      ? [{ id: "plugins", label: "Plugins", path: withBranch(`/servers/${effectiveServerId}/plugins`), icon: "plugin" as const }]
+      : []),
+    ...(canPluginsView && supportsMods
+      ? [{ id: "mods", label: "Mods", path: withBranch(`/servers/${effectiveServerId}/mods`), icon: "mod" as const }]
+      : []),
+    ...(serverMode === "advanced" && canVersioningView
       ? [{ id: "versioning", label: "Git & Versioning", path: withBranch(`/servers/${effectiveServerId}/versioning`), icon: "version-branch" as const }]
       : []),
-    { id: "network", label: "Network & Exposure", path: withBranch(`/servers/${effectiveServerId}/network`), icon: "activity" as const },
-    { id: "backups", label: "Backups", path: withBranch(`/servers/${effectiveServerId}/backups`), icon: "backup" as const },
+    ...(canExposureView
+      ? [{ id: "network", label: "Network & Exposure", path: withBranch(`/servers/${effectiveServerId}/network`), icon: "network" as const }]
+      : []),
+    ...(canBackupsView
+      ? [{ id: "backups", label: "Backups", path: `/servers/${effectiveServerId}/backups`, icon: "backup" as const }]
+      : []),
     { id: "activity", label: "Change History", path: withBranch(`/servers/${effectiveServerId}/activity`), icon: "clock" as const },
-    { id: "settings", label: "Settings", path: withBranch(`/servers/${effectiveServerId}/settings`), icon: "settings" as const },
+    ...(canSettingsNav
+      ? [{ id: "settings", label: "Settings", path: withBranch(`/servers/${effectiveServerId}/settings`), icon: "settings" as const }]
+      : []),
   ];
 
   const pendingSettings = server?.pending_settings_branch;
   const hasPendingSettings =
     !isNonMainBranch &&
     Boolean(pendingSettings && pendingSettings.status === "pending");
+
+  const handleRetryOperation = useCallback(
+    async (opId: string) => {
+      const op = useOperationStore.getState().operations[opId];
+      if (!op || op.target_type !== "server" || !op.target_id) return;
+      const opBranch =
+        typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
+          ? op.metadata.branch
+          : isNonMainBranch
+            ? selectedBranch
+            : undefined;
+      const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
+      closeDetails();
+      if (op.type === "SERVER_UPGRADE") {
+        navigate(
+          `/servers/${op.target_id}/settings?tab=lifecycle&action=change-version${branchParam}`,
+        );
+      } else if (op.type === "MODPACK_INSTALL") {
+        navigate(
+          `/servers/${op.target_id}/mods${opBranch ? `?branch=${encodeURIComponent(opBranch)}` : ""}`,
+        );
+      }
+    },
+    [closeDetails, isNonMainBranch, navigate, selectedBranch],
+  );
+
+  const doStartMain = useCallback((lastCommit = false) => {
+    startMutation.mutate(lastCommit ? { serverId: serverId!, lastCommit: true } : serverId!, {
+      onError: (err) => {
+        if (isLiveSyncConflictError(err)) {
+          setConflictWasRestart(false);
+          setConflictOpen(true);
+          return;
+        }
+        toast("error", "Server start failed", err.message);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.console.history(serverId!),
+        });
+      },
+    });
+  }, [queryClient, serverId, startMutation]);
+
+  const doRestartMain = useCallback((lastCommit = false) => {
+    restartMutation.mutate(lastCommit ? { serverId: serverId!, lastCommit: true } : serverId!, {
+      onError: (err) => {
+        if (isLiveSyncConflictError(err)) {
+          setConflictWasRestart(true);
+          setConflictOpen(true);
+          return;
+        }
+        toast(
+          "error",
+          "Server restart failed",
+          err instanceof Error ? err.message : "Restart failed.",
+        );
+      },
+    });
+  }, [restartMutation, serverId]);
+
+  function runPower(kind: "start" | "restart", lastCommit = false) {
+    if (isNonMainBranch) {
+      if (kind === "start") {
+        branchStartMutation.mutate({
+          ...branchTarget,
+          template: branchRuntime?.container_provisioned ? undefined : selectedDataTemplateId,
+        });
+      } else branchRestartMutation.mutate(branchTarget);
+    } else if (kind === "start") doStartMain(lastCommit);
+    else doRestartMain(lastCommit);
+  }
+
+  async function requestPower(kind: "start" | "restart") {
+    if (pendingPowerBusy) return;
+    if (dirty) {
+      setPendingPowerKind(kind);
+      return;
+    }
+    if (gitBacked && (isNonMainBranch || !mainIsProtected)) {
+      setPendingPowerBusy(true);
+      const scan = await changesQuery.refetch();
+      setPendingPowerBusy(false);
+      if (scan.isError || scan.data?.changes?.length) {
+        setPendingPowerKind(kind);
+        return;
+      }
+    }
+    runPower(kind);
+  }
+
+  async function confirmPower(commit: boolean) {
+    if (!pendingPowerKind || !serverId || isServerLocked || isTransitioning) return;
+    setPendingPowerBusy(true);
+    try {
+      if (commit) {
+        await api.createServerCommit(serverId, {
+          message: `Commit changes on ${selectedBranch}`, branch_name: selectedBranch,
+        });
+        await Promise.all([
+          queryKeys.versioning.branches(serverId), queryKeys.versioning.commits(serverId),
+          queryKeys.versioning.liveChanges(serverId, selectedBranch),
+          queryKeys.plugins.list(serverId, selectedBranch),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })));
+      }
+      setPendingPowerKind(null);
+      runPower(pendingPowerKind, !commit);
+    } catch (err) {
+      toast("error", "Commit failed", err instanceof Error ? err.message : "Could not commit changes.");
+    } finally {
+      setPendingPowerBusy(false);
+    }
+  }
 
   return (
     <div className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col">
@@ -614,27 +867,17 @@ export function ServerShell() {
       <Sidebar
         serverContext={{
           serverId: serverId!,
-          serverName: server?.name,
-          serverType: server?.server_type,
+          serverName: resolvedServerName ?? undefined,
+          serverType: effectiveServerType,
           supportsMods,
           supportsPlugins,
-          canConsoleView: permissions.canConsoleView
-            ? permissions.canConsoleView(serverId!)
-            : permissions.canConsole(serverId!),
-          canFiles: canAccessFiles || Boolean(permissions.canViewLogs?.(serverId!)),
-          canSettings: permissions.canSettings
-            ? permissions.canSettings(serverId!)
-            : permissions.canWrite(serverId!),
-          canPluginsView: permissions.canViewPlugins
-            ? permissions.canViewPlugins(serverId!)
-            : permissions.canManagePlugins(serverId!),
-          canExposureView: permissions.canViewExposure(serverId!),
-          canBackupsView: permissions.canViewBackups
-            ? permissions.canViewBackups(serverId!)
-            : true,
-          canVersioningView: permissions.canViewVersioning
-            ? permissions.canViewVersioning(serverId!)
-            : Boolean(permissions.canManageVersioning),
+          canConsoleView,
+          canFiles: canFilesNav,
+          canSettings: canSettingsNav,
+          canPluginsView,
+          canExposureView,
+          canBackupsView,
+          canVersioningView,
           mode: serverMode,
           branch: isNonMainBranch ? selectedBranch : undefined,
         }}
@@ -645,9 +888,9 @@ export function ServerShell() {
         tabIndex={-1}
         className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-12 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 min-w-0 ${
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
-        } ${rightPanelOpen ? "lg:pr-[508px] xl:pr-[568px]" : ""}`}
+        } ${currentSection === "Console" ? "lg:h-dvh lg:flex-none lg:pb-0 lg:after:h-24 lg:after:shrink-0" : ""}`}
       >
-        <div className="mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
+        <div className={`@container mx-auto w-full max-w-[1880px] p-4 sm:p-6 lg:px-8 space-y-3.5 pb-16 flex flex-col flex-1 min-h-0 ${currentSection === "Console" ? "lg:h-full lg:flex-none lg:pb-3" : "lg:py-6"}`}>
           {/* Breadcrumb Navigation */}
           <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs flex-wrap text-text-muted">
             <Link
@@ -655,7 +898,7 @@ export function ServerShell() {
               className="text-text-muted hover:text-text-primary flex items-center gap-1 transition-colors"
             >
               <Icon name="chevron-left" size={14} />
-              <span>{server?.name || "Server"}</span>
+              <span>{resolvedServerName || "Server"}</span>
             </Link>
             <span className="text-border-subtle">/</span>
 
@@ -704,15 +947,15 @@ export function ServerShell() {
             )}
           </nav>
 
-          {/* Unified Server Workspace Header */}
+          {/* Keep the Console header in normal flow so it never covers log controls. */}
           <div
             data-testid="server-context-header"
-            className={`flex flex-col gap-3 rounded-xl border px-4 py-3.5 transition-all ${
+            className={`${currentSection === "Console" ? "" : "sticky top-14"} z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-colors ${
               isRunning
-                ? "border-status-success-border/40 bg-status-success-bg/10 shadow-2xs"
+                ? "border-status-success-border/50 bg-surface-card/95 shadow-xs"
                 : isStarting
-                  ? "border-status-warning-border/40 bg-status-warning-bg/10 shadow-2xs"
-                  : "border-border-subtle bg-surface-card shadow-2xs"
+                  ? "border-status-warning-border/50 bg-surface-card/95 shadow-xs"
+                  : "border-border-subtle bg-surface-card/95 shadow-2xs"
             }`}
           >
             <div
@@ -724,7 +967,7 @@ export function ServerShell() {
                 <ServerIcon
                   serverId={effectiveServerId}
                   serverName={serverName}
-                  serverType={server?.server_type}
+                  serverType={effectiveServerType}
                   status={activeStatus}
                   iconDataUrl={server?.icon_data_url ?? null}
                   size={44}
@@ -738,7 +981,13 @@ export function ServerShell() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     {/* Quick Server-Switcher Dropdown (strips ?branch= when changing server) */}
-                    {availableServers.length > 1 ? (
+                    {isResolvingServerName ? (
+                      <span
+                        data-testid="server-name-skeleton"
+                        aria-label="Loading server"
+                        className="inline-block h-6 w-36 rounded-md bg-surface-muted animate-pulse"
+                      />
+                    ) : availableServers.length > 1 ? (
                       <ServerSwitcher
                         key={effectiveServerId}
                         serverId={effectiveServerId}
@@ -782,6 +1031,13 @@ export function ServerShell() {
                         <span className="pointer-events-none absolute right-2 text-text-muted">
                           <Icon name="chevron-down" size={12} />
                         </span>
+                        {!isNonMainBranch && !dirty && mainHasUnapplied && !mainIsProtected && (
+                          <span
+                            data-testid="main-pending-dot"
+                            title="Unapplied or uncommitted changes on main"
+                            className="h-2 w-2 rounded-full bg-status-warning shrink-0"
+                          />
+                        )}
                       </div>
                     )}
 
@@ -821,13 +1077,15 @@ export function ServerShell() {
                       <span className="font-mono">
                         <strong className="text-text-secondary">MC:</strong> {server.minecraft_version}
                       </span>
-                      {serverAddress && (
+                      {serverAddress && currentSubPath !== "network" && (
                         <>
                           <span className="text-border-subtle">•</span>
-                          <span
+                          <button
+                            type="button"
                             data-testid="server-header-copy-address"
                             onClick={handleCopyAddress}
-                            className="inline-flex items-center gap-1 cursor-pointer"
+                            aria-label={copiedAddress ? "Join address copied" : `Copy join address ${serverAddress}`}
+                            className="inline-flex items-center gap-1 rounded-md cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
                             title={
                               isHeaderAddressPublic
                                 ? "Public exposure address — click to copy"
@@ -842,9 +1100,9 @@ export function ServerShell() {
                               label={copiedAddress ? "Copied!" : serverAddress}
                               size="xs"
                               variant="inset"
-                              className="font-mono text-[11px] cursor-pointer"
+                              className="font-mono text-[11px]"
                             />
-                          </span>
+                          </button>
                         </>
                       )}
                     </div>
@@ -852,61 +1110,117 @@ export function ServerShell() {
                 </div>
               </div>
 
-              {/* Far-Right: Power Lifecycle Button Group (gated by canPower) */}
-              {canPowerServer && (
-                <div
-                  data-testid="server-header-power-actions"
-                  className="flex items-center gap-2 shrink-0"
-                >
-                  {canStop ? (
-                    <>
-                      {isRunning && (
-                        <Button
+              {/* Far-Right: Active Operation Pill & Power Lifecycle Button Group */}
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {activeLifecycleOp && activeLockLabel && (
+                  <button
+                    type="button"
+                    data-testid="server-active-op-pill"
+                    onClick={() => openDetails(activeLifecycleOp.id)}
+                    title="View active operation progress"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-accent-primary hover:bg-accent-primary/15 transition-colors cursor-pointer"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-accent-primary animate-pulse" />
+                    <span>{activeLockLabel}</span>
+                  </button>
+                )}
+
+                {canPowerServer && (
+                  <div
+                    ref={powerRef}
+                    onKeyDown={(event) => { if (event.key === "Escape") setPendingPowerKind(null); }}
+                    data-testid="server-header-power-actions"
+                    className="relative flex items-center gap-2 shrink-0"
+                  >
+                    {dirty && (isRunning || !canStop) && (
+                      <button type="button" data-testid="main-pending-dot" aria-expanded={Boolean(pendingPowerKind)}
+                        disabled={pendingPowerBusy || isServerLocked || isTransitioning}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-surface-muted px-2 py-1 text-xs text-text-secondary hover:bg-surface-hover"
+                        onClick={() => setPendingPowerKind(pendingPowerKind ? null : isRunning ? "restart" : "start")}>
+                        <span className="size-1.5 rounded-full bg-status-warning" />Uncommitted changes
+                      </button>
+                    )}
+                    {canStop ? (
+                      <>
+                        {isRunning && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="restart"
+                            disabled={isTransitioning || isServerLocked}
+                            title={
+                              isServerLocked && activeLockLabel
+                                ? `Locked while ${activeLockLabel.toLowerCase()}`
+                                : undefined
+                            }
+                            onClick={() => void requestPower("restart")}
+                          >
+                            Restart
+                          </Button>
+                        )}
+                        <InlineConfirmButton
                           size="sm"
-                          variant="secondary"
-                          icon="restart"
-                          disabled={isTransitioning}
-                          onClick={() =>
-                            isNonMainBranch
-                              ? branchRestartMutation.mutate()
-                              : restartMutation.mutate(serverId!)
+                          variant="danger"
+                          icon="stop"
+                          label="Stop"
+                          confirmLabel="Sure?"
+                          disabled={
+                            isStopping ||
+                            isServerLocked ||
+                            (isNonMainBranch
+                              ? branchStopMutation.isPending
+                              : stopMutation.isPending)
                           }
-                        >
-                          Restart
-                        </Button>
-                      )}
+                          title={
+                            isServerLocked && activeLockLabel
+                              ? `Locked while ${activeLockLabel.toLowerCase()}`
+                              : isNonMainBranch
+                                ? `Stop branch ${selectedBranch}`
+                                : "Stop server"
+                          }
+                          onConfirm={() => {
+                            if (isNonMainBranch) {
+                              branchStopMutation.mutate(branchTarget);
+                            } else {
+                              stopMutation.mutate(serverId!);
+                            }
+                          }}
+                        />
+                      </>
+                    ) : (
                       <Button
                         size="sm"
-                        variant="danger"
-                        icon="stop"
-                        disabled={
-                          isStopping ||
-                          (isNonMainBranch
-                            ? branchStopMutation.isPending
-                            : stopMutation.isPending)
+                        variant="primary"
+                        icon="play"
+                        disabled={isTransitioning || isServerLocked || !server}
+                        title={
+                          isServerLocked && activeLockLabel
+                            ? `Locked while ${activeLockLabel.toLowerCase()}`
+                            : undefined
                         }
-                        onClick={() => setShowStopDialog(true)}
+                        onClick={() => void requestPower("start")}
                       >
-                        Stop
+                        Start
                       </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      icon="play"
-                      disabled={isTransitioning || !server}
-                      onClick={() =>
-                        isNonMainBranch
-                          ? branchStartMutation.mutate()
-                          : startMutation.mutate(serverId!)
-                      }
-                    >
-                      Start
-                    </Button>
-                  )}
-                </div>
-              )}
+                    )}
+                    {pendingPowerKind && (
+                      <div data-testid="main-pending-popover" role="dialog" aria-label="Uncommitted changes"
+                        className="absolute right-0 top-full z-40 mt-2 w-64 space-y-1 rounded-xl border border-border-default bg-surface-card p-2 shadow-lg">
+                        <p className="truncate px-2 py-1 text-xs text-text-secondary">{changesQuery.isError ? "Could not check changes" : "Uncommitted changes"} · {selectedBranch}</p>
+                        <button type="button" disabled={pendingPowerBusy || isTransitioning || isServerLocked}
+                          onClick={() => void confirmPower(true)} className="w-full rounded-lg bg-accent-primary px-3 py-2 text-sm font-medium text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50">
+                          {pendingPowerKind === "restart" ? "Commit & Restart" : "Commit & Start"}
+                        </button>
+                        <button type="button" disabled={pendingPowerBusy || isTransitioning || isServerLocked}
+                          onClick={() => void confirmPower(false)} className="w-full rounded-lg px-3 py-2 text-sm text-text-primary hover:bg-surface-hover disabled:opacity-50">
+                          {pendingPowerKind === "restart" ? "Restart Anyway" : "Start on Last Commit"}
+                        </button>
+                        <p className="px-2 pb-1 text-xs text-text-muted">Use the last commit and keep your edits.</p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Sub-Page Navigation Pills (Mobile/Tablet only) */}
@@ -941,13 +1255,13 @@ export function ServerShell() {
           {hasPendingSettings && (
             <div
               data-testid="pending-settings-banner"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs"
+              role="status"
+              className="notice-warning flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex items-center gap-2 text-text-primary">
                 <Icon name="alert" size={15} className="text-status-warning shrink-0" />
                 <span>
-                  <strong className="font-semibold">Settings changes pending restart.</strong>{" "}
-                  Restart the server to apply queued configuration updates.
+                  Settings changes pending restart.
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -961,12 +1275,12 @@ export function ServerShell() {
                   <button
                     type="button"
                     data-testid="pending-settings-restart-btn"
-                    disabled={isTransitioning}
-                    onClick={() => restartMutation.mutate(effectiveServerId)}
+                    disabled={isTransitioning || isServerLocked}
+                    onClick={() => void requestPower("restart")}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-primary text-accent-contrast-text font-semibold hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
                   >
                     <Icon name="restart" size={12} />
-                    <span>Restart &amp; Apply</span>
+                    <span>Restart</span>
                   </button>
                 )}
               </div>
@@ -975,6 +1289,18 @@ export function ServerShell() {
 
           <ServerBranchContext.Provider value={branchContextValue}>
             <UpgradePinnedBanner key={effectiveServerId} serverId={effectiveServerId} />
+            {serverMode === "advanced" &&
+              (isNonMainBranch || currentSection === "Console" || currentSection === "Plugins" || currentSection === "Mods") && (
+                <LiveSyncBanner
+                  key={selectedBranch}
+                  serverId={effectiveServerId}
+                  serverRunning={isRunning || (isNonMainBranch && isStarting)}
+                  branchHead={branches.find((branch) => branch.name === selectedBranch)?.head_commit_id}
+                  activeCommit={branchRuntime?.active_commit_sha}
+                  onRestart={canPowerServer ? () => void requestPower("restart") : undefined}
+                  restartDisabled={isTransitioning || isServerLocked || pendingPowerBusy}
+                />
+              )}
 
             <ErrorBoundary>
               <Suspense fallback={<RouteFallback />}>
@@ -985,33 +1311,20 @@ export function ServerShell() {
         </div>
       </main>
 
-      {/* Stop Server Confirmation */}
-      <ConfirmDialog
-        open={showStopDialog}
-        title={
-          isNonMainBranch
-            ? `Stop branch ${selectedBranch}?`
-            : `Stop ${server?.name || "Server"}?`
-        }
-        description={
-          isNonMainBranch
-            ? `Are you sure you want to stop the isolated container for branch "${selectedBranch}"?`
-            : "Are you sure you want to stop this Minecraft server? Active player connections will be safely terminated."
-        }
-        confirmLabel={isNonMainBranch ? "Stop Branch Container" : "Stop Server"}
-        variant="danger"
-        onConfirm={() => {
-          setShowStopDialog(false);
-          if (isNonMainBranch) {
-            branchStopMutation.mutate();
-          } else {
-            stopMutation.mutate(serverId!);
-          }
-        }}
-        onCancel={() => setShowStopDialog(false)}
-      />
-
-      {activeDrawerId && <OperationDrawer operationId={activeDrawerId} onClose={closeDrawer} />}
+      {activeDetailsId && (
+        <OperationDetailsModal
+          operationId={activeDetailsId}
+          onClose={closeDetails}
+          onRetry={canWriteServer ? handleRetryOperation : undefined}
+        />
+      )}
+      {serverId && conflictOpen && (
+        <ConflictResolutionModal
+          serverId={serverId}
+          serverRunning={conflictWasRestart}
+          onClose={() => setConflictOpen(false)}
+        />
+      )}
       <Toaster />
     </div>
   );

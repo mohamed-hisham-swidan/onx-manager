@@ -38,9 +38,11 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
         self._event_bus = event_bus
 
     async def handle(self, command: AutoCommitLiveChangesCommand) -> CommandResult:
+        from app.core.host_state import resolve_host_state_layout
         from app.core.persistence.db import database
         from app.modules.server.infrastructure.repository import SQLServerRepository
         from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
         from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
 
         if self._server_repo is not None:
@@ -60,7 +62,12 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
         for attempt in range(max_retries):
             try:
                 events = []
-                async with database.session_factory() as session:
+                async with (
+                    RepoLeaseManager(locks_dir=resolve_host_state_layout().locks).acquire(
+                        command.server_id, holder="create-commit"
+                    ),
+                    database.session_factory() as session,
+                ):
                     await ensure_versioning_allowed(command.server_id, session=session)
                     server_repo = self._server_repo or SQLServerRepository(session)
                     versioning_repo = self._versioning_repo or SQLVersioningRepository(session)
@@ -121,8 +128,8 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
 
         live_manifest = ManifestBuilder.build_manifest(
             server_dir=server_dir,
-            server_type=getattr(server, "server_type", "vanilla"),
-            minecraft_version=getattr(server, "minecraft_version", "1.21.1"),
+            server_type=getattr(server, "server_type", "") or "",
+            minecraft_version=getattr(server, "minecraft_version", "") or "",
         )
         live_tree = Tree.from_manifest(live_manifest)
 
@@ -133,10 +140,10 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
             source_tree = (
                 head_commit.tree
                 if head_commit
-                else Tree(server_type="vanilla", minecraft_version="1.21.1")
+                else Tree(server_type="", minecraft_version="")
             )
         else:
-            source_tree = Tree(server_type="vanilla", minecraft_version="1.21.1")
+            source_tree = Tree(server_type="", minecraft_version="")
 
 
         changes = extract_classified_changes(source_tree, live_tree)

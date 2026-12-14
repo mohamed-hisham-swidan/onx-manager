@@ -4,11 +4,10 @@
 
 `POST /api/v1/servers` → `CreateServerHandler.handle()`:
 
-1. Validate the requested software/version and mode, resolve Docker availability when required, and choose a directory under `ONX_SERVERS_DATA_DIR` (default `data/servers`).
-2. Open a `UnitOfWork`, save the new server record, and register rollback cleanup for the workspace.
-3. Write the identity file (`.onx-manager/server.json`), `eula.txt`, and `server.properties`.
-4. For a runnable JAR, download and validate it before committing. Advanced Mode also initializes a Git repository and protected `main` branch.
-5. For installer-based Forge or NeoForge, commit the server in `PROVISIONING` and schedule the install after commit. Creation in Advanced Mode is rejected for installer-based servers.
+1. Validate software/version and mode, check the required Docker provider, and choose a directory under `ONX_SERVERS_DATA_DIR` (default `data/servers`). Advanced Mode checks Git availability before workspace or database mutation.
+2. Commit the initial server row and release the SQLite write lock before provisioning I/O.
+3. The HTTP create route requests asynchronous provisioning: the row starts in `PROVISIONING`; the background runnable-JAR path writes `.onx-manager/server.json`, `eula.txt` and `server.properties`, downloads and validates the JAR, and reports phase/download progress. Direct synchronous callers can wait for validation and finalization. Advanced Mode initializes the repository and protected `main` branch during provisioning.
+4. Installer-based Forge or NeoForge follows its tracked background installer path after commit. Creation in Advanced Mode is rejected for installer-based servers.
 
 ## Runtime Model
 
@@ -23,9 +22,13 @@ Forge and NeoForge installer execution goes through the `InstallerRunner` port. 
 
 See the [Software Support matrix](ARCHITECTURE.md#software-support) for creation options, Change Version, and modpack formats.
 
+The Modpack Create flow can preselect a Modrinth project/version or take a local archive. Pack selection can seed the wizard MOTD; the submitted properties remain the creation input. During pack application, a fetched Modrinth project icon can take precedence over archive artwork unless the icon path is excluded. Usable archive or provider artwork is normalized with Pillow to Minecraft's 64×64 PNG format. Treat provider art as optional; required pack files still block a usable installation when missing. See [Marketplace](plugins-and-marketplace.md).
+
 ## Forge and NeoForge Auto-Install
 
 The panel returns the `PROVISIONING` record before the tracked background installation finishes. The installer checks available disk space (at least 4096 MB by default), resolves the loader build, downloads and runs its installer with `--installServer`, and writes `user_jvm_args.txt`. It validates the generated `libraries/.../unix_args.txt` and persists an argfile-based Java launch command by default; installer-generated launch scripts are used only with the legacy compatibility setting.
+
+Installer text is progress evidence, not a terminal verdict. Wait for the runner result: missing result, timeout or nonzero exit fails installation, and successful exit must still be followed by launch-artifact validation.
 
 - **Success:** the server returns to `CREATED` and can be started.
 - **Nonfatal failure:** the server enters `PROVISIONING_FAILED`; the workspace is retained. Transient download and metadata failures can be retried, while installer execution errors are not marked retryable.
@@ -43,9 +46,11 @@ Downloaded JARs are checked for a ZIP header (`PK\x03\x04`) and a minimum size o
 - **Timeouts:** 15 seconds to connect and 30 seconds between socket reads, with no fixed total download timeout.
 - **Retries:** up to two retries on download or timeout errors, with 1- and 2-second backoff. Corrupt JARs are not retried.
 
+For Modrinth packs, **Select** starts streaming and inspection, not installation. The selected version shows its download state while the request is active. Archive fetch has a 600-second deadline and the bundled proxy gives the inspection route a 660-second read timeout. Outer proxies need compatible limits. Review inspection before confirming install.
+
 ## Error Handling
 
-Synchronous errors roll back creation and remove the workspace. After the server record has been committed, background installer errors are reported through its provisioning state instead. See [Forge and NeoForge Auto-Install](#forge-and-neoforge-auto-install).
+Synchronous provisioning errors use compensating cleanup for the already committed record and workspace. Background errors are reported through provisioning state or operation progress; accepting creation does not mean the runtime is ready. Interrupted operations can be failed at startup without resuming work. See [Forge and NeoForge Auto-Install](#forge-and-neoforge-auto-install) and [Lifecycle](LIFECYCLE.md).
 
 ## File Layout
 

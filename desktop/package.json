@@ -1,7 +1,7 @@
 {
   "name": "onx-manager-desktop",
-  "version": "0.1.0",
-  "description": "ONX Manager Desktop Shell — lightweight Electron wrapper for Local and Remote ONX panels",
+  "version": "0.1.1",
+  "description": "ONX Manager Desktop Shell \u2014 lightweight Electron wrapper for Local and Remote ONX panels",
   "license": "AGPL-3.0-only",
   "private": true,
   "main": "src/main.js",
@@ -11,14 +11,14 @@
     "start": "electron .",
     "predev": "node scripts/ensure-electron.js",
     "dev": "electron . --dev",
-    "lint": "node --check src/main.js && node --check src/preload.js && node --check src/backendManager.js && node --check src/connectionsStore.js && node --check src/launcher.js && node --check scripts/ensure-electron.js",
+    "lint": "node --check src/main.js && node --check src/windowIcon.js && node --check src/preload.js && node --check src/panelPreload.js && node --check src/connectionCoordinator.js && node --check src/securityPolicy.js && node --check src/backendManager.js && node --check src/connectionsStore.js && node --check src/contextMenu.js && node --check src/launcher.js && node --check scripts/ensure-electron.js",
     "test": "node --test src/test",
     "build": "electron-builder",
     "build:win": "electron-builder --win nsis portable",
     "build:linux": "electron-builder --linux AppImage"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
+    "electron": "^45.6.1",
     "electron-builder": "^26.18.0"
   },
   "build": {
@@ -60,13 +60,15 @@
       "category": "Game",
       "desktop": {
         "entry": {
+          "Type": "Application",
           "Name": "ONX Manager",
+          "Icon": "onx-manager",
           "StartupWMClass": "onx-manager"
         }
       }
     }
   },
   "allowScripts": {
-    "electron@35.7.5": true
+    "electron@45.6.1": true
   }
 }

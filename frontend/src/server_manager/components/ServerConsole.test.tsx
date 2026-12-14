@@ -1,12 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, act, fireEvent } from "@testing-library/react";
+import { render, screen, act, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerConsole } from "./ServerConsole";
+import { queryKeys } from "@/services/queryClient";
 import { notifyConsoleListeners } from "@/hooks/useWebSocket";
 import { useWSStore } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useAttentionAckStore } from "@/stores/attentionAckStore";
+import { useConsoleUiStore } from "@/stores/consoleUiStore";
+import { useToastStore } from "@/stores/toastStore";
 import { ChannelStatus, ConnectionState } from "@/websocket/types";
 import type { CrashReportSummary } from "@/server_manager/types";
 
@@ -50,6 +53,8 @@ function renderConsole(
     port?: number | null;
     compactHeader?: boolean;
     canConsole?: boolean;
+    branch?: string;
+    unprovisioned?: boolean;
     uptimeSeconds?: number | null;
   } = {},
 ) {
@@ -72,6 +77,8 @@ function renderConsole(
         port={props.port}
         compactHeader={props.compactHeader}
         canConsole={props.canConsole}
+        branch={props.branch}
+        unprovisioned={props.unprovisioned}
         uptimeSeconds={props.uptimeSeconds}
       />
     </QueryClientProvider>,
@@ -106,6 +113,8 @@ describe("ServerConsole Component", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useAttentionAckStore.getState().clear();
+    useConsoleUiStore.getState().resetAll();
+    useToastStore.setState({ toasts: [] });
     useWSStore.setState({
       connected: false,
       connectionState: ConnectionState.DISCONNECTED,
@@ -145,8 +154,16 @@ describe("ServerConsole Component", () => {
     const badge = screen.getByTestId("console-tps-badge");
     expect(badge).toBeInTheDocument();
     expect(badge).toHaveTextContent("TPS");
-    expect(badge).toHaveTextContent("19.8");
-    expect(badge).toHaveTextContent("(99%)");
+    expect(badge).toHaveTextContent("19.8 TPS");
+    expect(badge).not.toHaveTextContent("(99%)");
+  });
+
+  it("keeps live metrics out of the compact terminal header without hiding output", async () => {
+    renderConsole({ compactHeader: true, tps: 19.8, players: 4 });
+    expect(await screen.findByText(/Done \(2\.4s\)!/)).toBeInTheDocument();
+    expect(screen.queryByTestId("console-tps-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-players-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-player-counter-capsule")).not.toBeInTheDocument();
   });
 
   it("displays — for TPS and hides players badge when server is stopped", async () => {
@@ -203,7 +220,7 @@ describe("ServerConsole Component", () => {
   it("disables command bar when server is offline or lacking console permission", () => {
     const { rerender } = renderConsole({ serverStatus: "stopped" });
     expect(screen.getByTestId("console-command-input")).toBeDisabled();
-    expect(screen.getByTestId("quick-cmd-list")).toBeDisabled();
+    expect(screen.queryByTestId("quick-cmd-list")).not.toBeInTheDocument();
 
     rerender(
       <QueryClientProvider client={new QueryClient()}>
@@ -213,15 +230,68 @@ describe("ServerConsole Component", () => {
     expect(screen.getByTestId("console-command-input")).toBeDisabled();
   });
 
-  it("supports quick command chips", async () => {
+  it("sends commands typed into the command input (no quick chips)", async () => {
     const user = userEvent.setup();
-    renderConsole();
+    const { container } = renderConsole();
 
-    await user.click(screen.getByTestId("quick-cmd-list"));
+    expect(container.querySelector('[data-testid^="quick-cmd-"]')).toBeNull();
+    expect(screen.queryByText("Quick:")).not.toBeInTheDocument();
+
+    const input = screen.getByTestId("console-command-input");
+    await user.type(input, "list");
+    await user.click(screen.getByTestId("console-send-btn"));
     expect(mockSendServerCommand).toHaveBeenCalledWith("srv-1", { command: "list" });
 
-    await user.click(screen.getByTestId("quick-cmd-say"));
-    expect(screen.getByTestId("console-command-input")).toHaveValue("say ");
+    await user.type(input, "say hello");
+    await user.click(screen.getByTestId("console-send-btn"));
+    expect(mockSendServerCommand).toHaveBeenCalledWith("srv-1", { command: "say hello" });
+  });
+
+  it("always shows Clear (disabled when empty) and Since Start controls", async () => {
+    mockGetServerConsole.mockResolvedValue({ lines: [] });
+    renderConsole({ serverId: "srv-empty-console" });
+
+    const clearBtn = await screen.findByTestId("console-clear-btn");
+    expect(clearBtn).toBeInTheDocument();
+    expect(clearBtn).toBeDisabled();
+    const sinceStartBtn = screen.getByTestId("console-show-all-btn");
+    expect(sinceStartBtn).toBeInTheDocument();
+    expect(sinceStartBtn).toHaveTextContent("Since Start");
+    expect(screen.queryByText("Show All Logs")).not.toBeInTheDocument();
+  });
+
+  it("Since Start refetches 10000 lines since start and resets search and level filters", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Boot alpha line",
+        "[12:00:01] [main/WARN]: Warning alpha line",
+      ],
+    });
+    renderConsole({ serverId: "srv-since-start" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot alpha line")).toBeInTheDocument();
+
+    await user.type(screen.getByTestId("console-search-input"), "alpha");
+    await user.click(screen.getByTestId("console-filter-warn"));
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByTestId("console-clear-btn"));
+    mockGetServerConsole.mockResolvedValueOnce({ lines: [
+      "[11:59:00] [main/INFO]: Previously unloaded startup line",
+      "[12:00:00] [main/INFO]: Boot alpha line",
+      "[12:00:01] [main/WARN]: Warning alpha line",
+    ] });
+    await user.click(screen.getByTestId("console-show-all-btn"));
+    expect(await findConsoleLine("[11:59:00] [main/INFO]: Previously unloaded startup line")).toBeInTheDocument();
+
+    await waitFor(() =>
+      expect(mockGetServerConsole).toHaveBeenCalledWith("srv-since-start", 10000, undefined, true),
+    );
+    expect(screen.getByTestId("console-search-input")).toHaveValue("");
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "false");
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot alpha line")).toBeInTheDocument();
+    // Since Start stays visible after restoring (not a one-shot Show All Logs button).
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
   });
 
   it("renders command RCON output lines below the echoed command and strips Minecraft § formatting", async () => {
@@ -391,6 +461,13 @@ describe("ServerConsole Component", () => {
     Object.defineProperty(viewport, "clientHeight", { value: 400, configurable: true });
     Object.defineProperty(viewport, "scrollTop", { value: 200, writable: true, configurable: true });
 
+    expect(fireEvent.wheel(viewport, { deltaY: 40 })).toBe(true);
+    viewport.scrollTop = 600;
+    expect(fireEvent.wheel(viewport, { deltaY: 40 })).toBe(false);
+    expect(fireEvent.wheel(viewport, { deltaY: -40 })).toBe(true);
+    expect(fireEvent.wheel(viewport, { deltaY: 40, ctrlKey: true })).toBe(true);
+    viewport.scrollTop = 0;
+    expect(fireEvent.wheel(viewport, { deltaY: -40 })).toBe(false);
     fireEvent.scroll(viewport);
     expect(followBtn).toHaveAttribute("title", "Auto-scrolling paused");
 
@@ -419,8 +496,8 @@ describe("ServerConsole Component", () => {
     const banner = await screen.findByTestId("crash-alert-banner");
     expect(banner).toBeInTheDocument();
     expect(banner).toHaveTextContent("Crash Detected:");
-    expect(banner).toHaveTextContent("MOD_CRASH");
-    expect(screen.getByTestId("crash-banner-blamed-mod")).toHaveTextContent("Blamed: create");
+    expect(banner).toHaveTextContent("mod crash");
+    expect(screen.getByTestId("crash-banner-blamed-mod")).toHaveTextContent("Possible cause: create");
 
     await user.click(screen.getByTestId("crash-banner-view-btn"));
 
@@ -566,8 +643,9 @@ describe("ServerConsole Component", () => {
     await screen.findByText(/Done \(2\.4s\)!/);
 
     const outerContainer = screen.getByTestId("server-console-container");
-    expect(outerContainer.className).toContain("h-[460px]");
-    expect(outerContainer.className).toContain("lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]");
+    expect(outerContainer.className).toContain("min-h-[220px]");
+    expect(outerContainer.className).toContain("var(--console-height,clamp(360px,calc(100dvh-22rem),600px))");
+    expect(outerContainer.className).not.toContain("h-[460px]");
 
     const logContainer = screen.getByTestId("console-output-viewport");
     expect(logContainer).toBeInTheDocument();
@@ -575,6 +653,35 @@ describe("ServerConsole Component", () => {
     expect(logContainer.className).toContain("min-h-0");
     expect(logContainer.className).toContain("overflow-y-auto");
     expect(logContainer.className).not.toContain("calc(100dvh-33rem)");
+  });
+
+  it("keeps starting server history when leaving a different stopped server", () => {
+    const qc = new QueryClient();
+    const key = queryKeys.console.history("second");
+    qc.setQueryData(key, { lines: ["existing boot output"] });
+    const view = (id: string, status: string) => (
+      <QueryClientProvider client={qc}><ServerConsole serverId={id} serverStatus={status} /></QueryClientProvider>
+    );
+    const { rerender } = render(view("first", "stopped"));
+    rerender(view("second", "starting"));
+    expect(qc.getQueryData(key)).toEqual({ lines: ["existing boot output"] });
+  });
+
+  it("does not append late command output to a different server", async () => {
+    const qc = new QueryClient();
+    let finish!: (data: { output: string }) => void;
+    mockSendServerCommand.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const view = (id: string) => (
+      <QueryClientProvider client={qc}><ServerConsole serverId={id} serverStatus="running" /></QueryClientProvider>
+    );
+    const { rerender } = render(view("first"));
+    fireEvent.change(screen.getByTestId("console-command-input"), { target: { value: "list" } });
+    fireEvent.click(screen.getByTestId("console-send-btn"));
+    await waitFor(() => expect(mockSendServerCommand).toHaveBeenCalledWith("first", { command: "list" }));
+    rerender(view("second"));
+    await act(async () => finish({ output: "first server only" }));
+    expect(queryConsoleLine("first server only")).not.toBeInTheDocument();
+    expect(queryConsoleLine("> list")).not.toBeInTheDocument();
   });
 
   it("clears stale crash lines immediately when server status transitions from crashed to starting", async () => {
@@ -614,7 +721,7 @@ describe("ServerConsole Component", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("hides duplicated status, player, provider, and IP capsules when compactHeader is enabled", async () => {
+  it("hides duplicated status, metrics, provider, and IP capsules when compactHeader is enabled", () => {
     renderConsole({
       serverStatus: "stopped",
       provider: "docker",
@@ -623,7 +730,8 @@ describe("ServerConsole Component", () => {
       compactHeader: true,
     });
     expect(screen.getByText("Server Console")).toBeInTheDocument();
-    expect(screen.getByTestId("console-tps-badge")).toBeInTheDocument();
+    expect(screen.queryByTestId("console-tps-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-players-badge")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-status-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-player-counter-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-provider-badge")).not.toBeInTheDocument();
@@ -659,6 +767,71 @@ describe("ServerConsole Component", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not fire aggressive fallback polling when the socket is connected and clean", async () => {
+    vi.useFakeTimers();
+    try {
+      useWSStore.setState({
+        connected: true,
+        connectionState: ConnectionState.CONNECTED,
+        channelStates: {},
+        unattributedRejection: false,
+      });
+      renderConsole({ serverId: "srv-live-clean" });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(mockGetServerConsole).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls a running branch console responsively even when WS is connected", async () => {
+    vi.useFakeTimers();
+    try {
+      useWSStore.setState({
+        connected: true,
+        connectionState: ConnectionState.CONNECTED,
+        channelStates: {},
+        unattributedRejection: false,
+      });
+      renderConsole({ serverId: "srv-branch-clean", branch: "dev", serverStatus: "running" });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2600);
+      });
+      expect(mockGetServerConsole).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll or fetch history for an unprovisioned branch and shows ready messaging", async () => {
+    renderConsole({
+      serverId: "srv-branch-unprovisioned",
+      branch: "dev",
+      serverStatus: "stopped",
+      unprovisioned: true,
+    });
+
+    expect(await screen.findByText(/Ready to start\. Choose a data template/)).toBeInTheDocument();
+    expect(mockGetServerConsole).not.toHaveBeenCalled();
+  });
+
+  it("shows stopped messaging for a provisioned branch with no lines", async () => {
+    mockGetServerConsole.mockResolvedValue({ lines: [] });
+    renderConsole({
+      serverId: "srv-branch-stopped",
+      branch: "dev",
+      serverStatus: "stopped",
+    });
+
+    expect(
+      await screen.findByText("Container stopped. Start to resume this world."),
+    ).toBeInTheDocument();
   });
 
   it("preserves Clear Console across tab visibility switch and WS reconnect while showing only post-clear lines", async () => {
@@ -779,7 +952,7 @@ describe("ServerConsole Component", () => {
             status: "IN_PROGRESS",
             progress: 0.3,
             elapsed_ms: 1000,
-            message_key: "Booting server & running 5-check Health Gate",
+            message_key: "Booting server & running 5-check Test Boot",
             safe_to_retry: false,
             context: {},
             started_at: "2026-12-04T10:00:04Z",
@@ -840,5 +1013,143 @@ describe("ServerConsole Component", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps Clear monotonic on second click (never resurrecting older history) and restores all lines on Since Start", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Boot line 1",
+        "[12:00:01] [main/INFO]: Boot line 2",
+      ],
+    });
+
+    renderConsole({ serverId: "srv-monotonic-clear" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
+
+    // First Clear hides initial lines; Since Start is always visible
+    await user.click(screen.getByTestId("console-clear-btn"));
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
+
+    // New live line arrives
+    act(() => {
+      notifyConsoleListeners("srv-monotonic-clear", ["[12:00:05] [main/INFO]: Post-clear line 3"]);
+    });
+    expect(await findConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+
+    // Second Clear hides new line too and NEVER resurrects older history
+    await user.click(screen.getByTestId("console-clear-btn"));
+    expect(queryConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).not.toBeInTheDocument();
+
+    // Since Start restores every hidden line and stays visible afterwards
+    await user.click(screen.getByTestId("console-show-all-btn"));
+    expect(mockGetServerConsole).toHaveBeenCalledWith("srv-monotonic-clear", 10000, undefined, true);
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
+    expect(screen.queryByText("Show All Logs")).not.toBeInTheDocument();
+  });
+
+  it("persists clearedCount, searchQuery, and levelFilter across unmount and remount", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Old line 1",
+        "[12:00:01] [main/WARN]: Warning Alpha",
+        "[12:00:02] [main/WARN]: Warning Beta",
+      ],
+    });
+
+    const { unmount } = renderConsole({ serverId: "srv-persist-ui" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Old line 1")).toBeInTheDocument();
+
+    // Clear initial 3 lines, then receive 2 new lines
+    await user.click(screen.getByTestId("console-clear-btn"));
+    act(() => {
+      notifyConsoleListeners("srv-persist-ui", [
+        "[12:00:03] [main/WARN]: Fresh warn alpha",
+        "[12:00:04] [main/INFO]: Fresh info alpha",
+      ]);
+    });
+    expect(await findConsoleLine("[12:00:03] [main/WARN]: Fresh warn alpha")).toBeInTheDocument();
+
+    // Apply search query and warn level filter
+    await user.type(screen.getByTestId("console-search-input"), "alpha");
+    await user.click(screen.getByTestId("console-filter-warn"));
+    expect(queryConsoleLine("[12:00:04] [main/INFO]: Fresh info alpha")).not.toBeInTheDocument();
+
+    // Unmount and remount
+    unmount();
+    renderConsole({ serverId: "srv-persist-ui" });
+
+    expect(screen.getByTestId("console-search-input")).toHaveValue("alpha");
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "true");
+    expect(await findConsoleLine("[12:00:03] [main/WARN]: Fresh warn alpha")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Old line 1")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:04] [main/INFO]: Fresh info alpha")).not.toBeInTheDocument();
+  });
+
+  it("disables Copy and Download when filtered matchCount is 0 and toasts exact copied line count using live searchQuery", async () => {
+    const user = userEvent.setup();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      writable: true,
+      configurable: true,
+    });
+
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:01] [main/INFO]: Player Bob joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ],
+    });
+
+    renderConsole({ serverId: "srv-copy-filter" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Player Alice joined")).toBeInTheDocument();
+
+    const copyBtn = screen.getByTestId("console-copy-btn");
+    const downloadBtn = screen.getByTestId("console-download-btn");
+    expect(copyBtn).toBeEnabled();
+    expect(downloadBtn).toBeEnabled();
+
+    // Copy unfiltered -> 3 lines
+    await user.click(copyBtn);
+    expect(writeTextMock).toHaveBeenCalledWith(
+      [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:01] [main/INFO]: Player Bob joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ].join("\n"),
+    );
+    expect(useToastStore.getState().toasts.at(-1)?.message).toBe("Copied 3 log lines");
+
+    // Filter to "alice" -> 2 filtered lines
+    const searchInput = screen.getByTestId("console-search-input");
+    fireEvent.change(searchInput, { target: { value: "alice" } });
+    fireEvent.click(copyBtn);
+    expect(writeTextMock).toHaveBeenLastCalledWith(
+      [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ].join("\n"),
+    );
+    await vi.waitFor(() => {
+      expect(useToastStore.getState().toasts.at(-1)?.message).toBe("Copied 2 filtered log lines");
+    });
+
+    // Filter to 0 matches -> Copy & Download disabled
+    fireEvent.change(searchInput, { target: { value: "nonexistent-needle" } });
+    expect(copyBtn).toBeDisabled();
+    expect(downloadBtn).toBeDisabled();
   });
 });

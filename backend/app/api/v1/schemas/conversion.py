@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from app.modules.versioning.application.edit_preview import EditSelection
+
 
 class ConvertToAdvancedRequest(BaseModel):
-    """Optional request body for Simple -> Advanced conversion."""
-
-    pass
+    edit_selection: EditSelection
 
 
 class ConvertToAdvancedResponse(BaseModel):
@@ -22,6 +22,7 @@ class ConvertToAdvancedResponse(BaseModel):
 
 
 class ConvertToSimpleRequest(BaseModel):
+    edit_selection: EditSelection
     name: str | None = None
     port: int | None = None
 

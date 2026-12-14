@@ -1,3 +1,11 @@
+import asyncio
+import ipaddress
+import socket
+from datetime import UTC, datetime
+
+import dns.asyncresolver
+import dns.exception
+import dns.resolver
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import (
@@ -63,10 +71,14 @@ async def get_agent_status(
 
 @router.post("/exposure/agent/claim", response_model=ClaimResponse, status_code=201)
 async def generate_claim(
+    restart: bool = False,
+    force: bool = False,
     command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
     current_user: dict = Depends(require_owner()),  # noqa: B008
 ) -> ClaimResponse:
-    result = await command_bus.send(GenerateClaimCommand(actor_id=current_user.get("user_id", "")))
+    result = await command_bus.send(
+        GenerateClaimCommand(actor_id=current_user.get("user_id", ""), restart=restart, force=force)
+    )
     return ClaimResponse(**check_command_result(result))
 
 
@@ -159,68 +171,48 @@ async def set_panel_exposure(
     return _to_panel_exposure_response(check_command_result(result))
 
 
-def _is_ip_blocked_for_ssrf(ip: object) -> bool:
-    import ipaddress
-
-    assert isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address))
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+def _resolve_public_probe_ip(host: str) -> str | None:
+    """Resolve once and return only a pinned, globally routable destination."""
+    cleaned = host.strip().strip("[]").lower().rstrip(".")
+    if not cleaned:
+        return None
+    try:
+        literal = ipaddress.ip_address(cleaned.split("%", 1)[0])
+        if not literal.is_global or literal.is_multicast:
+            return None
+        return str(literal)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(cleaned, None, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
+    except (OSError, ValueError):
+        return None
+    if not addresses or any(not ip.is_global or ip.is_multicast for ip in addresses):
+        return None
+    return str(addresses[0])
 
 
 def _is_blocked_ssrf_probe_host(host: str) -> bool:
-    """Reject loopback/private/link-local/metadata IPs and DNS targets on external probes."""
-    import ipaddress
-    import socket
-
-    cleaned = (host or "").strip().strip("[]").lower().rstrip(".")
-    if not cleaned:
-        return True
-    if cleaned in (
-        "localhost",
-        "localhost.localdomain",
-        "metadata.google.internal",
-    ) or cleaned.endswith(".localhost"):
-        return True
-    try:
-        ip = ipaddress.ip_address(cleaned)
-        return _is_ip_blocked_for_ssrf(ip)
-    except ValueError:
-        pass
-    # Resolve hostname and reject if any resolved address is non-public/internal.
-    try:
-        infos = socket.getaddrinfo(cleaned, None, type=socket.SOCK_STREAM)
-    except OSError:
-        # Unresolvable hostnames cannot connect to internal networks; let probe report unreachable.
-        return False
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = sockaddr[0].split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        if _is_ip_blocked_for_ssrf(resolved_ip):
-            return True
-    return False
+    """Return True if host is empty, non-public, or resolves to any non-global address."""
+    return _resolve_public_probe_ip(host) is None
 
 
-def _parse_probe_host_port(result: dict) -> tuple[str, int] | None:
+def _parse_probe_host_port(result: dict) -> tuple[str, int | None] | None:
     """Resolve the (host, port) target for a live Minecraft SLP reachability probe."""
     targets = result.get("targets") or []
-    is_active = (
-        result.get("desired_state") == "ENABLED"
-        and result.get("aggregate_status") == "ACTIVE"
-    )
-    if is_active and targets:
-        primary = next((t for t in targets if t.get("service_type") == "java"), targets[0])
+    if result.get("desired_state") == "ENABLED" and result.get("method") != "cloudflare_tcp":
+        primary = next(
+            (
+                target for target in targets
+                if target.get("service_type") == "java"
+                and target.get("protocol") == "tcp"
+                and target.get("status") == "ACTIVE"
+            ),
+            None,
+        )
+        if primary is None:
+            return None
         raw_addr = (primary.get("public_address") or "").strip()
         if raw_addr:
             clean = raw_addr
@@ -228,22 +220,153 @@ def _parse_probe_host_port(result: dict) -> tuple[str, int] | None:
                 clean = clean.split("://", 1)[1]
             clean = clean.split("/", 1)[0].strip()
             if clean:
-                host_part = clean
-                port_val = 25565
                 if clean.startswith("[") and "]" in clean:
-                    host_part, _, rest = clean[1:].partition("]")
-                    if rest.startswith(":") and rest[1:].isdigit():
-                        port_val = int(rest[1:])
-                elif ":" in clean:
-                    h, p = clean.rsplit(":", 1)
-                    if h and p.isdigit():
-                        host_part = h
-                        port_val = int(p)
-                if not (1 <= port_val <= 65535):
+                    host, _, suffix = clean[1:].partition("]")
+                elif clean.count(":") == 1:
+                    host, _, port = clean.partition(":")
+                    suffix = f":{port}"
+                else:
+                    host, suffix = clean, ""
+                if not host:
                     return None
-                if _is_blocked_ssrf_probe_host(host_part):
+                if not suffix:
+                    return host, None
+                if not suffix.startswith(":") or not suffix[1:].isdecimal() or len(suffix) > 6:
                     return None
-                return host_part, port_val
+                port_val = int(suffix[1:])
+                if 1 <= port_val <= 65535:
+                    return host, port_val
+    return None
+
+
+async def _java_endpoint(host: str, port: int | None) -> tuple[str, int]:
+    if port is not None:
+        return host, port
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            answer = await dns.asyncresolver.resolve(
+                f"_minecraft._tcp.{host.rstrip('.')}.", "SRV", lifetime=2.0, search=False
+            )
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            if host.rstrip(".").lower().endswith((".ply.gg", ".playit.gg", ".playit.plus")):
+                raise
+            return host, 25565
+        record = min(answer, key=lambda srv: srv.priority)
+        target = str(record.target).rstrip(".")
+        if not target or not 1 <= record.port <= 65535:
+            raise dns.exception.DNSException("Minecraft service unavailable") from None
+        return target, record.port
+    return host, 25565
+
+
+_RUNNING_SERVER_STATUSES = {"running", "online"}
+
+
+def _probe_server_running(result: dict) -> bool | None:
+    """Return True/False when runtime status is known, else None (unknown)."""
+    raw = result.get("branch_runtime_status")
+    if raw is None:
+        return None
+    return str(raw).strip().lower() in _RUNNING_SERVER_STATUSES
+
+
+def _classify_probe_prerequisite(result: dict) -> tuple[str, str, str, str] | None:
+    """Return (state, probe_reason, summary, detail) when a live probe must not run."""
+    method = str(result.get("method") or "none")
+    if method == "cloudflare_tcp":
+        return (
+            "unsupported_method",
+            "unsupported_method",
+            "Reachability testing is not available for Cloudflare TCP.",
+            "Players connect through Cloudflare TCP client software, so this panel "
+            "cannot test a public Java address directly.",
+        )
+    if result.get("desired_state") != "ENABLED":
+        return (
+            "not_configured",
+            "not_configured",
+            "Public exposure is not turned on.",
+            "Turn on a tunnel or port forwarding method, then test reachability.",
+        )
+    targets = result.get("targets") or []
+    java_target = next(
+        (
+            t
+            for t in targets
+            if t.get("service_type") == "java" and t.get("protocol") == "tcp"
+        ),
+        None,
+    )
+    if result.get("pending_start") or result.get("aggregate_status") == "PENDING_START":
+        return (
+            "pending_start",
+            "pending_start",
+            "Tunnel will activate when the server starts.",
+            "The exposure is saved and will activate automatically when this server starts.",
+        )
+    java_status = str((java_target or {}).get("status") or "").upper()
+    aggregate_status = str(result.get("aggregate_status") or "").upper()
+    resolvable_endpoint = bool(
+        java_target is not None
+        and java_status == "ACTIVE"
+        and str(java_target.get("public_address") or "").strip()
+    )
+    if aggregate_status == "CLAIM_REQUIRED" or java_status == "CLAIM_REQUIRED":
+        return (
+            "claim_required",
+            "claim_required",
+            "Tunnel claim required before reachability can be tested.",
+            "Claim the playit.gg host agent before testing a public address.",
+        )
+    if (aggregate_status == "ERROR" or java_status == "ERROR") and not resolvable_endpoint:
+        detail_parts = [
+            str(result.get("error_message") or "").strip(),
+            str((java_target or {}).get("error_message") or "").strip(),
+        ]
+        detail = " ".join(part for part in detail_parts if part) or (
+            "The tunnel is in an error state and has no resolvable public address."
+        )
+        return (
+            "error",
+            "error",
+            "Tunnel is in error state — fix the tunnel before testing reachability.",
+            detail,
+        )
+    if (
+        result.get("aggregate_status") == "STARTING"
+        or (java_target is not None and java_target.get("status") == "STARTING")
+        or (
+            java_target is not None
+            and not str(java_target.get("public_address") or "").strip()
+        )
+    ):
+        return (
+            "tunnel_starting",
+            "tunnel_starting",
+            "Tunnel is still starting — wait a moment and try again.",
+            "The public connection address has not been assigned yet.",
+        )
+    if result.get("branch_runtime_status") == "starting":
+        return (
+            "tunnel_starting", "starting", "Server is starting.",
+            "Wait for Minecraft to finish starting before testing reachability.",
+        )
+    if _probe_server_running(result) is False:
+        return (
+            "server_offline",
+            "server_offline",
+            "Server is offline — start the server before testing reachability.",
+            "An active tunnel cannot reach a Minecraft server that is not running.",
+        )
+    if java_target is None:
+        return (
+            "not_configured",
+            "not_configured",
+            "No public Java address is configured yet.",
+            "Enable an exposure method so players have a public address to connect to.",
+        )
     return None
 
 
@@ -264,39 +387,118 @@ async def get_server_exposure(
     if probe:
         from app.modules.versioning.infrastructure.mc_slp import probe_minecraft_slp
 
-        parsed_target = _parse_probe_host_port(result)
-        if parsed_target is None:
-            result = {
-                **result,
-                "reachability": {
-                    "reachable": False,
-                    "target_address": "",
-                    "latency_ms": None,
-                    "version_name": None,
-                    "protocol_version": None,
-                    "players_online": None,
-                    "players_max": None,
-                    "motd": None,
-                    "error": "No active public external address available to probe",
-                },
-            }
+        observation = {
+            "reachable": None,
+            "target_address": "",
+            "vantage": "panel_host",
+            "protocol": "java_status_tcp",
+            "observed_at": datetime.now(UTC),
+        }
+        prerequisite = _classify_probe_prerequisite(result)
+        if prerequisite is not None:
+            state, probe_reason, summary, detail = prerequisite
+            java_target = next(
+                (
+                    t
+                    for t in (result.get("targets") or [])
+                    if t.get("service_type") == "java" and t.get("protocol") == "tcp"
+                ),
+                None,
+            )
+            observation.update(
+                state=state,
+                probe_reason=probe_reason,
+                summary=summary,
+                detail=detail,
+                error=summary,
+                target_address=str(
+                    (java_target or {}).get("public_address") or ""
+                ).strip(),
+            )
         else:
-            host, port = parsed_target
-            slp = await probe_minecraft_slp(host, port, timeout_seconds=4.0)
-            result = {
-                **result,
-                "reachability": {
-                    "reachable": slp.reachable,
-                    "target_address": f"{host}:{port}",
-                    "latency_ms": slp.latency_ms,
-                    "version_name": slp.version_name,
-                    "protocol_version": slp.protocol_version,
-                    "players_online": slp.players_online,
-                    "players_max": slp.players_max,
-                    "motd": slp.motd,
-                    "error": slp.error,
-                },
-            }
+            parsed = _parse_probe_host_port(result)
+            probe_ip = None
+            lookup_error = None
+            if parsed is not None:
+                handshake_host = parsed[0]
+                try:
+                    host, port = await _java_endpoint(*parsed)
+                    # Pin the final destination, never the pre-SRV name.
+                    probe_ip = await asyncio.wait_for(
+                        asyncio.to_thread(_resolve_public_probe_ip, host), timeout=2
+                    )
+                except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+                    observation.update(
+                        state="tunnel_starting", probe_reason="dns_pending",
+                        summary="Waiting for the PlayIt DNS record to propagate.",
+                        detail="Try again after the Minecraft service record is published.",
+                        target_address=handshake_host,
+                    )
+                    return ServerExposureResponse(**{**result, "reachability": observation})
+                except (TimeoutError, dns.exception.Timeout):
+                    lookup_error = "DNS lookup timed out. No connection was made."
+                except dns.exception.DNSException:
+                    lookup_error = "Minecraft service lookup failed. No connection was made."
+            if lookup_error:
+                observation.update(
+                    state="error",
+                    probe_reason="dns_lookup_failed",
+                    summary=lookup_error,
+                    error=lookup_error,
+                    target_address=handshake_host,
+                )
+            elif parsed is None:
+                observation.update(
+                    state="not_configured",
+                    probe_reason="not_configured",
+                    summary="No eligible public Java address could be tested.",
+                    detail="No eligible public Java/TCP endpoint could be tested.",
+                    error="No eligible public Java/TCP endpoint could be tested.",
+                )
+            elif probe_ip is None:
+                observation.update(
+                    state="unreachable",
+                    probe_reason="address_not_public",
+                    summary=(
+                        "The tunnel address could not be verified as public, "
+                        "so no connection was made."
+                    ),
+                    detail=(
+                        "The address did not resolve to a public internet "
+                        "address. Testing was skipped for safety."
+                    ),
+                    error=(
+                        "The tunnel address could not be verified as a "
+                        "public internet address."
+                    ),
+                    target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+                )
+            else:
+                slp = await probe_minecraft_slp(
+                    probe_ip, port, timeout_seconds=4.0, handshake_host=handshake_host
+                )
+                live_state = "reachable" if slp.reachable else "unreachable"
+                observation.update(
+                    reachable=slp.reachable,
+                    state=live_state,
+                    probe_reason=live_state,
+                    summary=(
+                        "Reachable — the Minecraft server responded."
+                        if slp.reachable
+                        else "Unreachable — the Minecraft server did not respond."
+                    ),
+                    detail=slp.error,
+                    target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+                    resolved_ip=probe_ip,
+                    latency_ms=slp.latency_ms,
+                    version_name=slp.version_name,
+                    protocol_version=slp.protocol_version,
+                    players_online=slp.players_online,
+                    players_max=slp.players_max,
+                    motd=slp.motd,
+                    error=slp.error,
+                )
+        result = {**result, "reachability": observation}
     return ServerExposureResponse(**result)
 
 
@@ -489,6 +691,7 @@ async def register_server_port(
 async def delete_server_port(
     server_id: str,
     port_id: str,
+    branch: str | None = Query(default=None),
     command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
     current_user: dict = Depends(require_exposure_grant("server.{id}.exposure")),  # noqa: B008
 ) -> None:
@@ -496,6 +699,7 @@ async def delete_server_port(
         DeleteServerPortCommand(
             server_id=server_id,
             port_id=port_id,
+            branch_name=branch,
             actor_id=current_user.get("user_id", ""),
         )
     )

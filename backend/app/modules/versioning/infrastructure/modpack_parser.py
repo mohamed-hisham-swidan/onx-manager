@@ -1,4 +1,4 @@
-"""``.mrpack`` reader, strict archive quarantine, and ``InstallPlan`` engine (P5.5).
+"""``.mrpack`` reader, strict archive quarantine, and ``InstallPlan`` engine.
 
 The parser never writes into a server root. It opens the archive read-only,
 quarantines every member (entry count, total size, compression ratio, symlinks,
@@ -9,6 +9,7 @@ to disk is done exclusively through ``open_safe_path_fd``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ import os
 import posixpath
 import stat
 import zipfile
+import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,7 +27,6 @@ from app.core.allowlist import (
     CLASS_A_JAR_REGEX,
     SymlinkEscapeError,
     classify,
-    open_safe_path_fd,
     validate_canonical_relpath,
 )
 from app.core.exceptions import (
@@ -37,10 +38,16 @@ from app.core.exceptions import (
     OversizedGitTrackedFileError,
     UnsupportedForgeVersionError,
 )
+from app.core.safe_paths import open_safe_path_fd
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.shared.value_objects import MinecraftVersion
 from app.modules.versioning.domain.lockfile import EnvServer, Origin
 from app.modules.versioning.infrastructure.download_allowlist import validate_download_url
+from app.modules.versioning.infrastructure.modpack_icons import (
+    MAX_PACK_ICON_BYTES,
+    SERVER_ICON_PATH,
+    normalize_server_icon,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +156,7 @@ def validate_archive_quarantine(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
             f"Archive has too many entries ({len(infos)} > {MAX_ARCHIVE_ENTRIES})",
             field="archive.entries",
         )
+    require_safe_zip_compression(zf)
 
     total_bytes = sum(info.file_size for info in infos)
     if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
@@ -220,6 +228,12 @@ def validate_archive_quarantine(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
                     field="archive.compression_ratio",
                 )
     return infos
+
+
+def require_safe_zip_compression(zf: zipfile.ZipFile) -> None:
+    for info in zf.infolist():
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ModpackFormatError("Unsupported ZIP compression method", field="archive.member")
 
 
 def read_zip_member_bounded(
@@ -395,6 +409,56 @@ class InstallPlanOverride:
         }
 
 
+def build_server_icon_override(
+    data: bytes, *, archive_path: str, source_layer: str
+) -> InstallPlanOverride:
+    return InstallPlanOverride(
+        path=SERVER_ICON_PATH,
+        archive_path=archive_path,
+        source_layer=source_layer,
+        classification="B",
+        sha256=hashlib.sha256(data).hexdigest(),
+        sha512=hashlib.sha512(data).hexdigest(),
+        sha1=hashlib.sha1(data).hexdigest(),
+        size=len(data),
+    )
+
+
+def read_archive_server_icon(
+    archive: zipfile.ZipFile,
+    infos: Sequence[zipfile.ZipInfo],
+    *,
+    override_layers: Sequence[tuple[str, str]],
+) -> tuple[InstallPlanOverride, bytes] | None:
+    """Find artwork in a quarantined archive, preferring explicit server overrides."""
+    candidates = (
+        *((f"{prefix.casefold()}/{SERVER_ICON_PATH}", layer) for prefix, layer in override_layers),
+        (SERVER_ICON_PATH, "archive"),
+        ("icon.png", "archive"),
+    )
+    names = {name for name, _ in candidates}
+    members = {
+        name: info
+        for info in infos
+        if (name := info.filename.casefold()) in names
+        and 0 < info.file_size <= MAX_PACK_ICON_BYTES
+        and not _member_is_dir(info)
+    }
+    for name, layer in candidates:
+        info = members.get(name)
+        if info is None:
+            continue
+        try:
+            raw = read_zip_member_bounded(archive, info, max_bytes=MAX_PACK_ICON_BYTES)
+        except (ModpackFormatError, EOFError, zlib.error):
+            continue
+        if (data := normalize_server_icon(raw)) is not None:
+            return build_server_icon_override(
+                data, archive_path=info.filename, source_layer=layer
+            ), data
+    return None
+
+
 @dataclass(frozen=True)
 class ManualDownloadBlocker:
     """A CurseForge entry that requires an operator drag-and-drop upload."""
@@ -561,6 +625,10 @@ def _parse_index_files(
                 f"Index file entry has an invalid path: {path[:128]!r}",
                 field="files.path",
             ) from exc
+        # The server icon is optional artwork, not a required index download.
+        if path.casefold() == SERVER_ICON_PATH:
+            discarded_paths.append(path)
+            continue
 
         hashes = entry.get("hashes")
         if not isinstance(hashes, dict):
@@ -680,7 +748,7 @@ def _effective_override_members(
             if not name.startswith(prefix):
                 continue
             relpath = name[len(prefix) :]
-            if not relpath:
+            if not relpath or relpath.casefold() == SERVER_ICON_PATH:
                 continue
             casefold_path = relpath.casefold()
             previous = by_casefold.get(casefold_path)
@@ -728,15 +796,19 @@ async def parse_mrpack(
 ) -> tuple[InstallPlan, dict[str, bytes]]:
     """Parse a ``.mrpack`` into an ``InstallPlan`` and surviving override blobs."""
     path = Path(archive_path)
-    try:
-        zf = zipfile.ZipFile(path, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise ModpackFormatError(
-            f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
-            field="archive",
-        ) from exc
 
-    with zf:
+    def _read_zip():
+        try:
+            zf = zipfile.ZipFile(path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ModpackFormatError(
+                f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
+                field="archive",
+            ) from exc
+        with zf:
+            return _read_members(zf)
+
+    def _read_members(zf: zipfile.ZipFile):
         infos = validate_archive_quarantine(zf)
         index_info = next(
             (info for info in infos if info.filename == "modrinth.index.json"),
@@ -842,9 +914,9 @@ async def parse_mrpack(
         for removed in sorted(removed_index_paths):
             warnings.append(f"override_supersedes_index_file:{removed}")
 
-        override_members: list[tuple[str, zipfile.ZipInfo, str, str, bytes]] = []
+        override_members: list[tuple[str, str, str, str, bytes, str]] = []
         discarded_paths: list[str] = list(index_discarded_paths)
-        override_jar_digests: dict[str, str] = {}
+        override_jar_digests: set[str] = set()
         for relpath in sorted(effective):
             info, layer = effective[relpath]
             classification = classify_and_validate_target_path(relpath, info.file_size)
@@ -864,32 +936,44 @@ async def parse_mrpack(
                 max_bytes=max_bytes,
             )
             digest = hashlib.sha512(data).hexdigest()
-            override_members.append((relpath, info, layer, classification, data))
+            override_members.append((relpath, info.filename, layer, classification, data, digest))
             if _is_override_filter_jar(relpath):
-                override_jar_digests[digest] = relpath
+                override_jar_digests.add(digest)
 
         index_jar_digests = {
             f.sha512 for f in surviving_index_files if _is_override_filter_jar(f.path)
         }
-        combined_digests = sorted(index_jar_digests | set(override_jar_digests))
+        server_icon = read_archive_server_icon(
+            zf, infos, override_layers=tuple((layer, layer) for layer in reversed(OVERRIDE_LAYERS))
+        )
+        return (
+            payload.get("name"), index_sha256, mc_version, loader_id, loader_version,
+            surviving_index_files, override_members, discarded_paths, skipped_client,
+            raw_skipped_client_entries, skipped_optional, warnings,
+            {relpath.casefold() for relpath in effective},
+            sorted(index_jar_digests | override_jar_digests),
+            server_icon,
+        )
 
-        client_only_hashes: set[str] = set()
-        if combined_digests:
-            client = modrinth_client or ModrinthProvider()
-            try:
-                (
-                    client_only_hashes,
-                    _matched_versions,
-                    _matched_projects,
-                ) = await client.classify_client_only_jars_by_sha512(combined_digests)
-            except (DownloadError, DownloadTimeoutError) as exc:
-                logger.warning(
-                    "modrinth_client_check_unavailable error=%s",
-                    str(exc)[:200],
-                )
-                warnings.append("modrinth_client_check_unavailable")
+    (
+        raw_name, index_sha256, mc_version, loader_id, loader_version,
+        surviving_index_files, override_members, discarded_paths, skipped_client,
+        raw_skipped_client_entries, skipped_optional, warnings, effective_casefold,
+        combined_digests, server_icon,
+    ) = await asyncio.to_thread(_read_zip)
 
-        effective_casefold = {relpath.casefold() for relpath in effective}
+    client_only_hashes: set[str] = set()
+    if combined_digests:
+        client = modrinth_client or ModrinthProvider()
+        try:
+            client_only_hashes, _, _ = await client.classify_client_only_jars_by_sha512(
+                combined_digests
+            )
+        except (DownloadError, DownloadTimeoutError) as exc:
+            logger.warning("modrinth_client_check_unavailable error=%s", str(exc)[:200])
+            warnings.append("modrinth_client_check_unavailable")
+
+    def _assemble() -> tuple[InstallPlan, dict[str, bytes]]:
         skipped_client_plan_entries: list[InstallPlanFile] = [
             InstallPlanFile(
                 path=f.path,
@@ -941,8 +1025,7 @@ async def parse_mrpack(
         overrides: list[InstallPlanOverride] = []
         override_blobs: dict[str, bytes] = {}
         skipped_client_override_jars: list[str] = []
-        for relpath, info, layer, classification, data in override_members:
-            digest = hashlib.sha512(data).hexdigest()
+        for relpath, archive_name, layer, classification, data, digest in override_members:
             if digest in client_only_hashes:
                 skipped_client_override_jars.append(relpath)
                 logger.info("skipped_client_override_jar path=%s", relpath)
@@ -950,7 +1033,7 @@ async def parse_mrpack(
             overrides.append(
                 InstallPlanOverride(
                     path=relpath,
-                    archive_path=info.filename,
+                    archive_path=archive_name,
                     source_layer=layer,
                     classification=classification,
                     sha256=hashlib.sha256(data).hexdigest(),
@@ -960,6 +1043,10 @@ async def parse_mrpack(
                 )
             )
             override_blobs[relpath] = data
+        if server_icon is not None:
+            override, data = server_icon
+            overrides.append(override)
+            override_blobs[override.path] = data
 
         remaining_mod_jars = sum(
             1 for f in plan_files if _is_override_filter_jar(f.path)
@@ -977,7 +1064,7 @@ async def parse_mrpack(
                 f"client_heavy_modpack_detected:{skipped_client_mod_jars}/{total_mod_jars}"
             )
 
-        name = payload.get("name")
+        name = raw_name
         if not isinstance(name, str) or not name.strip():
             name = f"{project_id}:{version_id}"
         else:
@@ -1005,6 +1092,8 @@ async def parse_mrpack(
             warnings=tuple(warnings),
         )
         return plan, override_blobs
+
+    return await asyncio.to_thread(_assemble)
 
 
 def _is_posix_host() -> bool:

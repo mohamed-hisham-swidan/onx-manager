@@ -38,7 +38,7 @@ router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
 
 @router.get("", response_model=dict)
 async def get_settings_endpoint(
-    _current_user: dict = Depends(require_admin_or_owner("settings:read")),
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:read"))],
 ) -> dict:
     live = get_live_settings()
     return {
@@ -65,24 +65,24 @@ async def get_settings_endpoint(
 
 @router.patch("", response_model=dict)
 async def update_settings(
-    body: dict[str, Any] = Body(...),
-    _current_user: dict = Depends(require_admin_or_owner("settings:write")),
+    body: Annotated[dict[str, Any], Body()],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:write"))],
 ) -> dict:
     if "panel_bind_host" in body:
         new_host = str(body["panel_bind_host"]).strip()
-        if not is_loopback_bind_host(new_host):
-            if ConfigFactory.global_settings().deployment_profile == "local":
-                if database._session_factory is None:
-                    raise PasswordRequiredForExposureError(
-                        details={
-                            "reason": "passwordless_local_mode",
-                            "action": "panel_bind_host",
-                        }
-                    )
-                async with database.session_factory() as session:
-                    await require_password_configured_for_exposure(
-                        session, action="panel_bind_host"
-                    )
+        if (
+            not is_loopback_bind_host(new_host)
+            and ConfigFactory.global_settings().deployment_profile == "local"
+        ):
+            if database._session_factory is None:
+                raise PasswordRequiredForExposureError(
+                    details={
+                        "reason": "passwordless_local_mode",
+                        "action": "panel_bind_host",
+                    }
+                )
+            async with database.session_factory() as session:
+                await require_password_configured_for_exposure(session, action="panel_bind_host")
 
     live, restart_fields = update_settings_store(body)
 

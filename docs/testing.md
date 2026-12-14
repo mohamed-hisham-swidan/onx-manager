@@ -4,8 +4,8 @@
 
 | Layer | Framework | Tracked Test Files | Location | Run Command |
 |---|---|---|---|---|
-| Backend (unit + integration + lifecycle) | `pytest` + `pytest-asyncio` | **52 `test_*.py` files** across 9 suites | `backend/tests/` | `cd backend && pytest` |
-| Frontend (component + unit) | Vitest + `jsdom` | **129 `*.test.ts(x)` files** across 10 directories | `frontend/src/**/*.test.*` | `cd frontend && npm test` |
+| Backend (unit + integration + lifecycle) | `pytest` + `pytest-asyncio` | **62 `test_*.py` files** across 9 suites | `backend/tests/` | `cd backend && pytest` |
+| Frontend (component + unit) | Vitest + `jsdom` | **136 `*.test.ts(x)` files** across 10 directories | `frontend/src/**/*.test.*` | `cd frontend && npm test` |
 | Desktop (Electron wrapper) | `node --test` | **5 `*.test.mjs` files** | `desktop/src/test/*.test.mjs` | `cd desktop && npm test` |
 
 > Backend lint is enforced as a **Ruff baseline regression gate** — new violations fail CI while the pre-existing baseline remains tracked in `backend/ruff-baseline.json` (see `scripts/check-ruff-baseline`).
@@ -24,7 +24,7 @@
 
 Install `backend/requirements-dev.txt` and the editable backend package in the
 virtual environment before running these commands. Run each example from the
-repository root.
+repository root. The checkout also supports running `python -m pytest` from the root via `pytest.ini`.
 
 ```bash
 # Run all backend tests
@@ -48,8 +48,7 @@ cd backend && pytest -v
 
 ### Test Structure
 
-The 52 tracked `test_*.py` files are split across these suites. Shared
-fixtures and helpers in `backend/tests/` are not part of the count.
+Shared fixtures and helpers live in `backend/tests/` alongside these suites:
 
 | Suite | Files |
 |---|---:|
@@ -58,67 +57,11 @@ fixtures and helpers in `backend/tests/` are not part of the count.
 | [`core/`](../backend/tests/core/) | 7 |
 | [`exposure/`](../backend/tests/exposure/) | 5 |
 | [`files/`](../backend/tests/files/) | 4 |
-| [`plugins/`](../backend/tests/plugins/) | 5 |
+| [`plugins/`](../backend/tests/plugins/) | 6 |
 | [`realtime/`](../backend/tests/realtime/) | 2 |
-| [`servers/`](../backend/tests/servers/) | 9 |
-| [`versioning/`](../backend/tests/versioning/) | 11 |
-| **Total** | **52** |
-
-```
-backend/tests/
-├── conftest.py                    # Shared fixtures: command_bus, query_bus, event_bus, MockHandler, DB isolation
-├── helpers.py                     # Shared test helpers
-├── auth/                          # Auth, JWT, RBAC, invites, rate limiting, setup
-│   ├── test_api_keys.py
-│   ├── test_invites.py
-│   ├── test_login.py
-│   ├── test_rate_limit.py
-│   ├── test_rbac.py
-│   └── test_setup.py
-├── backups/                       # Backup creation, restore, S3
-│   ├── test_backups.py
-│   ├── test_restore.py
-│   └── test_s3.py
-├── core/                          # Allowlist, bootstrap token, cleanup, health, launcher, migrations, resource budget
-│   ├── test_allowlist.py
-│   ├── test_bootstrap_token.py
-│   ├── test_cleanup.py
-│   ├── test_health.py
-│   ├── test_launcher.py
-│   ├── test_migrations.py
-│   └── test_resource_budget.py
-├── exposure/                      # Playit.gg, Cloudflare Tunnel, UPnP, panel exposure
-│   ├── test_cloudflared.py
-│   ├── test_panel_exposure.py
-│   ├── test_playit.py
-│   ├── test_server_exposure.py
-│   └── test_upnp.py
-├── files/                         # File browser, branch files, logs, path security
-│   ├── test_branch_files.py
-│   ├── test_files.py
-│   ├── test_logs.py
-│   └── test_security.py
-├── plugins/                       # Plugin lifecycle, Modrinth, JAR validation, icons, version selector
-│   ├── test_jar_validation.py
-│   ├── test_mod_icons.py
-│   ├── test_modrinth.py
-│   ├── test_plugins.py
-│   └── test_version_selector.py
-├── realtime/                      # Tracked operations and WebSocket protocol
-│   ├── test_operations.py
-│   └── test_websocket.py
-├── servers/                       # Server lifecycle, Docker, RCON, metrics, import, schedules, signals
-│   ├── test_console_rcon.py
-│   ├── test_console_reattach.py
-│   ├── test_docker.py
-│   ├── test_import.py
-│   ├── test_lifecycle.py
-│   ├── test_metrics.py
-│   ├── test_ownership_reconciliation.py
-│   ├── test_schedules.py
-│   └── test_signal_detection.py
-└── versioning/                    # GitOps branches, commits, merge, GitHub sync, upgrades, rollback, sandbox
-```
+| [`servers/`](../backend/tests/servers/) | 12 |
+| [`versioning/`](../backend/tests/versioning/) | 17 |
+| **Total** | **62** |
 
 ### How to Write Tests
 
@@ -138,6 +81,8 @@ The default autouse fixtures copy a template SQLite database for each test
 and isolate server data in a temporary directory. Tests marked `no_isolated_db`
 manage their own engine and database; use a temporary database, never the live
 panel database.
+
+The current suite is not fully hermetic: the normalized MRPack API test can reach the real Modrinth client through the parser even when other paths use `fake_modrinth`. Inject `fake_modrinth` at the parser/provider boundary in new isolated tests and fail on unexpected external HTTP. Keep deliberate provider integration in separate opt-in checks. Wave 3 will close the existing fixture gap and replace real retry sleeps with controlled clocks or event barriers where timing is not the contract.
 
 ---
 
@@ -186,34 +131,6 @@ cd frontend && npm run test:watch
 cd frontend && npx vitest run src/stores/authStore.test.ts
 ```
 
-### Test Structure
-
-129 test files organized across 10 directories under `frontend/src/`:
-
-```
-frontend/src/
-├── server_manager/                # 80 test files (pages, components, console, dashboard, backups, files)
-│   ├── components/
-│   │   ├── HostResourceBudgetBar.test.tsx
-│   │   └── ManageBranchesModal.test.tsx
-│   └── ...
-├── components/                    # 15 test files (guards, layout, ui, brand, WebSocketManager, ErrorBoundary)
-│   ├── guards/AuthGuard.test.tsx
-│   ├── layout/Sidebar.test.tsx
-│   ├── layout/TopBar.test.tsx
-│   ├── ui/ConfirmDialog.test.tsx
-│   ├── ErrorBoundary.test.tsx
-│   └── WebSocketManager.test.tsx
-├── tokens/                        # 9 test files (contrast, skinValidator, accessibilityMotion, paletteRatchet, etc.)
-├── hooks/                         # 5 test files (useAuthPermissions, useDeploymentProfile, useWebSocket, etc.)
-├── operations/                    # 5 test files (operationStore, OperationDrawer, OperationStepper, etc.)
-├── stores/                        # 5 test files (activityStore, attentionAckStore, authStore, uiStore, wsStore)
-├── pages/                         # 4 test files (InvitePage, LoginPage, RegisterPage, SetupPage)
-├── websocket/                     # 3 test files (channels.test.ts, client.test.ts, handler.test.ts)
-├── layouts/                       # 2 test files (AppShell.test.tsx, ServerShell.test.tsx)
-└── services/                      # 1 test file (api.test.ts)
-```
-
 ### How to Write Tests
 
 Use `@testing-library/react` to render components and query visible elements by
@@ -228,6 +145,8 @@ and assert the resulting UI or callback behavior. See the tracked tests under
 - **fetch/WebSocket** — mocked in service and websocket tests; actual connections are never made
 - **TanStack Query** — wrapped in `QueryClientProvider` with a fresh `QueryClient` for each test
 - **Zustand stores** — tested directly; stores are reset between tests via `beforeEach`
+
+Disconnect test WebSocket clients before restoring clocks or network stubs so heartbeat intervals are cleared. The current Vitest config applies jsdom and DOM setup globally; Wave 3 will give pure cases a Node environment with **no DOM setup**, leaving browser-behavior cases in jsdom. Timing samples show environment overhead and some slow UI cases, not evidence of a global teardown hang.
 
 ---
 
@@ -248,9 +167,11 @@ desktop/src/test/
 # Run desktop unit tests
 cd desktop && npm test
 
-# Syntax-check all desktop source and test files (node --check)
+# Syntax-check the files listed by the desktop lint script
 cd desktop && npm run lint
 ```
+
+Use a cancellable watchdog or clear the timeout in `finally` when waiting for a subprocess event. The current SIGABRT fixture has an uncleared watchdog; the case passed in isolation during the audit, so the watchdog and a historical timeout do not establish a production crash-handler failure.
 
 ---
 
@@ -268,33 +189,36 @@ cd desktop && npm run lint
 
 ## Quality Gates
 
-The [Linux CI workflow](../.github/workflows/ci-linux.yml) runs six repository
-gate scripts and backend, frontend, and desktop checks on eligible pushes
-and non-draft pull requests targeting `master`. Changes limited to Markdown
-files and paths under `docs/` do not trigger CI for either event.
-Run each script with `python` and the backend development environment active.
+**Documentation CI** (`.github/workflows/ci-docs.yml`) runs **Docs Sync** on every pull request, including docs-only and draft PRs, without runtime setup. Configure this check as required in branch protection. The [Linux](../.github/workflows/ci-linux.yml) and [Windows](../.github/workflows/ci-windows.yml) workflows run repository invariants and platform checks for eligible changes; [macOS](../.github/workflows/ci-macos.yml) and [Docker](../.github/workflows/ci-docker.yml) run separate smoke jobs.
 
-1. **DB Compatibility Floor** (`scripts/check-db-revision`): checks that the migration graph has exactly one head and that it equals the release floor (`b1e2100000035`); it neither opens a deployed database nor runs migrations.
-2. **Route/Permission Contract** (`scripts/check-route-contract`): compares the live FastAPI route table with [`contracts/permissions.yaml`](../contracts/permissions.yaml): 219 entries (218 HTTP method/path pairs and one WebSocket). The four docs entries are `not-applicable-public` in the contract, but [middleware still controls access](DEVELOPMENT.md#debugging-tips). Ten entries are `missing`: the gate expects an authentication dependency without a recognized permission dependency. Authorization may be checked inline; this gate does not inspect handler bodies or verify the WebSocket authorization implementation.
-3. **Ruff Baseline Gate** (`scripts/check-ruff-baseline`): zero new violations beyond the tracked baseline (`backend/ruff-baseline.json`).
-4. **Version Propagation** (`scripts/check-version-propagation`): checks that the backend `pyproject.toml`, frontend `package.json`, and live settings API response agree.
-5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): checks all five tracked `.ps1` files for a UTF-8 BOM.
-6. **Stray DB Check** (`scripts/check-stray-db`): detects SQLite database and sidecar files directly in the repository root or backend root.
+Use the backend environment for `python3 scripts/repo-checks.py` (defaults to `invariants`). The runner checks dependencies against `backend/pyproject.toml` and runs the first seven gates; Compose is separate.
+
+1. **DB Compatibility Floor** (`scripts/check-db-revision`): the sole migration head must equal the startup floor (`b1e2100000039`). No live DB is opened.
+2. **Route/Permission Contract** (`scripts/check-route-contract`): 231 live routes (230 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
+3. **Ruff Baseline** (`scripts/check-ruff-baseline`): no new violations and no stale allowances.
+4. **Version Propagation** (`scripts/check-version-propagation`): backend project, npm manifests and lockfile roots, and the real settings API version agree.
+5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): tracked PowerShell scripts start with the expected BOM; this is not a Windows parser test.
+6. **Stray DB** (`scripts/check-stray-db`): checks the repository and backend roots for SQLite database and sidecar files.
+7. **Docs Sync** (`scripts/check-docs-sync`): validates tracked Markdown links, path case, anchors and line ranges; rejects local-only artifacts; checks ADR metadata and [source facts](README.md#current-checkout-facts). It needs only Python 3.12+ and Git.
+8. **Compose Ingress** (`scripts/check-compose-ingress`): renders base, DooD and diagnostic configurations. Only the diagnostic override publishes the API, on loopback. Render evidence does not prove live TLS or DooD game networking.
 
 CI test & build jobs:
-- **Backend**: `pytest -q --tb=short --durations=10 -o faulthandler_timeout=120` (sharded across Linux CI)
-- **Frontend**: `npm run typecheck && npm run lint && npm test && npm run build`
-- **Desktop**: `npm test` (in `ci-linux.yml`; `release-desktop.yml` also runs `npm run lint`)
+- **Backend**: two Linux and Windows shards split versioning from other domains; macOS runs selected `not docker` smoke cases.
+- **Frontend**: Linux and Windows run typecheck, lint, tests and build; macOS builds the frontend but does not run the full frontend checks. CI selects Node major 20, not a pinned minor; see the [development prerequisites](DEVELOPMENT.md#prerequisites) for the exact locked range.
+- **Desktop**: platform CI runs `npm test`; the release workflow lints and tests before packaging Linux and Windows. macOS has an optional unsigned build, not a signed release or proof of native parity.
+- **Docker**: checks base and DooD Compose configuration, builds the backend image and checks the Docker CLI/image contents; it does not prove an end-to-end authenticated panel or managed sibling runtime.
 
 ### Local / Advisory Checks
 
 - **Pyright** (`cd backend && pyright` or `./scripts/typecheck`): **advisory / local only** — not run in CI workflows and does not block merges.
 - **Coverage** (`pytest --cov=app`): optional locally and not enforced by CI.
 
+Shell and PowerShell `check`/`reverify` adapters share the repository runner. The backend test harness rejects unexpected outbound HTTP; the normal suites do not prove live provider downloads.
+
 Run these from the repository root:
 
 ```bash
-./scripts/check  # Backend lint, typecheck, and tests; not all six CI gate scripts
+./scripts/check  # Backend Ruff baseline, Pyright and tests; not all repository invariants
 (cd frontend && npm run typecheck && npm run lint && npm test && npm run build)
 (cd desktop && npm run lint && npm test)
 ```

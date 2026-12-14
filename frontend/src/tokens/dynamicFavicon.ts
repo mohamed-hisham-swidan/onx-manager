@@ -18,12 +18,12 @@ export function updateDynamicFavicon(markColor?: string, bgFill?: string): void 
     const color =
       markColor ||
       computed?.getPropertyValue("--brand-mark-1").trim() ||
-      "rgb(214, 242, 92)";
+      "rgb(203, 213, 225)";
 
     const bg =
       bgFill ||
       computed?.getPropertyValue("--brand-mark-2").trim() ||
-      "rgb(16, 22, 20)";
+      "rgb(8, 9, 14)";
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="${bg}"/><g fill="none" stroke-width="5.5" stroke-linecap="round" stroke="${color}"><path d="M12 12 L52 52"/><path d="M52 12 L12 52"/></g><circle cx="32" cy="32" r="13" fill="${bg}" stroke="${color}" stroke-width="5.5"/></svg>`;
 

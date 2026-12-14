@@ -10,17 +10,23 @@
 | State | Enum Value | Description |
 |---|---|---|
 | `CREATED` | `"created"` | Server record created in database; files provisioned on disk, ready to start. |
-| `PROVISIONING` | `"provisioning"` | Asynchronous Forge/NeoForge auto-installer running in background. |
-| `PROVISIONING_FAILED` | `"provisioning_failed"` | The background installer failed without invalidating the server record; retryability is recorded separately. |
+| `PROVISIONING` | `"provisioning"` | Background provisioning is underway, including runnable JAR preparation or Forge/NeoForge installation. |
+| `PROVISIONING_FAILED` | `"provisioning_failed"` | Background provisioning failed without invalidating the server record; retryability is recorded separately. |
 | `BROKEN` | `"broken"` | Installation or integrity validation failed fatally; the server requires repair or reinstall. |
 | `STARTING` | `"starting"` | The Docker container has been launched; startup readiness is still being checked. |
 | `RUNNING` | `"running"` | The Minecraft server has passed startup readiness or was recovered as running by reconciliation. |
 | `STOPPING` | `"stopping"` | A stop is in progress; the panel is waiting for the container to exit. |
-| `STOPPED` | `"stopped"` | No active runtime; the container stopped cleanly or the panel reconciled it as stopped. |
+| `STOPPED` | `"stopped"` | The panel recorded a clean stop or reconciled the runtime as stopped; this is not independent proof of runtime absence. |
 | `CRASHED` | `"crashed"` | The panel detected an abnormal container exit or provider failure and recorded diagnostics when available. |
-| `RESTORING` | `"restoring"` | Backup restore in progress; resolves to `STOPPED` on success or `BROKEN` on failure. |
+| `RESTORING` | `"restoring"` | Immediate restore holds a mutation guard. An on-next-start restore stays pending until start/restart consumes it. |
 
 Container liveness comes from Docker rather than a host PID. While the backend is running, its supervisor checks the container and uses startup logs and crash reports to determine readiness; a delayed boot can also be verified with a Server List Ping. A running container can therefore remain `STARTING`. On backend restart, reconciliation checks Docker state and can reattach supervision to a live container.
+
+Persisted status, Docker liveness and readiness are separate facts. An unavailable daemon does not prove absence. Startup recovery replays durable swap journals or fences the affected server as `RECOVERY_REQUIRED` rather than discarding an ambiguous tree. See [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md).
+
+Ordinary panel shutdown leaves games running. Owner-only **Safe Drain / Stop All** previews main runtimes and rechecks confirmed identities before stopping them. An unknown or failed result is unresolved. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md).
+
+Confirm the discovered world inventory before import or protected capture; add supported custom roots for plugin-managed worlds instead of assuming the default `world` directory. A missing required root is not a new world to initialize. Review explicit backup/template delete-or-archive choices when deleting a server. Investigate unknown liveness, ambiguous ownership and pinned recovery data before orphan cleanup.
 
 See [Providers](PROVIDERS.md) for Docker status and RCON behavior and [Provisioning](PROVISIONING.md) for installer behavior.
 
@@ -64,8 +70,8 @@ stateDiagram-v2
     CRASHED --> RUNNING : Reconcile
     CRASHED --> STOPPED : Acknowledge
     CRASHED --> RESTORING : Restore
-    RESTORING --> STOPPED : Restore complete
-    RESTORING --> BROKEN : Restore failed
+    RESTORING --> STOPPED : Reset restore guard
+    RESTORING --> BROKEN : Allowed failure transition
 ```
 
 ---

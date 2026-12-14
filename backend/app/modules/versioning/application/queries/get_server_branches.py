@@ -113,9 +113,26 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
     with contextlib.suppress(Exception):
         runner = context.service.open_runner(str(server.id), context.server_root)
 
+    live_main_lf: Any = None
+    with contextlib.suppress(Exception):
+        from app.core.config import AppSettings
+        from app.core.host_state import (
+            ensure_host_state_layout,
+        )
+        from app.modules.versioning.application.lockfile_service import LockfileService
+
+        live_main_lf = LockfileService(ensure_host_state_layout(AppSettings())).read(
+            str(server.id)
+        )
+
     meta_by_name: dict[str, tuple[str | None, str | None, str | None, int]] = {}
     for info in git_branches:
         mc_ver, loader_id, loader_ver = _read_branch_lockfile_meta(runner, info)
+        if info.name == "main" and live_main_lf is not None:
+            mc_ver = live_main_lf.mc or mc_ver
+            if getattr(live_main_lf, "loader", None) is not None:
+                loader_id = live_main_lf.loader.id or loader_id
+                loader_ver = live_main_lf.loader.version or loader_ver
         unmerged = _count_unmerged_commits(runner, info.name)
         meta_by_name[info.name] = (mc_ver, loader_id, loader_ver, unmerged)
 
@@ -123,8 +140,6 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
     seen: set[str] = set()
 
     for row in rows:
-        if row.get("name") == "main":
-            row["is_protected"] = True
         info = git_by_name.get(row["name"])
         if info is None:
             # Git is authoritative for ref existence.
@@ -163,7 +178,7 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
                 "head_commit_id": info.sha,
                 "created_at": "",
                 "status": "active" if info.worktree_path is not None else "created",
-                "is_protected": info.name == "main",
+                "is_protected": False,
                 "protection_policy": None,
                 "worktree_path": str(info.worktree_path) if info.worktree_path else None,
                 "worktree_locked": info.worktree_locked,

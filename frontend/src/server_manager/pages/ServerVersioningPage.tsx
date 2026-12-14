@@ -15,6 +15,9 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import type { OperationDetail } from "@/operations/types";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import type { EditSelection } from "@/server_manager/types/editPreview";
+import { ConflictResolutionModal } from "@/server_manager/components/versioning/ConflictResolutionModal";
+import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import {
   invalidateVersioningScope,
   useBranchRuntimeQuery,
@@ -33,7 +36,6 @@ import { CommitTimeline } from "@/server_manager/components/versioning/CommitTim
 import { SyncAndVaultTab } from "@/server_manager/components/versioning/SyncAndVaultTab";
 import { type GitHubSyncAlertState } from "@/server_manager/components/versioning/GitHubSyncPanel";
 import { BranchProtectionModal } from "@/server_manager/components/BranchProtectionModal";
-import { ManageBranchesModal } from "@/server_manager/components/ManageBranchesModal";
 import { CreateTagModal } from "@/server_manager/components/CreateTagModal";
 import { CommitDiffModal } from "@/server_manager/components/CommitDiffModal";
 import {
@@ -50,7 +52,6 @@ import {
   StopBranchRunModal,
 } from "@/server_manager/components/versioning/BranchRunModals";
 import {
-  ClassCVaultModal,
   CreateBranchModal,
   type CreateBranchSourceCommit,
   CreateCommitModal,
@@ -134,7 +135,10 @@ function ServerVersioningPageInner() {
   const { canVersioning } = useAuthPermissions();
   const canEdit = canVersioning(serverId);
 
-  const activeTab = normalizeTab(searchParams.get("tab"));
+  const activeTab =
+    searchParams.get("openVault") === "true"
+      ? "sync"
+      : normalizeTab(searchParams.get("tab"));
   const setActiveTab = (tab: VersioningTab) => {
     setSearchParams(
       (prev) => {
@@ -245,18 +249,21 @@ function ServerVersioningPageInner() {
   const [error, setError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  // Deep-link support for ?openVault=true
+  // Deep-link support for ?openVault=true: land on the Sync & Vault tab.
   const openVaultParam = searchParams.get("openVault");
-  const [isVaultModalOpen, setIsVaultModalOpen] = useState(
-    () => openVaultParam === "true",
-  );
-  const [prevOpenVaultParam, setPrevOpenVaultParam] = useState(openVaultParam);
-  if (openVaultParam !== prevOpenVaultParam) {
-    setPrevOpenVaultParam(openVaultParam);
-    if (openVaultParam === "true") {
-      setIsVaultModalOpen(true);
+  const vaultScrollDoneRef = useRef(false);
+  useEffect(() => {
+    if (openVaultParam !== "true" || activeTab !== "sync") return;
+    if (!vaultScrollDoneRef.current) {
+      vaultScrollDoneRef.current = true;
+      const raf = requestAnimationFrame(() => {
+        document
+          .getElementById("vault-section")
+          ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      });
+      return () => cancelAnimationFrame(raf);
     }
-  }
+  }, [openVaultParam, activeTab]);
   useEffect(() => {
     if (openVaultParam !== "true") return;
     setSearchParams(
@@ -264,6 +271,7 @@ function ServerVersioningPageInner() {
         if (!prev.has("openVault")) return prev;
         const next = new URLSearchParams(prev);
         next.delete("openVault");
+        next.set("tab", "sync");
         return next;
       },
       { replace: true },
@@ -285,6 +293,28 @@ function ServerVersioningPageInner() {
     open: boolean;
     commit: ServerCommit | null;
   }>({ open: false, commit: null });
+  const [deployBootCheck, setDeployBootCheck] = useState(false);
+  const [serverStoppedConfirmed, setServerStoppedConfirmed] = useState(false);
+  const [liveConflictOpen, setLiveConflictOpen] = useState(false);
+  const [liveConflictWasRestart, setLiveConflictWasRestart] = useState(false);
+  const serverDetailStatus = (serverDetail?.status ?? "").toLowerCase();
+  const resolveRequested = searchParams.get("resolve") === "true" && !!serverDetail;
+  const closeLiveConflict = () => {
+    setLiveConflictOpen(false);
+    if (resolveRequested) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("resolve");
+      setSearchParams(next, { replace: true });
+    }
+  };
+  const [prevServerDetailStatus, setPrevServerDetailStatus] =
+    useState(serverDetailStatus);
+  if (serverDetailStatus !== prevServerDetailStatus) {
+    setPrevServerDetailStatus(serverDetailStatus);
+    if (["running", "starting", "online"].includes(serverDetailStatus)) {
+      setServerStoppedConfirmed(false);
+    }
+  }
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
   const [runRollbackHealthGate, setRunRollbackHealthGate] = useState(false);
@@ -298,6 +328,7 @@ function ServerVersioningPageInner() {
   } | null>(null);
   const navigatedOpRef = useRef<string | null>(null);
   const settledOpRef = useRef<string | null>(null);
+  const startAfterApplyRef = useRef(false);
 
   const [mergeSourceBranch, setMergeSourceBranch] = useState<string | null>(
     null,
@@ -306,7 +337,6 @@ function ServerVersioningPageInner() {
 
   const [protectionModalBranch, setProtectionModalBranch] =
     useState<ServerBranch | null>(null);
-  const [isManageBranchesOpen, setIsManageBranchesOpen] = useState(false);
   const [archiveConfirmBranch, setArchiveConfirmBranch] =
     useState<ServerBranch | null>(null);
   const [deleteConfirmBranch, setDeleteConfirmBranch] =
@@ -384,15 +414,15 @@ function ServerVersioningPageInner() {
   );
 
   const latestJournal = refreshState?.latest_journal ?? null;
-  // Only a journal that truly deployed may paint the LIVE badge; a
-  // ROLLED_BACK / FAILED journal never changed the live tree.
-  const liveCommitSha =
-    refreshState?.live_commit_sha ||
-    (latestJournal &&
-    (latestJournal.phase === "COMPLETED" ||
-      latestJournal.phase === "UPGRADE_CONFIRMED")
-      ? latestJournal.target_main_sha || null
-      : null);
+  const liveCommitSha = refreshState?.live_commit_sha ?? null;
+  const mainHeadSha = mainBranchObj?.head_commit_id ?? null;
+  const selectedBranchObj =
+    branches.find((b) => b.name === selectedBranch) ?? null;
+  const selectedBranchWritable = Boolean(
+    selectedBranchObj &&
+      selectedBranchObj.is_protected !== true &&
+      selectedBranchObj.status !== "archived",
+  );
   const canConfirmUpgrade = Boolean(
     refreshState?.can_confirm_upgrade && latestJournal?.phase === "COMPLETED",
   );
@@ -445,7 +475,6 @@ function ServerVersioningPageInner() {
         setLocalBranch("main");
         branchCtx?.setBranch("main");
         invalidate();
-        useOperationStore.getState().openDrawer(op.id);
         navigate(`/servers/${serverId}/console`);
       }
 
@@ -576,41 +605,47 @@ function ServerVersioningPageInner() {
       setCommitForceBypass(false);
       setCommitForceReason("");
       setSnapshotBranch(null);
-      setActionSuccess(`Snapshot saved on '${targetBranch}'.`);
+      setActionSuccess(`Changes committed on '${targetBranch}'.`);
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : "Failed to save snapshot.",
+        err instanceof Error ? err.message : "Failed to commit changes.",
       );
     }
   };
 
   const handleDeployOrRestore = async (
-    retentionPolicy: string,
-    targetCommitSha?: string | null,
-    runHealthGate = false,
+    selection: EditSelection,
+    targetCommitSha: string,
+    runHealthGate: boolean,
+    options?: { applyToLive: boolean; startAfterApply: boolean },
   ) => {
     if (!serverId || !canEdit) return;
     setError(null);
     setActionSuccess(null);
+    const startAfterApply = startAfterApplyRef.current || options?.startAfterApply === true;
+    startAfterApplyRef.current = false;
     const res = await mutations.refreshServer.mutateAsync({
-      retention_policy: retentionPolicy,
+      edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
-      ...(targetCommitSha ? { target_main_sha: targetCommitSha } : {}),
+      ...(options && !options.applyToLive ? { apply_to_live: false } : {}),
+      ...(startAfterApply ? { start_after_apply: true } : {}),
+      target_main_sha: targetCommitSha,
     });
     const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
     if (res?.operation_id) {
       setDeployModalTarget({ open: false, commit: null });
+      setLiveConflictOpen(false);
       setTrackedOp({
         id: res.operation_id,
         kind: "restore",
         label: shortSha,
         runHealthGate,
       });
-      useOperationStore.getState().openDrawer(res.operation_id);
       return;
     }
     setDeployModalTarget({ open: false, commit: null });
+    setLiveConflictOpen(false);
     const phase = res?.phase ?? null;
     if (
       res?.rolled_back ||
@@ -618,15 +653,88 @@ function ServerVersioningPageInner() {
     ) {
       setError(
         res?.error ||
-          "Health Gate failed; the live server was automatically rolled back to the previous version.",
+          "Boot check failed, so the live server was automatically restored to the previous files.",
       );
       return;
     }
     setActionSuccess(
       targetCommitSha
         ? `Restored snapshot ${shortSha} to the live server.`
-        : "Deployed main to the live server.",
+        : "Synced main to the live server.",
     );
+  };
+
+  const handleUnifiedRestart = async () => {
+    if (!serverId || !canEdit) return;
+    setError(null);
+    setActionSuccess(null);
+    try {
+      await api.restartServer(serverId);
+    } catch (err: unknown) {
+      if (isLiveSyncConflictError(err)) {
+        setLiveConflictWasRestart(true);
+        setLiveConflictOpen(true);
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Restart failed.");
+      return;
+    }
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.servers.detail(serverId),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.refresh(serverId),
+    });
+  };
+
+  const handleRestoreConfirm = async (
+    targetCommitSha: string,
+    options: { restart: boolean; start: boolean },
+  ) => {
+    if (!serverId || !canEdit) return;
+    setError(null);
+    setActionSuccess(null);
+    await mutations.refreshServer.mutateAsync({
+      target_main_sha: targetCommitSha,
+      apply_to_live: false,
+    });
+    setDeployModalTarget({ open: false, commit: null });
+    const shortSha = targetCommitSha.slice(0, 8);
+    if (options.restart) {
+      try {
+        await api.restartServer(serverId);
+      } catch (err: unknown) {
+        if (isLiveSyncConflictError(err)) {
+          setLiveConflictWasRestart(true);
+          setLiveConflictOpen(true);
+          return;
+        }
+        throw err;
+      }
+      setActionSuccess(`Restored snapshot ${shortSha}. Restarted to sync it.`);
+      return;
+    }
+    if (options.start) {
+      try {
+        await api.startServer(serverId);
+      } catch (err: unknown) {
+        if (isLiveSyncConflictError(err)) {
+          setLiveConflictWasRestart(false);
+          setLiveConflictOpen(true);
+          return;
+        }
+        throw err;
+      }
+      setActionSuccess(`Restored snapshot ${shortSha}. Started to sync it.`);
+      return;
+    }
+    setActionSuccess(`Restored snapshot ${shortSha} to main.`);
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.refresh(serverId),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.branches(serverId),
+    });
   };
 
   const handleGitHubFetch = async () => {
@@ -702,7 +810,7 @@ function ServerVersioningPageInner() {
     branches.find((b) => b.name === activeSandboxBranch) ?? null;
 
   return (
-    <div className="space-y-5 max-w-7xl mx-auto p-4 sm:p-6">
+    <div className="w-full space-y-5">
       {/* Compact Single-Row Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-border-default pb-4">
         <div className="space-y-1">
@@ -711,17 +819,22 @@ function ServerVersioningPageInner() {
             <h1 className="text-2xl font-bold text-text-primary">
               Git &amp; Versioning
             </h1>
-            {(liveCommitSha || mainBranchObj?.head_commit_id) && (
+            {refreshState && (
+              <div data-testid="live-deployment-pill" className="text-xs text-text-secondary">
+                {liveCommitSha ? (
+                  <details>
+                    <summary className="cursor-pointer">Live snapshot</summary>
+                    <code>Live: {liveCommitSha.slice(0, 8)}</code>
+                  </details>
+                ) : "Not deployed"}
+              </div>
+            )}
+            {mainHeadSha && liveCommitSha && (
               <span
-                data-testid="live-deployment-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 font-mono text-[11px] text-text-secondary"
+                data-testid="sync-state-pill"
+                className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 text-[11px] font-semibold text-text-secondary"
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-status-success" />
-                Live:{" "}
-                {(liveCommitSha || mainBranchObj?.head_commit_id || "").slice(
-                  0,
-                  8,
-                )}
+                {mainHeadSha === liveCommitSha ? "Synced" : "Unapplied"}
               </span>
             )}
             {githubStatus?.connected && (
@@ -745,11 +858,11 @@ function ServerVersioningPageInner() {
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Test changes safely in isolated branch sandboxes, merge to main, and deploy with instant undo.
+            Test changes in a sandbox before syncing them to the live server.
           </p>
         </div>
 
-        {canEdit && (
+        {canEdit && activeTab === "branches" && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -763,27 +876,16 @@ function ServerVersioningPageInner() {
               New Branch
             </button>
 
-            {selectedBranch !== "main" && (
+            {selectedBranchWritable && (
               <button
                 type="button"
                 onClick={() => setSnapshotBranch(selectedBranch)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
               >
                 <Icon name="check" size={13} />
-                Save Snapshot ({selectedBranch})
+                Commit changes ({selectedBranch})
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() =>
-                setDeployModalTarget({ open: true, commit: null })
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-            >
-              <Icon name="upload" size={13} />
-              Deploy main to Live
-            </button>
           </div>
         )}
       </div>
@@ -908,7 +1010,7 @@ function ServerVersioningPageInner() {
       {(error || loadErrorMsg) && (
         <div
           role="alert"
-          className="rounded-xl bg-status-danger-bg border border-status-danger-border p-3.5 text-xs text-status-danger flex items-center justify-between gap-2"
+          className="notice-danger flex items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2">
             <Icon name="alert" size={15} className="shrink-0" />
@@ -956,7 +1058,7 @@ function ServerVersioningPageInner() {
         <div
           role="alert"
           data-testid="uncommitted-changes-warning"
-          className="flex items-start justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+          className="notice-warning flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -965,8 +1067,7 @@ function ServerVersioningPageInner() {
               <code className="font-mono font-semibold">
                 {uncommittedWarning.branchName}
               </code>{" "}
-              were not included. The sandbox is running the last committed snapshot (
-              {uncommittedWarning.commitSha.slice(0, 8)}).
+              were not included. The sandbox is running the last committed snapshot.
             </span>
           </div>
           <button
@@ -1012,14 +1113,6 @@ function ServerVersioningPageInner() {
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsManageBranchesOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-        >
-          <Icon name="settings" size={12} />
-          <span>Manage All Branches ({branches.length})</span>
-        </button>
       </div>
 
       {/* TAB 1: Branches & Sandboxes */}
@@ -1031,7 +1124,8 @@ function ServerVersioningPageInner() {
           onSelectBranch={selectBranch}
           branchRuntime={branchRuntime}
           liveChangesCount={liveChanges?.changes?.length ?? 0}
-          refreshState={refreshState}
+          liveSha={liveCommitSha}
+          deploymentKnown={refreshState != null}
           githubStatus={githubStatus}
           dataTemplates={dataTemplates}
           hasPendingSettings={Boolean(serverDetail?.pending_settings_branch)}
@@ -1049,13 +1143,22 @@ function ServerVersioningPageInner() {
             selectBranch(branchName);
             navigate(
               branchName === "main"
-                ? `/servers/${serverId}/files`
+                ? `/servers/${serverId}/files?view=live-state`
                 : `/servers/${serverId}/files?branch=${encodeURIComponent(branchName)}`,
             );
           }}
           onDeployMainToLive={() =>
             setDeployModalTarget({ open: true, commit: null })
           }
+          mainSyncState={refreshState?.main_sync_state ?? null}
+          serverRunning={["running", "starting", "online"].includes(
+            (serverDetail?.status ?? "").toLowerCase(),
+          )}
+          onRestartMain={() => void handleUnifiedRestart()}
+          onResolveLiveConflict={() => {
+            setLiveConflictWasRestart(["running", "starting", "online"].includes((serverDetail?.status ?? "").toLowerCase()));
+            setLiveConflictOpen(true);
+          }}
           onNewBranch={() => {
             setNewBranchSourceCommit(null);
             setIsNewBranchOpen(true);
@@ -1136,19 +1239,21 @@ function ServerVersioningPageInner() {
               ))}
             </div>
 
-            {canEdit && selectedBranch !== "main" && (
+            {canEdit && selectedBranchWritable && (
               <button
                 type="button"
                 onClick={() => setSnapshotBranch(selectedBranch)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
               >
                 <Icon name="plus" size={12} />
-                Save Snapshot
+                Commit changes
               </button>
             )}
           </div>
 
           <CommitTimeline
+            key={selectedBranch}
+            serverId={serverId}
             commits={commits}
             tags={tags}
             selectedBranch={selectedBranch}
@@ -1156,13 +1261,14 @@ function ServerVersioningPageInner() {
               branches.find((b) => b.name === selectedBranch)
                 ?.unmerged_commits_count
             }
+            headCommitId={
+              branches.find((b) => b.name === selectedBranch)?.head_commit_id ??
+              null
+            }
             liveCommitSha={liveCommitSha}
             canEdit={canEdit}
             isLoading={commitsQuery.isLoading}
             onTagCommit={(commitId) => setTagModalCommitId(commitId)}
-            onDiff={(from, to, parentIds) =>
-              setDiffParams({ from, to, parentIds })
-            }
             onRestoreToLive={(commit) =>
               setDeployModalTarget({ open: true, commit })
             }
@@ -1241,7 +1347,6 @@ function ServerVersioningPageInner() {
                 kind: "rollback",
                 label: "previous deployment",
               });
-              useOperationStore.getState().openDrawer(res.operation_id);
               return;
             }
             setActionSuccess("Reverted live server to previous deployment.");
@@ -1274,11 +1379,11 @@ function ServerVersioningPageInner() {
           />
           <span className="space-y-0.5 text-xs">
             <span className="block font-semibold text-text-primary">
-              Run Health Gate boot verification
+              Boot check
             </span>
             <span className="block text-[11px] text-text-muted">
               Off: restores the previous files and leaves the server stopped. On:
-              boots the restored version and verifies startup.
+              starts the restored version to check it boots cleanly.
             </span>
           </span>
         </label>
@@ -1465,14 +1570,37 @@ function ServerVersioningPageInner() {
       />
 
       <DeployLiveModal
+        serverId={serverId}
         isOpen={deployModalTarget.open}
         targetCommit={deployModalTarget.commit}
         mainHeadSha={mainBranchObj?.head_commit_id}
-        defaultRetention={settings?.previous_tree_retention}
         isPending={mutations.refreshServer.isPending}
+        serverRunning={
+          !serverStoppedConfirmed &&
+          ["running", "starting", "online"].includes(
+            (serverDetail?.status ?? "").toLowerCase(),
+          )
+        }
+        initialBootCheck={deployBootCheck}
+        onRestoreConfirm={handleRestoreConfirm}
         onConfirm={handleDeployOrRestore}
-        onClose={() => setDeployModalTarget({ open: false, commit: null })}
+        onClose={() => {
+          startAfterApplyRef.current = false;
+          setDeployModalTarget({ open: false, commit: null });
+          setDeployBootCheck(false);
+          setServerStoppedConfirmed(false);
+        }}
       />
+
+      {(liveConflictOpen || resolveRequested) && canEdit && (
+        <ConflictResolutionModal
+          serverId={serverId}
+          serverRunning={resolveRequested
+            ? ["running", "starting", "online"].includes(serverDetailStatus)
+            : liveConflictWasRestart}
+          onClose={closeLiveConflict}
+        />
+      )}
 
       <MergeBranchModal
         isOpen={isMergeBranchOpen}
@@ -1480,19 +1608,32 @@ function ServerVersioningPageInner() {
         branches={branches}
         selectedBranch={selectedBranch}
         initialSourceBranch={mergeSourceBranch}
+        serverRunning={["running", "starting", "online"].includes(
+          (serverDetail?.status ?? "").toLowerCase(),
+        )}
         onMerged={refreshAll}
-        onDeployMain={() => setDeployModalTarget({ open: true, commit: null })}
+        onSourceBranchDeleted={(deletedName) => {
+          if (
+            selectedBranch === deletedName ||
+            candidateBranch === deletedName ||
+            branchCtx?.branch === deletedName
+          ) {
+            selectBranch("main");
+          }
+          refreshAll();
+        }}
+        onRestartMain={() => void handleUnifiedRestart()}
+        onBootCheckBranch={(branch) => {
+          setIsMergeBranchOpen(false);
+          setMergeSourceBranch(null);
+          selectBranch(branch);
+          setSandboxTargetBranch(branch);
+          setStartSandboxModal({ open: true, branchName: branch, commitSha: null });
+        }}
         onClose={() => {
           setIsMergeBranchOpen(false);
           setMergeSourceBranch(null);
         }}
-      />
-
-      <ClassCVaultModal
-        isOpen={isVaultModalOpen}
-        serverId={serverId}
-        canEdit={canEdit}
-        onClose={() => setIsVaultModalOpen(false)}
       />
 
       {protectionModalBranch && (
@@ -1503,29 +1644,6 @@ function ServerVersioningPageInner() {
           branch={protectionModalBranch}
           canEdit={canEdit}
           onProtectionUpdated={refreshAll}
-        />
-      )}
-
-      {isManageBranchesOpen && (
-        <ManageBranchesModal
-          isOpen={isManageBranchesOpen}
-          onClose={() => setIsManageBranchesOpen(false)}
-          serverId={serverId}
-          branches={branches}
-          currentBranchName={selectedBranch}
-          canEdit={canEdit}
-          onBranchesChanged={refreshAll}
-          onBranchDeleted={(deletedName) => {
-            if (
-              selectedBranch === deletedName ||
-              candidateBranch === deletedName ||
-              branchCtx?.branch === deletedName
-            ) {
-              selectBranch("main");
-            }
-            void refreshAll();
-          }}
-          onOpenProtectionModal={(b) => setProtectionModalBranch(b)}
         />
       )}
 
@@ -1546,6 +1664,8 @@ function ServerVersioningPageInner() {
           serverId={serverId}
           fromCommitId={diffParams.from}
           toCommitId={diffParams.to}
+          serverType={commits.find((c) => c.id === diffParams.to)?.manifest?.server_type || serverDetail?.server_type}
+          minecraftVersion={commits.find((c) => c.id === diffParams.to)?.manifest?.minecraft_version || serverDetail?.minecraft_version}
           parentCommitIds={diffParams.parentIds}
           headCommitId={commits[0]?.id ?? null}
         />
@@ -1718,6 +1838,7 @@ function ServerVersioningPageInner() {
           serverId={serverId}
           webhookEnabled={Boolean(githubStatus?.webhook_enabled)}
           webhookPath={githubStatus?.webhook_path ?? null}
+          canEdit={canEdit}
           onRedelivered={(res) => {
             setActionSuccess(
               `Webhook delivery ${res.delivery_id} (${res.status}).`,

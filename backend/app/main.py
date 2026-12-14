@@ -1,17 +1,21 @@
 import asyncio
+import contextlib
 import datetime
+import hmac
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+import aiohttp
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.deps import init_buses, init_storage
+from app.api.deps import get_current_user, init_buses, init_storage, require_admin_or_owner
 from app.api.errors import register_error_handlers
 from app.api.v1.middleware.audit import AuditMiddleware
 from app.api.v1.middleware.auth import AuthMiddleware
@@ -32,11 +36,13 @@ from app.api.v1.routers import (
     monitoring,
     operations,
     plugins,
+    runtime_drain,
     schedules,
     servers,
     settings,
     setup,
     software,
+    update,
     users,
     versioning,
 )
@@ -85,7 +91,6 @@ DEFAULT_CLEANUP_CRON_EXPRESSION = "interval:86400s"
 DEFAULT_CLEANUP_PARAMS: dict[str, object] = {
     "metrics_retention_days": 7,
     "log_retention_days": 30,
-    "event_retention_days": 30,
     "task_retention_days": 7,
     "cleanup_refresh_tokens": True,
     "cleanup_idempotency": True,
@@ -121,6 +126,30 @@ async def ensure_cleanup_cron_job(scheduler: Any, session_factory: Any) -> bool:
     return True
 
 
+async def _periodic_branch_runtime_reconciliation(interval_seconds: float = 30.0) -> None:
+    """Periodically converge branch runtime rows against live Docker state."""
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        reconcile_stale_branch_runtimes,
+    )
+
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            async with database.session_factory() as session:
+                healed = await reconcile_stale_branch_runtimes(session)
+                if healed:
+                    await session.commit()
+                    logger.info(
+                        "Periodic branch runtime reconciliation converged %d runtime(s): %s",
+                        len(healed),
+                        healed,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Periodic branch runtime reconciliation failed", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _start_time
@@ -138,6 +167,9 @@ async def lifespan(_app: FastAPI):
     db_status = await check_database_compatibility()
     if not db_status.ok:
         raise RuntimeError(db_status.message)
+    from app.core.persistence.db import prune_sqlite_orphans
+
+    await prune_sqlite_orphans(database.engine)
     init_jwt_from_settings(settings)
     command_bus = CommandBus()
     query_bus = QueryBus()
@@ -209,6 +241,10 @@ async def lifespan(_app: FastAPI):
             journal_repository = RefreshJournalRepository(
                 layout, session_factory=database.session_factory
             )
+            # Release any transaction flushed by earlier startup steps on the
+            # shared session so the reconciler's own sessions cannot collide
+            # with it on SQLite's single-writer lock.
+            await session.commit()
             recovery = await RefreshStartupReconciler(
                 layout,
                 repository=journal_repository,
@@ -217,11 +253,17 @@ async def lifespan(_app: FastAPI):
             if recovery.changed:
                 logger.info(
                     "Refresh startup recovery: %d swap(s), %d journal(s), "
-                    "%d staging dir(s), %d previous tree(s)",
+                    "%d staging dir(s), %d previous tree(s), %d fenced server(s)",
                     len(recovery.recovered_swaps),
                     len(recovery.transitioned_journals),
                     len(recovery.removed_staging),
                     len(recovery.pruned_previous_trees),
+                    len(recovery.fenced_servers),
+                )
+            if recovery.fenced_servers:
+                logger.error(
+                    "Startup recovery quarantined server(s) in RECOVERY_REQUIRED: %s",
+                    ", ".join(recovery.fenced_servers),
                 )
             if recovery.errors:
                 logger.warning("Refresh startup recovery errors: %s", recovery.errors)
@@ -281,6 +323,14 @@ async def lifespan(_app: FastAPI):
             logger.exception("Startup runtime reconciliation failed")
 
         try:
+            from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+
+            await session.commit()
+            await get_lifecycle_lease_manager().reconcile_expired_effect_leases()
+        except Exception:
+            logger.exception("Startup lifecycle reconciliation failed")
+
+        try:
             from app.modules.versioning.infrastructure.branch_runtime_service import (
                 reconcile_stale_branch_runtimes,
             )
@@ -303,6 +353,25 @@ async def lifespan(_app: FastAPI):
                 logger.info("Cleaned up %d orphan runtime artifacts", len(orphan_results))
         except Exception:
             logger.exception("Startup orphan cleanup failed")
+
+        try:
+            from app.modules.backup.application.services.orphan_artifact_cleanup import (
+                cleanup_unreferenced_backup_artifacts,
+            )
+
+            artifact_result = await cleanup_unreferenced_backup_artifacts(
+                session,
+                settings.backup_storage_path,
+            )
+            if artifact_result.deleted_files:
+                logger.info(
+                    "Cleaned %d unreferenced backup artifact(s) (%d bytes)",
+                    artifact_result.deleted_files,
+                    artifact_result.freed_bytes,
+                )
+        except Exception:
+            await session.rollback()
+            logger.exception("Startup unreferenced backup artifact cleanup failed")
 
         try:
             from app.modules.health.infrastructure.repository import SQLHealthRepository
@@ -368,17 +437,35 @@ async def lifespan(_app: FastAPI):
 
         try:
             from app.modules.exposure.application.commands import (
+                _handle_playit_claimed_secret,
                 _panel_encryption,
                 _persist_playit_status,
                 _reconcile_playit_tunnels,
+                reconcile_orphan_playit_tunnels,
             )
             from app.modules.exposure.infrastructure.playit_agent import get_playit_supervisor
             from app.modules.exposure.infrastructure.repository import SQLHostAgentRepository
 
+            # End the shared startup session's transaction first: earlier
+            # steps flush writes without committing, and holding SQLite's
+            # write lock here makes the reconciler's own writer fail with
+            # "database is locked".
+            await session.commit()
+            orphan_result = await reconcile_orphan_playit_tunnels()
+            if orphan_result["exposure_rows_deleted"] or orphan_result[
+                "remote_tunnels_deleted"
+            ]:
+                logger.info("Playit orphan reconciliation cleaned up: %s", orphan_result)
+
             supervisor = get_playit_supervisor()
-            reconciled_playit = await supervisor.reconcile_startup()
+            reconciled_playit = await supervisor.reconcile_startup(
+                on_status=_persist_playit_status,
+                on_secret=_handle_playit_claimed_secret,
+                on_reconcile=_reconcile_playit_tunnels,
+            )
             if reconciled_playit:
                 logger.info("Playit supervisor successfully re-attached to running daemon")
+                await _persist_playit_status(supervisor.status)
             else:
                 agent_repo = SQLHostAgentRepository(session)
                 agent = await agent_repo.get()
@@ -388,6 +475,7 @@ async def lifespan(_app: FastAPI):
                         await supervisor.start(
                             secret=secret_bytes,
                             on_status=_persist_playit_status,
+                            on_secret=_handle_playit_claimed_secret,
                             on_reconcile=_reconcile_playit_tunnels,
                         )
                         logger.info("Playit supervisor successfully spawned daemon on startup")
@@ -456,6 +544,7 @@ async def lifespan(_app: FastAPI):
 
     # ── Task Queue & Scheduler (wired up once, during startup) ──────────
     logger.info("Starting task queue and scheduler")
+    from app.core.host_state import ensure_host_state_layout
     from app.modules.monitoring.infrastructure.collector import MetricsCollector
     from app.tasks.definitions import (
         init_collector as init_metrics_collector,
@@ -464,6 +553,7 @@ async def lifespan(_app: FastAPI):
         run_backup_task,
         run_metrics_collection_task,
     )
+    from app.tasks.definitions.backup_task import reconcile_interrupted_backup
     from app.tasks.queue import InProcessQueue, init_task_queue
     from app.tasks.scheduler import Scheduler
 
@@ -472,24 +562,15 @@ async def lifespan(_app: FastAPI):
 
     from app.tasks.definitions.cleanup_task import run_cleanup_task
 
-    # InProcessQueue — runs handler functions in-process when a task fires
-    task_queue = InProcessQueue(_session_factory)
-    task_queue.register("run_metrics_collection", run_metrics_collection_task)
-    task_queue.register("run_backup_task", run_backup_task)
-    task_queue.register("run_cleanup_task", run_cleanup_task)
+    task_queue = InProcessQueue(
+        _session_factory, lock_path=ensure_host_state_layout(settings).locks / "task-queue.lock",
+    )
+    # Cleanup predicates are replay-safe; metrics refresh instead of replaying
+    # missed observations. A backup capture must be reconciled, never repeated.
+    task_queue.register("run_metrics_collection", run_metrics_collection_task, replay_safe=True)
+    task_queue.register("run_backup_task", run_backup_task, reconcile=reconcile_interrupted_backup)
+    task_queue.register("run_cleanup_task", run_cleanup_task, replay_safe=True)
     init_task_queue(task_queue)
-
-    # Reclaim PENDING tasks orphaned by a previous process restart, and fail
-    # RUNNING rows that are stale (started before this boot or without started_at).
-    try:
-        reclaim_result = await task_queue.reclaim_pending()
-        if reclaim_result["reclaimed"] or reclaim_result["skipped_unregistered"]:
-            logger.info("Task queue reclaim: %s", reclaim_result)
-        stale = await task_queue.mark_stale_running_failed()
-        if stale:
-            logger.warning("Task queue: marked %d stale RUNNING task(s) as FAILED", stale)
-    except Exception:
-        logger.exception("Task queue reclaim failed")
 
     # MetricsCollector — collects real-time data from running servers
     from app.modules.monitoring.infrastructure.metrics import (
@@ -498,6 +579,7 @@ async def lifespan(_app: FastAPI):
 
     metrics_collector = MetricsCollector(event_bus=event_bus)
     init_metrics_collector(metrics_collector, prometheus=get_prometheus_metrics_registry())
+    await task_queue.start()
 
     # Scheduler — loads cron_jobs from DB and fires them on schedule
     from app.tasks.scheduler import init_global_scheduler
@@ -546,7 +628,7 @@ async def lifespan(_app: FastAPI):
                     primary.name = "metrics_collect"
                     primary.cron_expression = cron_expr
                     await sess.commit()
-                    scheduler._schedule_job(primary)
+                    scheduler.schedule_job(primary)
                     logger.info("Scheduler: metrics_collect updated to %s", cron_expr)
                 for extra in existing_jobs[1:]:
                     await scheduler.remove_job(extra.id)
@@ -573,7 +655,13 @@ async def lifespan(_app: FastAPI):
         logger.info("Scheduler loaded %d cron job(s)", len(jobs))
         for j in jobs:
             logger.info("  cron job: %s (%s)", j.name, j.cron_expression)
+
+    branch_reconcile_task = asyncio.create_task(_periodic_branch_runtime_reconciliation())
     yield
+
+    branch_reconcile_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await branch_reconcile_task
 
     # ── Shutdown ────────────────────────────────────────────────────────
     try:
@@ -602,86 +690,25 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.warning("Error stopping cloudflared supervisor on shutdown", exc_info=True)
 
-    try:
-        import asyncio
-
-        from sqlalchemy import select
-
-        from app.modules.exposure.application.commands import _extract_target_external_port
-        from app.modules.exposure.domain.value_objects import (
-            DesiredState,
-            ExposureMethod,
-            PanelExposureMethod,
-        )
-        from app.modules.exposure.infrastructure.models import (
-            ServerExposureModel,
-            ServerExposureTargetModel,
-        )
-        from app.modules.exposure.infrastructure.repository import SQLPanelExposureRepository
-        from app.modules.exposure.infrastructure.upnp import AsyncUPnPService
-
-        async with database.session_factory() as sess:
-            panel = await SQLPanelExposureRepository(sess).get()
-            server_upnp_rows = (
-                (
-                    await sess.execute(
-                        select(ServerExposureModel).where(
-                            ServerExposureModel.method == ExposureMethod.PORT_FORWARD.value,
-                            ServerExposureModel.desired_state == DesiredState.ENABLED.value,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            upnp_exp_ids = [str(e.id) for e in server_upnp_rows if getattr(e, "id", None)]
-            server_upnp_targets: list[ServerExposureTargetModel] = []
-            if upnp_exp_ids:
-                server_upnp_targets = (
-                    (
-                        await sess.execute(
-                            select(ServerExposureTargetModel).where(
-                                ServerExposureTargetModel.exposure_id.in_(upnp_exp_ids)
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-        upnp = AsyncUPnPService(timeout=1, rpc_timeout=2.0)
-        if (
-            panel.method == PanelExposureMethod.PORT_FORWARD
-            and panel.desired_state == DesiredState.ENABLED
-            and panel.external_port
-        ):
-            await asyncio.wait_for(
-                upnp.delete_mapping(panel.external_port),
-                timeout=3.0,
-            )
-        for target in server_upnp_targets:
-            ext_port = _extract_target_external_port(target)
-            proto = str(getattr(target, "protocol", "tcp") or "tcp").upper()
-            if ext_port:
-                try:
-                    await asyncio.wait_for(
-                        upnp.delete_mapping(int(ext_port), protocol=proto),
-                        timeout=3.0,
-                    )
-                except Exception:
-                    logger.debug(
-                        "Server UPnP cleanup (%s/%s) skipped/failed on shutdown",
-                        ext_port,
-                        proto,
-                        exc_info=True,
-                    )
-    except Exception:
-        logger.debug("UPnP cleanup on shutdown skipped/failed", exc_info=True)
-
     await stop_websocket_services()
     await scheduler.stop()
+    await task_queue.stop()
     await metrics_collector.close()
     await close_http_client()
     await database.close()
+
+
+async def _probe_internet() -> bool:
+    if os.getenv("ONX_CONNECTIVITY_DISABLED") == "1":
+        return False
+    try:
+        async with (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=True) as client,
+            client.head("https://www.gstatic.com/generate_204") as response,
+        ):
+            return response.status == 204
+    except (aiohttp.ClientError, TimeoutError, OSError):
+        return False
 
 
 def create_app(static_dir: str | Path | None = None) -> FastAPI:
@@ -703,17 +730,22 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     app.add_middleware(AuthMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(RequestIDMiddleware)
-    # Origins come from settings (cors_origins). Authentication is Bearer-token
-    # based (no cookies), so credentialed CORS is only enabled for an explicit
-    # origin allowlist; a wildcard origin must never be combined with
-    # allow_credentials=True (Starlette would reflect any Origin with credentials).
-    cors_origins = ConfigFactory.global_settings().cors_origins
+    from app.core.browser_authority import resolve_cors_origins
+
+    app_settings = ConfigFactory.global_settings()
+    cors_origins, cors_allow_credentials = resolve_cors_origins(app_settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_credentials="*" not in cors_origins,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=cors_allow_credentials,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-ONX-Intent",
+            "X-Request-ID",
+            "Idempotency-Key",
+        ],
         expose_headers=["X-ONX-Has-Uncommitted"],
     )
 
@@ -741,6 +773,8 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     app.include_router(modpacks_upgrades.lec_router)
     app.include_router(activity.router)
     app.include_router(operations.router)
+    app.include_router(runtime_drain.router)
+    app.include_router(update.router)
     app.include_router(ws_router)
 
     from app.modules.auth.infrastructure.jwt import get_jwks
@@ -749,8 +783,44 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     async def jwks_endpoint():
         return get_jwks()
 
+    connectivity_lock = asyncio.Lock()
+    last_check = 0.0
+    connectivity: dict | None = None
+
+    @app.get("/api/v1/system/connectivity")
+    async def internet_status(
+        refresh: bool = False,
+        _: dict = Depends(get_current_user),  # noqa: B008
+    ) -> dict:
+        nonlocal connectivity, last_check
+        requested = time.monotonic()
+        async with connectivity_lock:
+            now = time.monotonic()
+            expired = now - last_check >= 45
+            if connectivity is None or expired or (refresh and requested > last_check):
+                online = await _probe_internet()
+                last_check = time.monotonic()
+                connectivity = {
+                    "online": online,
+                    "checked_at": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "latency_ms": round((last_check - now) * 1000) if online else None,
+                }
+            return connectivity
+
     @app.get("/health")
-    async def health_check():
+    async def health_check(request: Request, response: Response):
+        nonce = os.environ.get("ONX_LAUNCH_NONCE")
+        challenge = request.query_params.get("challenge")
+        if (
+            nonce
+            and challenge
+            and len(challenge) <= 64
+            and challenge.isascii()
+            and challenge.isalnum()
+        ):
+            response.headers["X-ONX-Health-Proof"] = hmac.digest(
+                nonce.encode(), challenge.encode("ascii"), "sha256"
+            ).hex()
         db_status = "connected"
         try:
             _ = database.engine
@@ -776,7 +846,9 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
         }
 
     @app.get("/metrics")
-    async def prometheus_metrics():
+    async def prometheus_metrics(
+        _: dict = Depends(require_admin_or_owner("admin:full")),  # noqa: B008
+    ):
         try:
             from prometheus_client import REGISTRY, generate_latest
             from starlette.responses import Response

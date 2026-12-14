@@ -10,8 +10,8 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 |---|---|---|
 | `Button` | `Button.tsx` | Standard interactive button with primary, secondary, danger, and ghost variants. Native button semantics, focus rings. |
 | `IconButton` | `Button.tsx` | Compact icon-only button. Requires explicit `aria-label` for screen reader accessibility. |
-| `Chip` | `Chip.tsx` | Metadata badge with removable button or link support. |
-| `StatusBadge` | `StatusBadge.tsx` | Server lifecycle status indicator combining icon, color, and text (never color alone). |
+| `Chip` | `Chip.tsx` | Metadata label with optional click or removal behavior; not a link. |
+| `StatusBadge` | `StatusBadge.tsx` | Server status text with an optional colored dot. |
 | `LoaderBadge` | `LoaderBadge.tsx` | Software / engine pill (Paper, Purpur, Fabric, Forge, NeoForge, Spigot, Vanilla). |
 | `PageHeader` | `PageHeader.tsx` | Consistent layout header with title, subtitle, breadcrumbs, and right-aligned actions. |
 | `Pagination` | `Pagination.tsx` | Accessible page switcher with Prev/Next buttons, active page indicators, and ellipses. |
@@ -28,8 +28,11 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `HashBadge` | `HashBadge.tsx` | Monospace short-hash badge with optional click-to-copy of the full value. |
 | `RouteFallback` | `RouteFallback.tsx` | Lazy-route suspense fallback with a polite `role="status"` loading indicator. |
 | `SearchInput` | `SearchInput.tsx` | Search field with loading state, clear button, and default/terminal variants. |
-| `SidePanel` | `SidePanel.tsx` | Non-blocking right-hand panel with focus handling, scroll lock, and desktop content shift. |
 | `ViewModeToggle` | `ViewModeToggle.tsx` | Grid/list view switch with optional `localStorage` persistence. |
+| `InlineConfirmButton` | `InlineConfirmButton.tsx` | Two-stage inline confirmation for scoped actions. |
+| `FullAreaDropOverlay` | `FullAreaDropOverlay.tsx` | Host-area drop target and feedback for file uploads; not a modal. |
+
+`Chip` accepts `label`, `icon`, `variant`, `size` (`xs`, `sm`, `md`), `onRemove`, `onClick`, `selected` and `className`.
 
 ---
 
@@ -89,8 +92,10 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
   | `closeOnEscape` | `boolean` | `true` | When `true`, pressing Escape key triggers `onClose`. Set to `false` (e.g. `closeOnEscape={!isPending}`) during active async mutations to guard against dismissal while an operation is in flight. |
   | `closeButtonAriaLabel`| `string` | `"Close dialog"` | Accessible name for the header close icon button (`aria-label`). |
 - **Accessibility**: Rendered with `role="dialog"`, `aria-modal="true"`. Traps keyboard focus inside the dialog while open. Closes automatically on `Escape`. Restores focus to the triggering element upon close.
-  - **Shared Body Scroll Lock (`useBodyScrollLock`)**: Automatically locks body scroll (`document.body.style.overflow = "hidden"`) while active via the shared hook `useBodyScrollLock(active)` in `frontend/src/hooks/useBodyScrollLock.ts`. Uses a module-level reference counter so nested or stacked dialogs and mobile off-canvas drawers only restore the previous body overflow after the last active consumer releases.
+  - **Shared Body Scroll Lock (`useBodyScrollLock`)**: `Modal` and the mobile sidebar use a ref-counted body scroll lock; `ConfirmDialog` composes `Modal`, so it shares that lock without acquiring one independently.
   - **ConfirmDialog Focus Safety**: For `variant="danger"`, initial focus is placed on the Cancel button to protect against accidental confirmation via Enter/Space. Non-danger variants (`warning`, `info`) keep initial focus on the Confirm button.
+
+**D09 target, not shipped:** coordinate overlays so only the topmost blocking layer handles Escape and Tab/Shift+Tab, and restore focus to the correct trigger or a safe fallback. The dialogs currently attach independent window listeners. Preserve dirty drafts and bind confirmations to the original scope before polishing overlays; ensure the editor's Tab behavior also provides a keyboard exit.
 
 #### Pending-Guard Protocol
 When a mutation or asynchronous action is in-flight within a modal:
@@ -111,14 +116,11 @@ To migrate an ad-hoc overlay onto the `Modal` primitive:
    - Focus restoration to triggering opener element on close.
 
 #### Overlay Ratchet Enforcement
-The repository enforces zero ad-hoc or bypassing overlays via `frontend/src/tokens/overlayRatchet.test.ts`.
-- Scans all `.tsx` files across `frontend/src` for raw `fixed inset-0` occurrences.
-- Enforces an exact allowlist of 4 canonical elements:
-  1. `components/ui/Modal.tsx` (primitive)
-  2. `components/ui/ConfirmDialog.tsx` (primitive)
-  3. `components/layout/Sidebar.tsx` (mobile sidebar drawer backdrop)
-  4. `components/brand/SplashScreen.tsx` (full-page boot splash)
-- Zero stale allowlist entries permitted. Any new modal markup outside the primitives causes CI failure.
+`frontend/src/tokens/overlayRatchet.test.ts` checks literal full-viewport fixed class combinations in non-test TSX. It permits exactly three matching files:
+  1. `components/ui/Modal.tsx` (primitive; `ConfirmDialog` composes it)
+  2. `components/layout/Sidebar.tsx` (mobile sidebar drawer backdrop)
+  3. `components/brand/SplashScreen.tsx` (full-page boot splash)
+- This is a file-level text check, not an inventory of partial backdrops or proof of keyboard-safe stacking.
 
 ---
 
@@ -127,10 +129,9 @@ The repository enforces zero ad-hoc or bypassing overlays via `frontend/src/toke
 import { StatusBadge } from "@/components/ui/StatusBadge";
 
 <StatusBadge status="running" />
-<StatusBadge status="crashed" size="sm" />
+<StatusBadge status="crashed" dot={false} />
 ```
-- **Statuses Supported**: `running`, `online`, `stopped`, `offline`, `starting`, `stopping`, `crashed`, `error`, `creating`, `updating`.
-- **Accessibility**: Always renders both an icon and a text label alongside the status color (satisfying WCAG 1.4.1 Use of Color).
+`StatusBadge` accepts `status`, `dot` (defaults to `true`) and `className`. Known statuses use `STATUS_MAP`; unrecognized status strings are shown as text, with `Unknown` for an empty string.
 
 ---
 

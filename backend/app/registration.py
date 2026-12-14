@@ -216,16 +216,10 @@ from app.modules.versioning.application import (
     CreateMaterializationHandler,
     CreateTagCommand,
     CreateTagHandler,
-    CreateTestDefinitionCommand,
-    CreateTestDefinitionHandler,
     DeleteBranchCommand,
     DeleteBranchHandler,
-    DeleteTestDefinitionCommand,
-    DeleteTestDefinitionHandler,
     DiffCommitsHandler,
     DiffCommitsQuery,
-    DiscardTestCommand,
-    DiscardTestHandler,
     DismissImportReviewCommand,
     DismissImportReviewHandler,
     GetBranchFilesRootHandler,
@@ -248,36 +242,20 @@ from app.modules.versioning.application import (
     GetServerTagQuery,
     GetServerTagsHandler,
     GetServerTagsQuery,
-    GetServerTestRunsHandler,
-    GetServerTestRunsQuery,
-    GetTestDefinitionHandler,
-    GetTestDefinitionQuery,
-    GetTestRunEvidenceHandler,
-    GetTestRunEvidenceQuery,
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-    ListTestDefinitionsHandler,
-    ListTestDefinitionsQuery,
     MergeCommitsCommand,
     MergeCommitsHandler,
-    PruneTestArtifactsCommand,
-    PruneTestArtifactsHandler,
     RemoveBranchProtectionCommand,
     RemoveBranchProtectionHandler,
     RemoveMaterializationCommand,
     RemoveMaterializationHandler,
     RevertImportReviewCommand,
     RevertImportReviewHandler,
-    RunIsolatedTestCommand,
-    RunIsolatedTestHandler,
     ScanLiveChangesHandler,
     ScanLiveChangesQuery,
     SetBranchProtectionCommand,
     SetBranchProtectionHandler,
     SetMaterializationEditModeCommand,
     SetMaterializationEditModeHandler,
-    UpdateTestDefinitionCommand,
-    UpdateTestDefinitionHandler,
     WriteMaterializedFileCommand,
     WriteMaterializedFileHandler,
 )
@@ -292,7 +270,6 @@ from app.modules.versioning.application.refresh_orchestrator import (
     RollbackRefreshCommand,
     RollbackRefreshCommandHandler,
     Tier1BackupServiceAdapter,
-    resolve_refresh_boot_timeout,
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
 
@@ -315,7 +292,7 @@ async def _build_live_refresh_service(
     )
     from app.core.host_state import ensure_host_state_layout
     from app.core.persistence.unit_of_work import UnitOfWork
-    from app.core.settings_store import get_live_settings
+    from app.core.settings_store import effective_startup_timeout
     from app.modules.server.application.commands.start_server import (
         StartServerHandler,
     )
@@ -339,14 +316,6 @@ async def _build_live_refresh_service(
     layout = ensure_host_state_layout()
     async with UnitOfWork() as uow:
         server = await SQLServerRepository(uow.session).get(ServerId(server_id))
-        gate_timeout_raw = None
-        try:
-            from app.modules.server.infrastructure.models import ServerModel
-
-            model_row = await uow.session.get(ServerModel, server_id)
-            gate_timeout_raw = getattr(model_row, "health_gate_boot_timeout_seconds", None)
-        except Exception:  # noqa: BLE001 - fall back to startup timeout/global default
-            gate_timeout_raw = None
     await ensure_versioning_allowed(server)
     if server.deployment is None:
         raise ValidationError(
@@ -356,13 +325,7 @@ async def _build_live_refresh_service(
     provider = require_docker_provider(
         server.runtime.provider if server.runtime else None
     )
-    # Honor the configured Health Gate boot timeout (e.g. 300s) instead of
-    # silently cutting at the 120s global default.
-    startup_timeout = resolve_refresh_boot_timeout(
-        gate_timeout_raw,
-        server.startup_timeout_seconds,
-        default=float(get_live_settings().server_startup_timeout_seconds),
-    )
+    startup_timeout = effective_startup_timeout(server.startup_timeout_seconds)
     lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
     runtime_record = server.runtime
     container_name = (
@@ -394,6 +357,8 @@ async def _build_live_refresh_service(
 
     return LiveRefreshService(
         layout,
+        # Pinned stop/start handlers re-enter this lease while the repo is fenced.
+        lifecycle_lease=get_lifecycle_lease_manager(),
         repo_lease=RepoLeaseManager(locks_dir=layout.locks),
         backup_service=Tier1BackupServiceAdapter(),
         runtime=runtime,
@@ -514,8 +479,6 @@ def _register_event_handlers(event_bus: EventBus) -> None:
         "BranchCreatedEvent",
         "BranchDeletedEvent",
         "CommitCreatedEvent",
-        "TestRunStartedEvent",
-        "TestRunCompletedEvent",
         "CommitPromotedEvent",
         "BranchRuntimeStartedEvent",
         "BranchRuntimeStoppedEvent",
@@ -625,8 +588,6 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
     command_bus.register(CreateCommitCommand, CreateCommitHandler(event_bus=event_bus))
     command_bus.register(CreateTagCommand, CreateTagHandler(event_bus=event_bus))
     command_bus.register(MergeCommitsCommand, MergeCommitsHandler(event_bus=event_bus))
-    command_bus.register(RunIsolatedTestCommand, RunIsolatedTestHandler(event_bus=event_bus))
-    command_bus.register(DiscardTestCommand, DiscardTestHandler())
     command_bus.register(
         CreateMaterializationCommand,
         CreateMaterializationHandler(event_bus=event_bus),
@@ -660,22 +621,6 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
         RevertImportReviewHandler(event_bus=event_bus),
     )
     command_bus.register(
-        CreateTestDefinitionCommand,
-        CreateTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        UpdateTestDefinitionCommand,
-        UpdateTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        DeleteTestDefinitionCommand,
-        DeleteTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        PruneTestArtifactsCommand,
-        PruneTestArtifactsHandler(),
-    )
-    command_bus.register(
         SetBranchProtectionCommand,
         SetBranchProtectionHandler(),
     )
@@ -684,8 +629,14 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
         RemoveBranchProtectionHandler(),
     )
 
-    async def build_refresh_service(server_id: str) -> LiveRefreshService:
-        return await _build_live_refresh_service(server_id, event_bus=event_bus)
+    async def build_refresh_service(
+        server_id: str, *, reset_main_on_rollback: bool = False
+    ) -> LiveRefreshService:
+        return await _build_live_refresh_service(
+            server_id,
+            event_bus=event_bus,
+            reset_main_on_rollback=reset_main_on_rollback,
+        )
 
     async def build_rollback_service(server_id: str) -> LiveRefreshService:
         return await _build_live_refresh_service(
@@ -750,16 +701,11 @@ def _register_query_handlers(query_bus: QueryBus) -> None:
     query_bus.register(GetServerTagsQuery, GetServerTagsHandler())
     query_bus.register(GetServerTagQuery, GetServerTagHandler())
     query_bus.register(DiffCommitsQuery, DiffCommitsHandler())
-    query_bus.register(GetServerTestRunsQuery, GetServerTestRunsHandler())
-    query_bus.register(GetTestStatusQuery, GetTestStatusHandler())
     query_bus.register(GetServerActivityQuery, GetServerActivityHandler(SQLActivityRepository()))
     query_bus.register(GetMaterializationsQuery, GetMaterializationsHandler())
     query_bus.register(GetMaterializationTreeQuery, GetMaterializationTreeHandler())
     query_bus.register(GetMaterializationFileQuery, GetMaterializationFileHandler())
     query_bus.register(ScanLiveChangesQuery, ScanLiveChangesHandler())
-    query_bus.register(GetTestDefinitionQuery, GetTestDefinitionHandler())
-    query_bus.register(ListTestDefinitionsQuery, ListTestDefinitionsHandler())
-    query_bus.register(GetTestRunEvidenceQuery, GetTestRunEvidenceHandler())
     query_bus.register(GetBranchProtectionQuery, GetBranchProtectionHandler())
     query_bus.register(GetOperationQuery, GetOperationHandler())
     query_bus.register(ListOperationsQuery, ListOperationsHandler())

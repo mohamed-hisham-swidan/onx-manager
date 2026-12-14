@@ -197,12 +197,19 @@ async def test_start_server_handler_notifies_console_stream_manager_after_persis
     ok_provider = SimpleNamespace(
         name="docker",
         prepare_environment=AsyncMock(),
+        status=AsyncMock(
+            side_effect=[ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.RUNNING]
+        ),
+        collect_diagnostics=AsyncMock(
+            return_value=SimpleNamespace(failure_reason=None, last_log_lines=[])
+        ),
         start=AsyncMock(
             return_value=DeploymentResult(
                 status=ServerRuntimeStatus.RUNNING,
                 address="127.0.0.1",
                 port=29775,
                 pid=4242,
+                start_time=1700000000,
                 metadata={"session_name": f"onx-{sid}", "rcon_port": 29785},
             )
         ),
@@ -250,3 +257,94 @@ async def test_start_server_handler_notifies_console_stream_manager_after_persis
         assert srv.external_id == f"onx-{sid}"
     with contextlib.suppress(Exception):
         fake_csm.notify_container_started.assert_called_once_with(sid)
+
+
+@pytest.mark.asyncio
+async def test_start_server_syncs_main_lockfile_off_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+    monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+    await seed_system_state()
+
+    sid = "srv-start-sync-1"
+    server_dir = tmp_path / "servers" / sid
+    server_dir.mkdir(parents=True, exist_ok=True)
+    (server_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (server_dir / "server.properties").write_text("server-port=29776\n", encoding="utf-8")
+    (server_dir / "server.jar").write_bytes(b"PK\x03\x04fakejar")
+
+    await seed_server(
+        sid,
+        "Sync Server",
+        server_dir,
+        mode="advanced",
+        server_type="paper",
+        minecraft_version="1.21.4",
+        port=29776,
+        status="STOPPED",
+    )
+
+    order: list[str] = []
+
+    async def _prepare(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(0.05)
+        order.append("prepare")
+
+    async def _start(*_args: object, **_kwargs: object) -> DeploymentResult:
+        order.append("start")
+        return DeploymentResult(
+            status=ServerRuntimeStatus.RUNNING,
+            address="127.0.0.1",
+            port=29776,
+            pid=4243,
+            start_time=1700000000,
+            metadata={"session_name": f"onx-{sid}", "rcon_port": 29786},
+        )
+
+    ok_provider = SimpleNamespace(
+        name="docker",
+        prepare_environment=AsyncMock(side_effect=_prepare),
+        status=AsyncMock(
+            side_effect=[ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.RUNNING]
+        ),
+        collect_diagnostics=AsyncMock(
+            return_value=SimpleNamespace(failure_reason=None, last_log_lines=[])
+        ),
+        start=AsyncMock(side_effect=_start),
+        console=AsyncMock(return_value=[]),
+    )
+
+    main_ident = threading.get_ident()
+    sync_idents: list[int] = []
+
+    def _sync_recorder(server: object, force_prune: bool = False) -> None:
+        _ = (server, force_prune)
+        sync_idents.append(threading.get_ident())
+        raise RuntimeError("CAS blob missing for lockfile entry")
+
+    with (
+        patch(
+            "app.modules.server.application.commands.start_server._port_is_listening",
+            return_value=False,
+        ),
+        patch(
+            "app.modules.server.application.commands.start_server.RuntimeSupervisor.start_for",
+            MagicMock(),
+        ),
+        patch(
+            "app.modules.plugin.application.branch_plugins.sync_main_lockfile_addons_to_server_root",
+            _sync_recorder,
+        ),
+    ):
+        res = await StartServerHandler(EventBus(), provider=ok_provider).handle(
+            StartServerCommand(server_id=sid)
+        )
+
+    # Sync failure is logged and tolerated: startup still proceeds.
+    assert res.success is True
+    assert sync_idents and all(ident != main_ident for ident in sync_idents)
+    assert order == ["prepare", "start"]

@@ -89,7 +89,7 @@ function MarkdownImage({
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailedSrc(resolvedSrc)}
-      className="my-1.5 inline-block max-w-full h-auto rounded-lg align-middle"
+      className="my-1.5 inline-block max-w-full max-h-[60vh] h-auto object-contain rounded-lg align-middle"
     />
   );
 }

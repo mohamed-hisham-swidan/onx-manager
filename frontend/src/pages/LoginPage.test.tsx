@@ -6,11 +6,6 @@ import { LoginPage } from "./LoginPage";
 
 const mockLogin = vi.fn();
 const mockNavigate = vi.fn();
-const mockApiLogin = vi.fn().mockResolvedValue({
-  access_token: "tok1",
-  refresh_token: "rtok1",
-  expires_in: 3600,
-});
 
 vi.mock("@/stores/authStore", () => ({
   useAuthStore: vi.fn((selector: ((s: { login: typeof mockLogin }) => unknown) | undefined) => {
@@ -24,13 +19,10 @@ vi.mock("react-router-dom", async () => {
   return { ...actual as object, useNavigate: () => mockNavigate };
 });
 
-vi.mock("@/services/api", () => ({
-  createApiClient: vi.fn(() => ({ login: mockApiLogin })),
-}));
 
-function renderPage() {
+function renderPage(entry: React.ComponentProps<typeof MemoryRouter>["initialEntries"] = ["/login"]) {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={entry}>
       <LoginPage />
     </MemoryRouter>,
   );
@@ -40,22 +32,19 @@ describe("LoginPage", () => {
   beforeEach(() => {
     mockLogin.mockReset();
     mockNavigate.mockReset();
-    mockApiLogin.mockReset();
-    mockApiLogin.mockResolvedValue({
-      access_token: "tok1",
-      refresh_token: "rtok1",
-      expires_in: 3600,
-    });
+    mockLogin.mockResolvedValue({ authenticated: true });
   });
 
   it("renders sign-in form", () => {
     renderPage();
     expect(screen.getByText("onx-manager")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toHaveAttribute("name", "username");
     expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Password")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveAttribute("name", "password");
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Remember this device" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Remember this device" })).not.toBeChecked();
   });
 
   it("renders enlarged sign-in header with welcome subtitle and h-11 controls in max-w-md card", () => {
@@ -85,7 +74,7 @@ describe("LoginPage", () => {
     expect(screen.getByText("Username and password are required")).toBeInTheDocument();
   });
 
-  it("calls api.login on valid submit and navigates to /", async () => {
+  it("signs in with submitted credentials and then navigates", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -93,13 +82,41 @@ describe("LoginPage", () => {
     await user.type(screen.getByLabelText("Password"), "secret");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
 
-    expect(mockApiLogin).toHaveBeenCalledWith({ username: "admin", password: "secret" });
-    expect(mockLogin).toHaveBeenCalledWith("tok1", "rtok1", 3600);
-    expect(mockNavigate).toHaveBeenCalledWith("/");
+    expect(mockLogin).toHaveBeenCalledWith({ username: "admin", password: "secret", remember_me: false });
+    expect(mockNavigate).toHaveBeenCalledWith("/", { replace: true });
+  });
+
+  it.each([
+    ["/servers/demo?tab=console#status", "/servers/demo?tab=console#status"],
+    ["//foreign.example/path", "/"],
+    ["/\\foreign.example/path", "/"],
+    ["/%6cogin", "/"],
+    ["/setup?setup=1", "/"],
+  ])("remembers the session and validates the post-login destination %s", async (from, expected) => {
+    const user = userEvent.setup();
+    renderPage([{ pathname: "/login", state: { from } }]);
+    await user.type(screen.getByLabelText("Username"), "admin");
+    await user.type(screen.getByLabelText("Password"), "secret");
+    await user.click(screen.getByRole("checkbox", { name: "Remember this device" }));
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(mockLogin).toHaveBeenCalledWith({ username: "admin", password: "secret", remember_me: true });
+    expect(mockNavigate).toHaveBeenCalledWith(expected, { replace: true });
+  });
+
+  it.each([
+    ["/login?setup=1", /Setup complete/],
+    ["/login?registered=1", /Account created/],
+  ] as const)("announces and consumes the confirmation at %s", (route, announcement) => {
+    renderPage([route]);
+    expect(screen.getByRole("status")).toHaveTextContent(announcement);
+    expect(mockNavigate).toHaveBeenCalledWith(
+      { pathname: "/login", search: "", hash: "" },
+      { replace: true, state: null },
+    );
   });
 
   it("displays error message on failed login", async () => {
-    mockApiLogin.mockRejectedValue(new Error("Invalid credentials"));
+    mockLogin.mockRejectedValue(new Error("Invalid credentials"));
 
     const user = userEvent.setup();
     renderPage();
@@ -113,7 +130,7 @@ describe("LoginPage", () => {
 
   it("disables button while loading", async () => {
     let resolvePromise!: (v: unknown) => void;
-    mockApiLogin.mockReturnValue(new Promise((resolve) => { resolvePromise = resolve; }));
+    mockLogin.mockReturnValue(new Promise((resolve) => { resolvePromise = resolve; }));
 
     const user = userEvent.setup();
     renderPage();
@@ -124,6 +141,13 @@ describe("LoginPage", () => {
 
     expect(screen.getByRole("button", { name: "Signing in..." })).toBeDisabled();
 
-    resolvePromise({ access_token: "t", refresh_token: "r", expires_in: 3600 });
+    resolvePromise({ authenticated: true });
+  });
+
+  it("leads with BrandLogo and task-first h1, and displays Minecraft disclaimer", () => {
+    renderPage();
+    const h1 = screen.getByRole("heading", { level: 1, name: "Sign in" });
+    expect(h1).toBeInTheDocument();
+    expect(screen.getByText(/Not an official Minecraft product/i)).toBeInTheDocument();
   });
 });

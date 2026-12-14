@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Modal } from "@/components/ui/Modal";
+import { isPluginLoader } from "@/server_manager/utils/loaderCapabilities";
 import { createAuthenticatedApi } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
 import { formatServerTypeLabel } from "@/server_manager/utils/versioningFormat";
@@ -17,6 +18,9 @@ interface CommitDiffModalProps {
   toCommitId: string;
   parentCommitIds?: string[];
   headCommitId?: string | null;
+  inline?: boolean;
+  serverType?: string;
+  minecraftVersion?: string;
 }
 
 export function CommitDiffModal({
@@ -27,6 +31,9 @@ export function CommitDiffModal({
   toCommitId,
   parentCommitIds,
   headCommitId,
+  inline = false,
+  serverType,
+  minecraftVersion,
 }: CommitDiffModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const [activeFrom, setActiveFrom] = useState(fromCommitId);
@@ -35,6 +42,7 @@ export function CommitDiffModal({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"summary" | "configs" | "mods" | "env">("summary");
+  const requestSeqRef = useRef(0);
   const resetKey = `${isOpen}:${fromCommitId}:${toCommitId}`;
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   if (isOpen && resetKey !== prevResetKey) {
@@ -45,17 +53,22 @@ export function CommitDiffModal({
   }
 
   const loadDiff = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setIsLoading(true);
     setError(null);
     try {
       const data = await api.diffCommits(serverId, activeFrom, activeTo);
+      if (seq !== requestSeqRef.current) return;
       setDiff(data);
     } catch (err: unknown) {
+      if (seq !== requestSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to load commit diff.";
       setError(msg);
       setDiff(null);
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [serverId, activeFrom, activeTo, api]);
 
@@ -64,17 +77,21 @@ export function CommitDiffModal({
     if (isOpen && activeFrom && activeTo) {
       void Promise.resolve().then(() => {
         if (alive) {
-          loadDiff();
+          void loadDiff();
         }
       });
     }
     return () => {
       alive = false;
+      requestSeqRef.current += 1;
     };
   }, [isOpen, activeFrom, activeTo, loadDiff]);
 
   if (!isOpen) return null;
 
+  const loader = diff?.server_type?.to || diff?.server_type?.new || serverType || diff?.target_version?.split(" ")[0];
+  const addonLabel = isPluginLoader(formatServerTypeLabel(loader)) ? "Plugins" : "Mods";
+  const runtimeLabel = diff?.target_version || [formatServerTypeLabel(loader), minecraftVersion].filter(Boolean).join(" ");
   // Counts for tabs
   const modsAdded = diff?.mods?.added || [];
   const modsRemoved = diff?.mods?.removed || [];
@@ -101,35 +118,14 @@ export function CommitDiffModal({
   const isComparingToHead = Boolean(headCommitId && activeTo === headCommitId && activeFrom === toCommitId);
   const hasMultipleParents = Boolean(parentCommitIds && parentCommitIds.length > 1);
 
-  return (
-    <Modal
-      open={isOpen}
-      onClose={onClose}
-      title="Commit Diff Inspector"
-      description={
-        <span className="font-mono">
-          <span className="text-accent-primary font-bold">{activeFrom.slice(0, 8)}</span>
-          {" → "}
-          <span className="text-status-success font-bold">{activeTo.slice(0, 8)}</span>
-        </span>
-      }
-      size="2xl"
-      bodyClassName="flex flex-col overflow-hidden"
-      closeOnBackdrop={true}
-      closeOnEscape={true}
-      closeButtonAriaLabel="Close modal"
-      footer={
-        <div className="flex items-center justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary bg-surface-muted hover:bg-surface-hover border border-border-default rounded-lg transition-colors cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-      }
-    >
+  const comparison = (
+    <span className="font-mono">
+      <span className="text-accent-primary font-bold">{activeFrom.slice(0, 8)}</span>
+      {" → "}
+      <span className="text-status-success font-bold">{activeTo.slice(0, 8)}</span>
+    </span>
+  );
+  const content = (
       <div className="space-y-4 flex flex-1 flex-col min-h-0">
         {(hasMultipleParents || (headCommitId && headCommitId !== toCommitId)) && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-page p-2 text-xs">
@@ -181,14 +177,14 @@ export function CommitDiffModal({
 
         {/* Error Alert */}
         {error && (
-          <div role="alert" className="flex items-center gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger">
+          <div role="alert" className="notice-danger flex items-center gap-2">
             <Icon name="alert" size={16} className="shrink-0" />
             <span className="flex-1">{error}</span>
           </div>
         )}
 
         {/* Tabs */}
-        <div role="tablist" className="flex items-center gap-2 border-b border-border-default pb-2 text-xs">
+        <div role="tablist" className="flex flex-wrap items-center gap-1 border-b border-border-default pb-2 text-xs">
           <button
             type="button"
             aria-selected={activeTab === "summary"}
@@ -223,7 +219,7 @@ export function CommitDiffModal({
                 : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
             }`}
           >
-            Mods ({totalModChanges})
+            {addonLabel} ({totalModChanges})
           </button>
           <button
             type="button"
@@ -240,7 +236,7 @@ export function CommitDiffModal({
         </div>
 
         {/* Diff Content */}
-        <div className="flex-1 overflow-y-auto space-y-4 min-h-[280px]">
+        <div className={`flex-1 overflow-y-auto space-y-4 ${inline ? "min-h-0" : "min-h-[280px]"}`}>
           {isLoading ? (
             <div className="flex items-center justify-center p-12 text-xs text-text-muted italic">
               Calculating commit diff...
@@ -251,144 +247,63 @@ export function CommitDiffModal({
             </div>
           ) : (
             <>
-              {/* SUMMARY TAB */}
               {activeTab === "summary" && (
-                <div className="space-y-4 text-xs">
-                  {/* Runtime Changes */}
-                  <div className="rounded-lg border border-border-default p-4 bg-surface-card space-y-3">
-                    <h3 className="font-semibold text-text-primary">
-                      Runtime Environment
-                    </h3>
-                    <div className="grid grid-cols-2 gap-3 font-mono">
-                      <div className="p-2.5 rounded bg-surface-muted border border-border-default">
-                        <span className="text-text-muted block text-[11px]">Server Type</span>
-                        {diff.server_type ? (
-                          <div className="mt-0.5">
-                            <span className="text-status-danger line-through mr-2">
-                              {formatServerTypeLabel(diff.server_type.from) || "none"}
-                            </span>
-                            <span className="text-status-success font-bold">
-                              {formatServerTypeLabel(diff.server_type.to) || "none"}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-text-secondary">Unchanged</span>
-                        )}
-                      </div>
-
-                      <div className="p-2.5 rounded bg-surface-muted border border-border-default">
-                        <span className="text-text-muted block text-[11px]">Minecraft Version</span>
-                        {diff.minecraft_version ? (
-                          <div className="mt-0.5">
-                            <span className="text-status-danger line-through mr-2">
-                              {diff.minecraft_version.from || "none"}
-                            </span>
-                            <span className="text-status-success font-bold">
-                              {diff.minecraft_version.to || "none"}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-text-secondary">Unchanged</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Summary Metric Cards */}
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="p-3 rounded-lg border border-border-default bg-surface-card text-center">
-                      <span className="text-[11px] text-text-muted block">Config Changes</span>
-                      <span className="text-lg font-bold text-text-primary">
-                        {totalConfigChanges}
-                      </span>
-                    </div>
-                    <div className="p-3 rounded-lg border border-border-default bg-surface-card text-center">
-                      <span className="text-[11px] text-text-muted block">Mod Changes</span>
-                      <span className="text-lg font-bold text-text-primary">
-                        {totalModChanges}
-                      </span>
-                    </div>
-                    <div className="p-3 rounded-lg border border-border-default bg-surface-card text-center">
-                      <span className="text-[11px] text-text-muted block">Env Var Changes</span>
-                      <span className="text-lg font-bold text-text-primary">
-                        {totalEnvChanges}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* CONFIGS TAB */}
-              {activeTab === "configs" && (
-                <div className="space-y-3 text-xs">
-                  {totalConfigChanges === 0 ? (
-                    <div className="p-8 text-center text-text-muted italic">
-                      No configuration file modifications between these commits.
-                    </div>
-                  ) : (
-                    <>
-                      {configsAdded.length > 0 && (
-                        <div>
-                          <span className="text-[11px] font-semibold text-status-success block mb-1">
-                            Added Files ({configsAdded.length})
-                          </span>
-                          <div className="space-y-1 font-mono">
-                            {configsAdded.map((path) => (
-                              <div key={path} className="p-2 rounded bg-status-success-bg border border-status-success-border text-status-success">
-                                + {path}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {configsModified.length > 0 && (
-                        <div>
-                          <span className="text-[11px] font-semibold text-status-warning block mb-1">
-                            Modified Files ({configsModified.length})
-                          </span>
-                          <div className="space-y-1 font-mono">
-                            {configsModified.map((path) => (
-                              <div key={path} className="p-2 rounded bg-status-warning-bg border border-status-warning-border text-status-warning">
-                                ~ {path}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {configsDeleted.length > 0 && (
-                        <div>
-                          <span className="text-[11px] font-semibold text-status-danger block mb-1">
-                            Deleted Files ({configsDeleted.length})
-                          </span>
-                          <div className="space-y-1 font-mono">
-                            {configsDeleted.map((path) => (
-                              <div key={path} className="p-2 rounded bg-status-danger-bg border border-status-danger-border text-status-danger">
-                                - {path}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-text-secondary">
+                  {diff.server_type && <span>Server type: {formatServerTypeLabel(diff.server_type.from ?? diff.server_type.old)} → {formatServerTypeLabel(diff.server_type.to ?? diff.server_type.new)}</span>}
+                  {diff.minecraft_version && <span>Minecraft: {diff.minecraft_version.from ?? diff.minecraft_version.old} → {diff.minecraft_version.to ?? diff.minecraft_version.new}</span>}
+                  {diff.loader_version && <span>Loader: {diff.loader_version.from} → {diff.loader_version.to}</span>}
+                  {diff.core_jar_changed && <span>Server JAR changed</span>}
+                  {!diff.server_type && !diff.minecraft_version && !diff.loader_version && !diff.core_jar_changed && (
+                    <span>{diff.version_changed ? "Runtime changed" : "Runtime unchanged"}{runtimeLabel && " · " + runtimeLabel}</span>
                   )}
                 </div>
               )}
+              {(activeTab === "summary" || activeTab === "configs") && (
+                <div className="divide-y divide-border-subtle text-xs">
+                  {totalConfigChanges === 0 && (activeTab === "configs" || !diff.has_changes) && (
+                    <p className="py-2 text-text-muted">No configuration file modifications between these commits.</p>
+                  )}
+                  {([
+                    ["Added", "+", configsAdded, "text-status-success bg-status-success-bg"],
+                    ["Modified", "~", configsModified, "text-status-warning bg-status-warning-bg"],
+                    ["Removed", "-", configsDeleted, "text-status-danger bg-status-danger-bg"],
+                  ] as const).map(([label, mark, paths, tone]) => paths.map((path) => {
+                    const stats = diff.configs.line_changes?.[path];
+                    return (
+                      <div key={path} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 py-2">
+                        <span className={"w-16 shrink-0 rounded py-0.5 text-center font-medium " + tone}>{label}</span>
+                        <code className="min-w-0 flex-1 break-all">{mark} {path}</code>
+                        {stats && <span className="flex gap-2 font-mono tabular-nums">
+                          <span className="text-status-success">+{stats.added}</span>
+                          <span className="text-status-danger">−{stats.removed}</span>
+                        </span>}
+                        {path === "server.properties" && diff.configs.property_changes?.map((line, index) => (
+                          <code key={index} className={"w-full rounded px-2 py-0.5 " + (line.startsWith("+")
+                            ? "bg-status-success-bg text-status-success" : "bg-status-danger-bg text-status-danger")}>
+                            {line}
+                          </code>
+                        ))}
+                      </div>
+                    );
+                  }))}
+                </div>
+              )}
+              {activeTab === "summary" && totalModChanges > 0 && <button type="button" onClick={() => setActiveTab("mods")} className="text-left text-xs text-accent-primary">{addonLabel}: {modsAdded.length} added, {modsModified.length} updated, {modsRemoved.length} removed</button>}
+              {activeTab === "summary" && totalEnvChanges > 0 && <button type="button" onClick={() => setActiveTab("env")} className="text-left text-xs text-accent-primary">Environment: {envAdded.length} added, {envModified.length} updated, {envDeleted.length} removed</button>}
 
               {/* MODS TAB */}
               {activeTab === "mods" && (
                 <div className="space-y-3 text-xs">
                   {totalModChanges === 0 ? (
                     <div className="p-8 text-center text-text-muted italic">
-                      No mod changes between these commits.
+                      No {addonLabel === "Plugins" ? "plugin" : "mod"} changes between these commits.
                     </div>
                   ) : (
                     <>
                       {modsAdded.length > 0 && (
                         <div>
                           <span className="text-[11px] font-semibold text-status-success block mb-1">
-                            Added Mods ({modsAdded.length})
+                            Added {addonLabel} ({modsAdded.length})
                           </span>
                           <div className="flex flex-wrap gap-1.5">
                             {modsAdded.map((mod, idx) => {
@@ -406,7 +321,7 @@ export function CommitDiffModal({
                       {modsRemoved.length > 0 && (
                         <div>
                           <span className="text-[11px] font-semibold text-status-danger block mb-1">
-                            Removed Mods ({modsRemoved.length})
+                            Removed {addonLabel} ({modsRemoved.length})
                           </span>
                           <div className="flex flex-wrap gap-1.5">
                             {modsRemoved.map((mod, idx) => {
@@ -424,7 +339,7 @@ export function CommitDiffModal({
                       {modsModified.length > 0 && (
                         <div>
                           <span className="text-[11px] font-semibold text-status-warning block mb-1">
-                            Updated Mods ({modsModified.length})
+                            Updated {addonLabel} ({modsModified.length})
                           </span>
                           <div className="flex flex-wrap gap-1.5">
                             {modsModified.map((mod, idx) => {
@@ -513,6 +428,35 @@ export function CommitDiffModal({
         </div>
 
       </div>
+  );
+
+  return inline ? (
+    <div className="min-w-0 space-y-3 rounded-lg border border-border-subtle bg-surface-page p-3">
+      <p className="text-xs text-text-muted">Changes: {comparison}</p>
+      {content}
+    </div>
+  ) : (
+    <Modal
+      open={isOpen}
+      onClose={onClose}
+      title="Commit Diff Inspector"
+      description={comparison}
+      size="2xl"
+      bodyClassName="flex flex-col overflow-hidden"
+      closeButtonAriaLabel="Close modal"
+      footer={
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-border-default bg-surface-muted px-4 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      }
+    >
+      {content}
     </Modal>
   );
 }

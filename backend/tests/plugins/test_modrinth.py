@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
+import socket
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,10 +20,10 @@ from app.core.event_bus import EventBus
 from app.core.exceptions import (
     CorruptedDownloadError,
     DownloadError,
+    DownloadTimeoutError,
     UntrustedDownloadHostError,
 )
 from app.core.persistence.db import database
-from app.modules.auth.infrastructure.jwt import create_access_token
 from app.modules.plugin.application.commands.install_modrinth_plugin import (
     InstallModrinthPluginCommand,
     InstallModrinthPluginHandler,
@@ -58,6 +61,7 @@ from app.modules.versioning.infrastructure.download_allowlist import (
     ALL_NORMATIVE_DOWNLOAD_HOSTS,
     DEFAULT_ALLOWED_DOWNLOAD_HOSTS,
     GITHUB_REDIRECT_ASSET_HOSTS,
+    download_modrinth_archive,
     download_verified_bytes,
     download_verified_to_cas,
     normalize_allowed_host,
@@ -66,6 +70,25 @@ from app.modules.versioning.infrastructure.download_allowlist import (
 from tests.helpers import build_test_app
 
 CDN = "https://cdn.modrinth.com/data/abc/versions/1/file.jar"
+_PUBLIC_IP = "93.184.216.34"
+
+
+def _install_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin every host to one deterministic public IP for hermetic downloads."""
+
+    def fake_getaddrinfo(host: object, port: object = 443, *args: object, **_kwargs: object):
+        _ = host, args
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, int(port or 443)))]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+
+def _pinned(url: str) -> str:
+    return url.replace("cdn.modrinth.com", _PUBLIC_IP).replace(
+        "github.com", _PUBLIC_IP
+    ).replace("release-assets.githubusercontent.com", _PUBLIC_IP).replace(
+        "objects.githubusercontent.com", _PUBLIC_IP
+    )
 
 
 def _sha1(data: bytes) -> str:
@@ -113,10 +136,29 @@ class _FakeResponse:
 class _FakeSession:
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self._responses = list(responses)
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[str, dict[str, object]]] = []
 
-    def get(self, url: str, *, allow_redirects: bool = True) -> _FakeResponse:
-        self.calls.append((url, allow_redirects))
+    def get(
+        self,
+        url: str,
+        *,
+        allow_redirects: bool = True,
+        headers: dict[str, str] | None = None,
+        server_hostname: str | None = None,
+        timeout: object = None,
+        **_kwargs: object,
+    ) -> _FakeResponse:
+        self.calls.append(
+            (
+                url,
+                {
+                    "allow_redirects": allow_redirects,
+                    "headers": headers,
+                    "server_hostname": server_hostname,
+                    "timeout": timeout,
+                },
+            )
+        )
         return self._responses.pop(0)
 
 
@@ -250,6 +292,17 @@ class TestModrinthProvider:
         assert ["categories:paper", "categories:spigot", "categories:bukkit"] in facets
         assert ["versions:1.21.1"] in facets
 
+        await provider.search("shop", loader="paper", category="economy", server_side="required")
+        facets = json.loads(captured_params["facets"])
+        assert ["categories:economy"] in facets
+        assert ["categories:paper", "categories:spigot", "categories:bukkit"] in facets
+        assert ["server_side:required"] in facets
+        assert ["server_side:required", "server_side:optional"] not in facets
+
+        await provider.search("shop", category='economy"],["evil', server_side="unsupported")
+        assert "evil" not in captured_params["facets"]
+        assert "server_side:unsupported" not in captured_params["facets"]
+
         await provider.search(
             "worldedit", loader='"categories:paper"],["evil', game_version='1.21"]'
         )
@@ -279,6 +332,8 @@ class TestModrinthProvider:
             "/project/proj-2": {
                 "id": "proj-2",
                 "slug": "team-project",
+                "wiki_url": "https://example.org/wiki",
+                "source_url": "http://example.org/source",
                 "title": "Team Project",
                 "team": "team-abc",
                 "followers": 7100,
@@ -299,16 +354,53 @@ class TestModrinthProvider:
         project = await provider.get_project("proj-2")
         assert project.author == "OwnerName"
         assert project.follows == 7100
+        assert project.wiki_url == "https://example.org/wiki"
+        assert project.source_url == "http://example.org/source"
         assert project.client_side == "optional"
 
         async def failing_team_get_json(path: str, _params: dict | None = None) -> dict:
             if path.startswith("/project/"):
-                return {"id": "proj-3", "team": "team-xyz"}
+                return {
+                    "id": "proj-3",
+                    "team": "team-xyz",
+                    "wiki_url": "JavaScript:alert(1)",
+                    "source_url": "data:text/html,unsafe",
+                }
             raise DownloadError(path, 500)
 
         monkeypatch.setattr(provider, "_get_json", failing_team_get_json)
         fallback = await provider.get_project("proj-3")
         assert fallback.author == ""
+        assert fallback.wiki_url is None
+        assert fallback.source_url is None
+
+    def test_safe_http_url_rejects_unsafe_and_malformed_urls(self) -> None:
+        from app.modules.plugin.infrastructure.providers.modrinth import _safe_http_url
+
+        assert _safe_http_url("https://example.org/wiki") == "https://example.org/wiki"
+        assert _safe_http_url("http://example.org:8080/source?a=1#b") == "http://example.org:8080/source?a=1#b"
+        assert _safe_http_url("https://[::1]/wiki") == "https://[::1]/wiki"
+        assert _safe_http_url(" https://example.org/wiki ") == "https://example.org/wiki"
+
+        for bad in (
+            None,
+            123,
+            "",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.example/wiki",
+            "http://",
+            "http:///path",
+            "https://[",
+            "https://example.org:abc/wiki",
+            "https://example.org:99999/wiki",
+            "https://evil host/wiki",
+            "https://example.org/wiki\r\nX-Injected: 1",
+            "https:example.org/wiki",
+        ):
+            assert _safe_http_url(bad) is None, f"Expected None for {bad!r}"
 
     async def test_get_project_versions_slicing_and_changelog_deps(
         self, monkeypatch: pytest.MonkeyPatch
@@ -470,6 +562,7 @@ class TestModrinthProvider:
         assert len(captured_calls) > 1
         for _hdr, timeout in captured_calls:
             assert timeout.total is None
+            assert timeout.connect == timeout.sock_connect == 15
             assert timeout.sock_read == modrinth_module.MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS
 
         dl_calls = 0
@@ -486,12 +579,30 @@ class TestModrinthProvider:
         assert exc_info.value.status == 404
         assert dl_calls == 1
 
+    async def test_modrinth_archive_has_a_total_deadline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def stalled_download(_client: object, _url: str) -> bytes:
+            await asyncio.Event().wait()
+            raise AssertionError("archive download was not cancelled")
+
+        provider = ModrinthProvider()
+        monkeypatch.setattr(modrinth_module, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(modrinth_module, "get_http_client", object)
+        monkeypatch.setattr(provider, "_do_download", stalled_download)
+
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadTimeoutError, match="Download timed out"):
+                await provider.download(CDN)
+
     async def test_marketplace_router_returns_404(self) -> None:
+        from tests.helpers import seed_principal_api_key
+
         app, _, _, _ = build_test_app()
-        token = create_access_token(
-            user_id="test",
-            roles=["admin", "owner"],
-            permissions=["admin:full", "plugin:manage", "global.settings"],
+        headers = await seed_principal_api_key(
+            "test-modrinth-owner",
+            role="owner",
+            permissions=["admin:full", "plugin:manage", "global:*"],
         )
 
         async def mock_get_project(_self, project_id: str) -> object:
@@ -501,7 +612,7 @@ class TestModrinthProvider:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 resp = await ac.get(
                     "/api/v1/marketplace/projects/missing-plugin",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=headers,
                 )
         assert resp.status_code == 404
 
@@ -749,7 +860,8 @@ class TestDownloadAllowList:
         )
         assert validated.host == host
 
-    def test_extra_allowed_hosts_and_normalization(self) -> None:
+    def test_extra_allowed_hosts_and_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_public_dns(monkeypatch)
         assert normalize_allowed_host("CDN.Modrinth.COM.") == "cdn.modrinth.com"
         with pytest.raises(UntrustedDownloadHostError):
             normalize_allowed_host("*.modrinth.com")
@@ -777,6 +889,7 @@ class TestDownloadAllowList:
     async def test_verified_download_to_cas_redirects_and_integrity_checks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _install_public_dns(monkeypatch)
         cas = ArtifactCas(tmp_path / "cas")
         body = b"verified-content"
         session = _FakeSession([_FakeResponse(200, body=body)])
@@ -790,7 +903,10 @@ class TestDownloadAllowList:
             client=session,
         )
         assert res.size == len(body) and cas.has(_sha256(body))
-        assert session.calls == [(CDN, False)]
+        assert session.calls[0][0] == _pinned(CDN)
+        assert session.calls[0][1]["headers"] == {"Host": "cdn.modrinth.com"}
+        assert session.calls[0][1]["server_hostname"] == "cdn.modrinth.com"
+        assert session.calls[0][1]["allow_redirects"] is False
 
         # Validated GitHub release redirect
         gh_body = b"github-asset"
@@ -816,7 +932,7 @@ class TestDownloadAllowList:
                     [_FakeResponse(302, headers={"Location": "https://evil.example.com/file"})]
                 ),
             )
-        with pytest.raises(DownloadError, match="Too many redirects"):
+        with pytest.raises(DownloadError, match="Could not finish downloading") as redirected:
             await download_verified_to_cas(
                 CDN,
                 cas,
@@ -827,6 +943,8 @@ class TestDownloadAllowList:
                     ]
                 ),
             )
+        assert redirected.value.status == 302
+        assert redirected.value.details["detail"] == "Too many redirects"
 
         # Hash mismatch, size mismatch, oversized stream must not pollute CAS
         bad_body = b"corrupted-stream"
@@ -867,7 +985,201 @@ class TestDownloadAllowList:
         )
         assert cas.has(retry_res.sha256) and len(retry_session.calls) == 2
 
-    async def test_download_verified_bytes_variant(self) -> None:
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_stalled_stream_retries_across_mirrors_and_surfaces_exhaustion(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_public_dns(monkeypatch)
+        secondary = f"{CDN}?mirror=secondary"
+        final = f"{CDN}?mirror=final"
+        body = b"complete verified file"
+        delays: list[float] = []
+
+        class StalledContent(_FakeContent):
+            async def read(self, size: int = -1) -> bytes:
+                chunk = await super().read(size)
+                if chunk:
+                    return chunk
+                await asyncio.Event().wait()
+                raise AssertionError("stalled read was not cancelled")
+
+        class ResetContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                raise ConnectionResetError("connection reset")
+
+        def stalled_response() -> _FakeResponse:
+            response = _FakeResponse(200)
+            response.content = StalledContent(b"partial file")
+            return response
+
+        async def record_backoff(delay: float) -> None:
+            delays.append(delay)
+
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist._READ_TIMEOUT", 0.01
+        )
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist.asyncio.sleep",
+            record_backoff,
+        )
+        cas = ArtifactCas(tmp_path / "cas")
+        reset = _FakeResponse(200)
+        reset.content = ResetContent(b"")
+        session = _FakeSession([
+            stalled_response(), _FakeResponse(429), reset,
+            stalled_response(), _FakeResponse(200, body=body),
+        ])
+        async with asyncio.timeout(1):
+            result = await download_verified_to_cas(
+                CDN, cas, fallback_urls=[secondary, final],
+                expected_sha256=_sha256(body), expected_size=len(body), client=session,
+            )
+        assert result.final_url == secondary
+        assert cas.has(_sha256(body))
+        assert [url for url, _ in session.calls] == [
+            _pinned(u) for u in (CDN, secondary, final, CDN, secondary)
+        ]
+        assert delays == [0.5]
+
+        delays.clear()
+        exhausted = _FakeSession(
+            [response for _ in range(3) for response in (_FakeResponse(503), stalled_response())]
+        )
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadError, match="connection timed out or stalled"):
+                await download_verified_to_cas(
+                    CDN, cas, fallback_urls=[secondary], client=exhausted,
+                )
+        assert [url for url, _ in exhausted.calls] == [_pinned(u) for u in [CDN, secondary] * 3]
+        assert delays == [0.5, 1.0]
+        assert not list((cas.root / ".tmp").glob("*.part"))
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_continuously_readable_stream_still_has_a_file_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_public_dns(monkeypatch)
+
+        class TrickleContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                await asyncio.sleep(0.001)
+                return b"x"
+
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist.MAX_FILE_DOWNLOAD_TIMEOUT",
+            0.03,
+        )
+        cas = ArtifactCas(tmp_path / "cas")
+        response = _FakeResponse(200)
+        response.content = TrickleContent(b"")
+        session = _FakeSession([response])
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadError, match="connection timed out or stalled"):
+                await download_verified_to_cas(CDN, cas, client=session)
+        assert len(session.calls) == 1
+        assert not list((cas.root / ".tmp").glob("*.part"))
+
+    @pytest.mark.parametrize(
+        ("expected_size", "content_length", "seconds"),
+        [(1, None, 300), (50 << 20, None, 1280), (None, (50 << 20) + 1, 1281),
+         (None, 150 << 20, 1800), (None, None, 1800)],
+    )
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_file_deadline_uses_manifest_or_response_size(
+        self,
+        tmp_path: Path,
+        expected_size: int | None,
+        content_length: int | None,
+        seconds: int,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_public_dns(monkeypatch)
+        deadlines: list[asyncio.Timeout] = []
+        observed: list[float] = []
+        real_timeout_at = asyncio.timeout_at
+        loop = asyncio.get_running_loop()
+
+        def capture_deadline(when: float) -> asyncio.Timeout:
+            deadline = real_timeout_at(when)
+            deadlines.append(deadline)
+            return deadline
+
+        class DisconnectedContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                observed.append((deadlines[0].when() or 0) - loop.time())
+                raise ConnectionResetError
+
+        response = _FakeResponse(200)
+        response.content = DisconnectedContent(b"")
+        if content_length is not None:
+            response.headers["Content-Length"] = str(content_length)
+        cas = ArtifactCas(tmp_path / "cas")
+        with (
+            patch.object(asyncio, "timeout_at", side_effect=capture_deadline),
+            pytest.raises(DownloadError),
+        ):
+            await download_verified_to_cas(
+                CDN, cas, client=_FakeSession([response]),
+                expected_size=expected_size, max_retries=1,
+            )
+        assert observed == pytest.approx([seconds], abs=0.5)
+
+    @pytest.mark.parametrize("expires", [None, "stall", "total"])
+    async def test_modpack_archive_total_deadline_does_not_relax_stall_protection(
+        self, tmp_path: Path, expires: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_public_dns(monkeypatch)
+
+        class Chunks(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                await asyncio.sleep(0)
+                return next(chunks)
+
+        chunks = iter((b"pack", b"-bytes", b""))
+        body = b"pack-bytes"
+        response = _FakeResponse(200)
+        response.content = Chunks(b"")
+        destination = tmp_path / "archive.mrpack"
+        if expires == "stall":
+            monkeypatch.setattr(
+                "app.modules.versioning.infrastructure.download_allowlist._READ_TIMEOUT", 0,
+            )
+        elif expires == "total":
+            monkeypatch.setattr(
+                "app.modules.versioning.infrastructure.download_allowlist._download_budget",
+                lambda _size: 0,
+            )
+
+        async with aiohttp.ClientSession() as client:
+            with patch.object(client, "get", return_value=response) as get:
+                args = {
+                    "expected_size": len(body),
+                    "expected_sha1": _sha1(body),
+                    "expected_sha512": hashlib.sha512(body).hexdigest(),
+                    "max_bytes": len(body),
+                    "client": client,
+                }
+                if expires is None:
+                    await download_modrinth_archive(CDN, destination, **args)
+                    assert destination.read_bytes() == body
+                else:
+                    with pytest.raises(DownloadError, match="connection timed out or stalled"):
+                        await download_modrinth_archive(CDN, destination, **args)
+
+            if get.call_args is not None:
+                assert get.call_args.args[0] == _pinned(CDN)
+                assert get.call_args.kwargs["headers"] == {"Host": "cdn.modrinth.com"}
+                assert get.call_args.kwargs["server_hostname"] == "cdn.modrinth.com"
+                timeout = get.call_args.kwargs["timeout"]
+                assert timeout.connect == timeout.sock_connect == 15
+                assert timeout.sock_read == 30 and timeout.total is None
+            else:
+                # The zero total budget expires during DNS resolution, before
+                # any transport call is made.
+                assert expires == "total"
+
+    async def test_download_verified_bytes_variant(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_public_dns(monkeypatch)
         body = b"bytes"
         data, result = await download_verified_bytes(
             CDN, expected_sha256=_sha256(body), client=_FakeSession([_FakeResponse(200, body=body)])

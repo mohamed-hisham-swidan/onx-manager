@@ -96,6 +96,8 @@ class PluginCatalogProvider(ABC):
         loader: str | None = None,
         sort: str = "relevance",
         game_version: str | None = None,
+        category: str | None = None,
+        server_side: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> PluginSearchPage: ...

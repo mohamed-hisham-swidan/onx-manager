@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
+from sqlalchemy import update
+
+from app.api.errors import record_redacted_auth_audit
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, InvalidValueError
 from app.core.local_auth import default_bootstrap_access_mode
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import hash_api_key, hash_password
+from app.core.security import hash_password
 from app.modules.auth.domain.aggregate import AccessMode, Role, User
-from app.modules.auth.infrastructure.jwt import create_access_token, create_refresh_token
 from app.modules.auth.infrastructure.models import RefreshTokenModel
-from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLSystemStateRepository, SQLUserRepository
 from app.modules.shared.value_objects import EmailAddress, Permission, RoleId, UserId, Username
 
@@ -23,17 +24,18 @@ class BootstrapInstanceCommand(Command):
     password: str
     display_name: str | None = None
     access_mode: str | None = None
+    ip_address: str | None = None
+    user_agent: str | None = None
 
 
 class BootstrapInstanceHandler(CommandHandler[BootstrapInstanceCommand]):
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
-        self._perm_evaluator = PermissionEvaluator()
 
     async def handle(self, command: BootstrapInstanceCommand) -> CommandResult:
         if len(command.password) < 8:
             raise InvalidValueError(
-                "password", "too short", "Password must be at least 8 characters"
+                "password", "[redacted]", "Password must be at least 8 characters"
             )
 
         raw_username = (command.username or command.email or "").strip()
@@ -55,6 +57,8 @@ class BootstrapInstanceHandler(CommandHandler[BootstrapInstanceCommand]):
             raise InvalidValueError(
                 "access_mode", command.access_mode, "Access mode must be LOCAL or GLOBAL"
             )
+
+        now_utc = datetime.now(UTC)
 
         async with UnitOfWork(self._event_bus) as uow:
             sys_repo = SQLSystemStateRepository(uow.session)
@@ -94,35 +98,50 @@ class BootstrapInstanceHandler(CommandHandler[BootstrapInstanceCommand]):
             state.mark_initialized(access_mode=target_mode, password_configured=True)
             await sys_repo.save(state)
 
+            # Ensure no pre-existing legacy unscoped refresh token rows remain active.
+            await uow.session.execute(
+                update(RefreshTokenModel)
+                .where(
+                    RefreshTokenModel.session_id.is_(None),
+                    RefreshTokenModel.is_revoked.is_(False),
+                )
+                .values(is_revoked=True, revoked_at=now_utc, updated_at=now_utc)
+                .execution_options(synchronize_session=False)
+            )
+
             for event in user.collect_events():
                 uow.add_event(event)
 
-            user_perms = await self._perm_evaluator.get_effective_permissions(user)
-            scope = ",".join(str(p) for p in user_perms)
-            access_token = create_access_token(
-                user_id=str(user.user_id),
-                roles=[r.name for r in user.roles],
-                permissions=user_perms,
-                scope=scope,
+            await record_redacted_auth_audit(
+                uow.session,
+                action="setup.bootstrap",
+                actor_type="user",
+                actor_id=str(user.user_id),
+                resource_type="system",
+                resource_id="default",
+                outcome="success",
+                ip_address=command.ip_address,
+                user_agent=command.user_agent,
+                metadata={
+                    "username": user.username,
+                    "access_mode": target_mode.value,
+                    "password_configured": True,
+                },
             )
-            refresh_token = create_refresh_token()
-            rt_model = RefreshTokenModel(
-                user_id=str(user.user_id),
-                token_hash=hash_api_key(refresh_token),
-                expires_at=datetime.now(UTC) + timedelta(days=7),
-            )
-            uow.session.add(rt_model)
 
             await uow.commit()
 
         return CommandResult(
             success=True,
             data={
-                "message": "Instance bootstrapped successfully",
+                "success": True,
+                "message": "Instance bootstrapped successfully. Please sign in.",
+                "initialized": True,
                 "user_id": str(user.user_id),
-                "access_token": access_token,
-                "refresh_token": refresh_token,
-                "token_type": "bearer",
-                "expires_in": 900,
+                "username": user.username,
+                "display_name": user.display_name,
+                "access_mode": target_mode.value,
+                "password_configured": True,
+                "requires_login": True,
             },
         )

@@ -20,6 +20,16 @@ from app.modules.backup.infrastructure.models import (
 )
 from app.modules.shared.value_objects import BackupJobId, CronExpression, ServerId
 
+__all__ = ["SQLBackupRepository"]
+
+
+def __getattr__(name: str):
+    if name in {"BackupArtifactCleanupResult", "cleanup_unreferenced_backup_artifacts"}:
+        from app.modules.backup.application.services import orphan_artifact_cleanup
+
+        return getattr(orphan_artifact_cleanup, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 class SQLBackupRepository(BackupRepository):
     def __init__(self, session: AsyncSession) -> None:

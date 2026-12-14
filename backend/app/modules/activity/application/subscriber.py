@@ -124,7 +124,12 @@ class ActivityEventSubscriber(EventHandler):
         # Plugins / Mods
         if event_name == "PluginInstalledEvent":
             name = _resolve_plugin_label(event)
-            ver = getattr(event, "version", "")
+            ver = str(getattr(event, "version", "") or "").strip()
+            if ver.lower() in {"", "unknown", "0.0.0", "v0.0.0"}:
+                stem = _strip_addon_extension(getattr(event, "filename", "") or "")
+                match = re.search(r"[-_ ]v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)$", stem, re.I)
+                ver = match[1] if match and match[1] != "0.0.0" else ""
+            ver = re.sub(r"^[vV](?=\d)", "", ver)
             ver_suffix = f" (v{ver})" if ver else ""
             return f"Plugin/mod '{name}' installed{ver_suffix}", "plugin.installed"
         if event_name == "PluginEnabledEvent":
@@ -154,6 +159,8 @@ class ActivityEventSubscriber(EventHandler):
                 return f"{tier_label} backup creation started", "backup.started"
             if event_name == "BackupCompletedEvent":
                 bid = getattr(event, "backup_id", "")[:8]
+                if raw_tier == "tier_1":
+                    return f"Quick Snapshot completed (ID: {bid})", "backup.completed"
                 return f"{tier_label} backup completed (ID: {bid})", "backup.completed"
             if event_name == "BackupFailedEvent":
                 reason = getattr(event, "reason", "unknown")
@@ -192,19 +199,6 @@ class ActivityEventSubscriber(EventHandler):
                 f"Snapshot commit '{msg}' created on branch '{bname}'",
                 "versioning.commit_created",
             )
-        if event_name == "TestRunStartedEvent":
-            cid = getattr(event, "commit_id", "")[:8]
-            bots = getattr(event, "bot_count", 1)
-            return (
-                f"Isolated test run started ({bots} bots) for commit {cid}",
-                "versioning.test_started",
-            )
-        if event_name == "TestRunCompletedEvent":
-            passed = getattr(event, "passed", False)
-            if passed:
-                return "Isolated bot verification passed", "versioning.test_completed"
-            reason = getattr(event, "failure_reason", "verification failed")
-            return f"Isolated bot verification failed: {reason}", "versioning.test_completed"
         if event_name == "CommitPromotedEvent":
             cid = getattr(event, "commit_id", "")[:8]
             return f"Test commit {cid} promoted to production", "versioning.promoted"

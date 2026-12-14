@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,8 +19,8 @@ from app.core import resource_budget as rb_mod
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
-    BotRunInsufficientResourcesError,
     InsufficientHostResourcesError,
+    InsufficientResourcesError,
 )
 from app.core.persistence.db import database
 from app.core.process_utils import (
@@ -41,6 +42,7 @@ from app.modules.server.application.commands.start_server import (
 )
 from app.modules.server.domain.value_objects import LocationType, ServerDeployment
 from app.modules.server.infrastructure.models import ServerModel
+from app.modules.server.infrastructure.providers.base import ServerRuntimeStatus
 from app.modules.server.infrastructure.providers.docker import DockerProvider
 from app.modules.versioning.application.scheduling.admission import admit_branch_runtime
 from app.modules.versioning.infrastructure.branch_runtime_service import (
@@ -55,7 +57,33 @@ from app.modules.versioning.infrastructure.models import (
 from app.modules.versioning.infrastructure.port_allocator import HostPortSet
 from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from tests.conftest import _ORIGINAL_OS_KILL
-from tests.helpers import BACKEND_DIR, bearer_header, open_test_client
+from tests.helpers import BACKEND_DIR, open_test_client, seed_owner_header
+
+
+async def test_connectivity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.main import _probe_internet
+
+    monkeypatch.setenv("ONX_CONNECTIVITY_DISABLED", "1")
+    with patch("app.main.aiohttp.ClientSession") as session:
+        assert not await _probe_internet()
+        session.assert_not_called()
+
+    headers = await seed_owner_header("owner-1")
+    path = "/api/v1/system/connectivity"
+    async with open_test_client() as client:
+        with patch("app.main._probe_internet", side_effect=[True, False]) as probe:
+            first = (await client.get(path, headers=headers)).json()
+            assert first["online"] is True
+            assert first["latency_ms"] >= 0
+            assert datetime.fromisoformat(first["checked_at"]).tzinfo is not None
+            assert (await client.get(path, headers=headers)).json() == first
+            probe.assert_awaited_once()
+            refreshed = (await client.get(f"{path}?refresh=true", headers=headers)).json()
+            assert refreshed["online"] is False
+            assert refreshed["latency_ms"] is None
+            assert (await client.get(path, headers=headers)).json() == refreshed
+            assert probe.await_count == 2
+
 
 # ── ResourceBudgetService, admission, and Docker resource caps ──────────────
 
@@ -159,7 +187,7 @@ class TestHostBudgetAdmissionAndApi:
             )
             await session.commit()
 
-        headers = bearer_header("owner-1")
+        headers = await seed_owner_header("owner-1")
         async with open_test_client() as client:
             res = await client.get("/api/v1/monitoring/host-resources", headers=headers)
             assert res.status_code == 200
@@ -215,8 +243,16 @@ class TestHostBudgetAdmissionAndApi:
     @pytest.mark.usefixtures("host_10gb_local")
     async def test_create_start_and_branch_admission_enforce_budget(
         self,
-        tmp_path: Path,  # noqa: ARG002
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.port_allocator._observe_docker_published_bindings",
+            lambda *_args: set(),
+        )
+        monkeypatch.setattr(
+            DockerProvider, "status", AsyncMock(return_value=ServerRuntimeStatus.STOPPED)
+        )
         bus = EventBus()
         with pytest.raises(InsufficientHostResourcesError) as exc_info:
             await CreateServerHandler(bus).handle(
@@ -229,6 +265,8 @@ class TestHostBudgetAdmissionAndApi:
                 )
             )
         assert exc_info.value.code == "INSUFFICIENT_HOST_RESOURCES"
+        assert "needs 8.0 GB" in str(exc_info.value)
+        assert "Host Reserve in Settings" in str(exc_info.value)
 
         s1_dir, s2_dir = tmp_path / "servers" / "s1", tmp_path / "servers" / "s2"
         for d in (s1_dir, s2_dir):
@@ -296,6 +334,16 @@ class TestHostBudgetAdmissionAndApi:
         ):
             await StartServerHandler(bus).handle(StartServerCommand(server_id="s2"))
         assert start_exc.value.code == "INSUFFICIENT_HOST_RESOURCES"
+        assert start_exc.value.http_status == 409
+        assert "Not enough free memory" in str(start_exc.value)
+        async with database._session_factory() as session:
+            with pytest.raises(
+                InsufficientHostResourcesError, match="Not enough CPU capacity",
+            ) as cpu:
+                await ResourceBudgetService.check_admission(
+                    session, requested_ram_mb=1024, requested_cpu_cores=8,
+                )
+        assert "Lower the server’s CPU limit" in str(cpu.value)
 
         if Path("/").anchor == "/":
             with (
@@ -646,6 +694,83 @@ class TestHostBudgetAdmissionAndApi:
             assert rt_live is not None and rt_live.status == "running"
             assert rt_start is not None and rt_start.status == "starting"
 
+    async def test_reconciliation_promotes_live_starting_branch_after_boot_done(
+        self,
+    ) -> None:
+        started_at = datetime.now(UTC) - timedelta(minutes=10)
+        started_iso = started_at.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+        done_line = (
+            f"{(started_at + timedelta(seconds=30)).strftime('%Y-%m-%dT%H:%M:%S.000000000Z')} "
+            '[10:05:30] [Server thread/INFO]: Done (12.0s)! For help, type "help"'
+        )
+        async with database._session_factory() as session:
+            session.add(
+                ServerModel(
+                    id="srv-promote",
+                    name="Promote",
+                    server_type="paper",
+                    minecraft_version="1.21.1",
+                    memory_min_mb=2048,
+                    memory_max_mb=4096,
+                    status="stopped",
+                    mode="advanced",
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerCommitModel(
+                    id="c-promote",
+                    server_id="srv-promote",
+                    message="init",
+                    manifest_json={},
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerBranchModel(
+                    id="br-promote",
+                    server_id="srv-promote",
+                    name="b-promote",
+                    runtime_status="starting",
+                    active_runtime_id="rt-promote",
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-promote",
+                    server_id="srv-promote",
+                    commit_id="c-promote",
+                    branch_name="b-promote",
+                    container_id="cid-promote",
+                    status="starting",
+                    started_at=started_at,
+                )
+            )
+            await session.commit()
+
+        async def _promote_runner(args: list[str]) -> tuple[int, str]:
+            if args[:1] == ["inspect"] and any("{{.State.StartedAt}}" in a for a in args):
+                return 0, started_iso
+            if args[:1] == ["inspect"]:
+                return 0, "true|0|false"
+            if args[:1] == ["logs"]:
+                return 0, done_line
+            return 1, "unexpected"
+
+        async with database._session_factory() as session:
+            healed = await reconcile_stale_branch_runtimes(
+                session, docker_runner=_promote_runner
+            )
+            assert healed == ["rt-promote"]
+            await session.commit()
+
+        async with database._session_factory() as session:
+            rt = await session.get(ServerRuntimeModel, "rt-promote")
+            br = await session.get(ServerBranchModel, "br-promote")
+            assert rt is not None and rt.status == "running"
+            assert br is not None and br.runtime_status == "running"
+            assert br.active_runtime_id == "rt-promote"
+
     async def test_live_branch_runtime_still_enforces_ram_admission(
         self,
         tmp_path: Path,
@@ -796,27 +921,28 @@ async def test_docker_and_branch_providers_emit_memory_swap_and_cpus(tmp_path: P
 
 class TestResourcePreflightProbe:
     def test_scaling_and_headroom_checks(self) -> None:
-        assert ResourcePreflightProbe.calculate_required_resources(10, "vanilla") == (4096, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(20, "vanilla") == (4596, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(10, "forge") == (6144, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(100, "forge") == (10644, 3)
+        assert ResourcePreflightProbe.calculate_required_resources("vanilla") == (4096, 2)
+        assert ResourcePreflightProbe.calculate_required_resources("forge") == (6144, 2)
+        assert ResourcePreflightProbe.calculate_required_resources(
+            "vanilla", custom_floor_mb=2048, custom_floor_cores=1
+        ) == (2048, 1)
 
         # Sufficient headroom passes
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=8 * 1024**3)),
             patch("os.cpu_count", return_value=8),
         ):
-            res = ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+            res = ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
             assert res.passed is True and res.available_ram_mb == 8192
 
         # Insufficient RAM raises 422
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=2 * 1024**3)),
             patch("os.cpu_count", return_value=8),
-            pytest.raises(BotRunInsufficientResourcesError) as ram_exc,
+            pytest.raises(InsufficientResourcesError) as ram_exc,
         ):
-            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
-        assert ram_exc.value.code == "BOT_RUN_INSUFFICIENT_RESOURCES"
+            ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
+        assert ram_exc.value.code == "INSUFFICIENT_RESOURCES"
         assert ram_exc.value.http_status == 422
         assert ram_exc.value.details["available_ram_mb"] == 2048
 
@@ -824,9 +950,9 @@ class TestResourcePreflightProbe:
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=16 * 1024**3)),
             patch("os.cpu_count", return_value=1),
-            pytest.raises(BotRunInsufficientResourcesError) as cpu_exc,
+            pytest.raises(InsufficientResourcesError) as cpu_exc,
         ):
-            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+            ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
         assert cpu_exc.value.details["available_cores"] == 1
 
 

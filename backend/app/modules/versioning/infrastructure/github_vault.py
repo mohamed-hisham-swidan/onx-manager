@@ -1,4 +1,4 @@
-"""AES-256-GCM GitHub credential and webhook-secret vault (P5-1).
+"""AES-256-GCM GitHub credential and webhook-secret vault.
 
 Every value is encrypted with a fresh 256-bit DEK and a fresh 96-bit nonce.
 The DEK is wrapped by the active master KEK and stored with ``kek_version``.

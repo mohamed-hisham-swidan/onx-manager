@@ -16,6 +16,8 @@ from app.modules.server.domain.value_objects import (
 class ServerRuntimeStatus(Enum):
     RUNNING = "running"
     STOPPED = "stopped"
+    PAUSED = "paused"
+    EXITED_ERROR = "exited_error"
     ERROR = "error"
     UNKNOWN = "unknown"
 
@@ -53,6 +55,7 @@ class DeploymentResult:
     address: str
     port: int
     pid: int | None = None
+    start_time: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -74,7 +77,9 @@ class ServerProvider(ABC):
     ) -> DeploymentResult: ...
 
     @abstractmethod
-    async def stop(self, handle: ServerHandle, force: bool = False) -> None: ...
+    async def stop(self, handle: ServerHandle, force: bool = False) -> bool | None:
+        """Stop the runtime; return True only when a graceful save was proved."""
+        ...
 
     @abstractmethod
     async def status(self, handle: ServerHandle) -> ServerRuntimeStatus: ...
@@ -162,6 +167,10 @@ class ServerProvider(ABC):
 
     async def get_runtime_pid(self, handle: ServerHandle) -> int | None:
         return None
+
+    async def get_container_runtime_info(self, handle: ServerHandle) -> dict[str, Any]:
+        _ = handle
+        return {}
 
     async def get_address(self, handle: ServerHandle) -> str | None:
         _ = handle

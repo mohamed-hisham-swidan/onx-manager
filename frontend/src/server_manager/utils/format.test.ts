@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { formatBytes, formatDateTime, formatRelativeTime, parseServerDate } from "./format";
+import { notice } from "./notice";
 
 describe("formatBytes", () => {
   it("formats zero as 0 B", () => {
@@ -42,6 +43,53 @@ describe("formatRelativeTime", () => {
 
     const tenMinutesAgo = new Date(Date.now() - 10 * 60_000).toISOString();
     expect(formatRelativeTime(tenMinutesAgo)).toBe("10m ago");
+  });
+});
+
+describe("formatRelativeTime with frozen time", () => {
+  const frozenNow = new Date("2026-12-12T12:00:00Z");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(frozenNow);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("formats future dates as upcoming relative time", () => {
+    const in30Seconds = new Date(frozenNow.getTime() + 30_000).toISOString();
+    expect(formatRelativeTime(in30Seconds)).toBe("in less than a minute");
+
+    const in35Minutes = new Date(frozenNow.getTime() + 35 * 60_000).toISOString();
+    expect(formatRelativeTime(in35Minutes)).toBe("in 35m");
+
+    const in12Hours = new Date(frozenNow.getTime() + 12 * 3_600_000).toISOString();
+    expect(formatRelativeTime(in12Hours)).toBe("in 12h");
+
+    const in1Day = new Date(frozenNow.getTime() + 86_400_000).toISOString();
+    expect(formatRelativeTime(in1Day)).toBe("in 1d");
+
+    const in2Days = new Date(frozenNow.getTime() + 2 * 86_400_000).toISOString();
+    expect(formatRelativeTime(in2Days)).toBe("in 2d");
+  });
+
+  it("keeps past dates as elapsed relative time", () => {
+    const tenMinutesAgo = new Date(frozenNow.getTime() - 10 * 60_000).toISOString();
+    expect(formatRelativeTime(tenMinutesAgo)).toBe("10m ago");
+
+    const twoHoursAgo = new Date(frozenNow.getTime() - 2 * 3_600_000).toISOString();
+    expect(formatRelativeTime(twoHoursAgo)).toBe("2h ago");
+
+    const threeDaysAgo = new Date(frozenNow.getTime() - 3 * 86_400_000).toISOString();
+    expect(formatRelativeTime(threeDaysAgo)).toBe("3d ago");
+  });
+
+  it("never reports a future date as just now", () => {
+    const tomorrow = new Date(frozenNow.getTime() + 86_400_000).toISOString();
+    expect(formatRelativeTime(tomorrow)).not.toBe("just now");
+    expect(formatRelativeTime(tomorrow)).toBe("in 1d");
   });
 });
 
@@ -107,5 +155,31 @@ describe("parseServerDate", () => {
     const original = new Date("2026-10-03T11:00:00Z");
     const d = parseServerDate(original);
     expect(d).toBe(original);
+  });
+});
+
+describe("notice", () => {
+  it("preserves short human messages and trims them", () => {
+    expect(notice("Port registration failed")).toBe("Port registration failed");
+    expect(notice(new Error("Saved cleanly"))).toBe("Saved cleanly");
+    expect(notice("  padded message  ")).toBe("padded message");
+  });
+
+  it("falls back for empty or non-string input", () => {
+    expect(notice("")).toBe("Check the server and try again.");
+    expect(notice("   ")).toBe("Check the server and try again.");
+    expect(notice(null)).toBe("Check the server and try again.");
+    expect(notice(42)).toBe("Check the server and try again.");
+    expect(notice("", "Custom fallback.")).toBe("Custom fallback.");
+  });
+
+  it("falls back for diagnostic codes, class-name errors, multiline traces, and long text", () => {
+    expect(notice("PROVIDER_CODE_BROKEN happened", "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice(new Error("ServerStartedEvent blew up"), "Custom fallback.")).toBe(
+      "Custom fallback.",
+    );
+    expect(notice("line one\nline two", "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice("x".repeat(151), "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice("y".repeat(150))).toBe("y".repeat(150));
   });
 });

@@ -123,8 +123,8 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
 
         live_manifest = ManifestBuilder.build_manifest(
             server_dir=server_dir,
-            server_type=getattr(server, "server_type", "vanilla"),
-            minecraft_version=getattr(server, "minecraft_version", "1.21.1"),
+            server_type=getattr(server, "server_type", "") or "",
+            minecraft_version=getattr(server, "minecraft_version", "") or "",
         )
         live_tree = Tree.from_manifest(live_manifest)
 
@@ -139,10 +139,20 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
         git_context: Any,
         versioning_repo: VersioningRepository,
     ) -> dict[str, Any]:
-        # On native-Git servers, 'main' has no editable working tree; live disk
-        # is governed by Deploy/Refresh & Class-C exclusions, never auto-commit.
-        if source in ("", "server", "main"):
+        # On native-Git servers, live disk is governed by Deploy/Refresh &
+        # Class-C exclusions. A protected 'main' is never scanned; an
+        # unprotected 'main' worktree is scanned like any working branch.
+        if source in ("", "server"):
             return {"changes": [], "auto_commit": None}
+        if source == "main":
+            import inspect
+
+            _branch_result = versioning_repo.get_branch_by_name(query.server_id, "main")
+            main_branch = (
+                await _branch_result if inspect.isawaitable(_branch_result) else _branch_result
+            )
+            if main_branch is None or getattr(main_branch, "is_protected", True):
+                return {"changes": [], "auto_commit": None}
 
         from app.core.exceptions import ValidationError
 

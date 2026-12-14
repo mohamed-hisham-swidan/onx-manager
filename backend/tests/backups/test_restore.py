@@ -1030,3 +1030,714 @@ async def test_pre_restore_rollback_copy_off_loop_and_stopped_stale_external_id(
             RestoreBackupCommand(backup_id="bak-stale")
         )
     assert cmd_res.success is True and cmd_res.data["deferred"] is False
+
+
+# ---------------------------------------------------------------------------
+# Restore fault matrix
+# ---------------------------------------------------------------------------
+
+
+def _make_test_host_layout(base: Path) -> object:
+    from app.core.host_state import HostStateLayout
+
+    root = base / "host-state"
+    layout = HostStateLayout(
+        root=root,
+        server_meta=root / "server-meta",
+        class_c_vault=root / "class-c-vault",
+        quarantine=root / "quarantine",
+        lec=root / "lec",
+        cas=root / "cas",
+        repos=root / "repos",
+        locks=root / "locks",
+        journal=root / "journal",
+        data_templates=root / "data-templates",
+    )
+    for d in (
+        layout.root,
+        layout.server_meta,
+        layout.class_c_vault,
+        layout.quarantine,
+        layout.lec,
+        layout.cas,
+        layout.repos,
+        layout.locks,
+        layout.journal,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    return layout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory swap and markers required")
+class TestTwoTierRestoreFaultMatrix:
+    def _seed(self, server_dir: Path, sentinel: bytes) -> None:
+        (server_dir / "world").mkdir(parents=True, exist_ok=True)
+        (server_dir / "world" / "level.dat").write_bytes(sentinel)
+        (server_dir / "server.properties").write_text("motd=Seed\n", encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_fault_at_prepared_write_enospc_preserves_live_and_cleans_staging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.infrastructure.directory_swap import (
+            PHASE_PREPARED,
+            DirectorySwapJournal,
+        )
+
+        servers_root = tmp_path / "servers"
+        server_dir = servers_root / "srv-prep"
+        self._seed(server_dir, b"BACKUP-TARGET-SENTINEL")
+        snap = await create_tier1_snapshot(
+            server_id="srv-prep",
+            server_dir=server_dir,
+            snapshots_root=tmp_path / "snaps",
+            backup_id="b-prep",
+        )
+        live_sentinel = b"CURRENT-LIVE-SENTINEL-MUST-SURVIVE"
+        (server_dir / "world" / "level.dat").write_bytes(live_sentinel)
+
+        real_write = DirectorySwapJournal.write
+
+        def fail_on_prepared(self_j: DirectorySwapJournal, rec: object) -> None:
+            if rec.phase == PHASE_PREPARED:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(self_j, rec)
+
+        monkeypatch.setattr(DirectorySwapJournal, "write", fail_on_prepared)
+
+        with pytest.raises(TwoTierRestoreError, match="No space left on device"):
+            await restore_tier1_snapshot(
+                server_id="srv-prep",
+                server_dir=server_dir,
+                snapshot_dir=Path(snap.snapshot_dir),
+                backup_id="b-prep",
+            )
+
+        assert (server_dir / "world" / "level.dat").read_bytes() == live_sentinel
+        assert list(servers_root.glob(".onx-restore-stage-srv-prep-*")) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tier", ["tier_1", "tier_2"])
+    async def test_fault_at_swap_completed_real_exchange_enospc_preserves_old_live_and_recovers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str
+    ) -> None:
+        """Recover from ENOSPC after a real Linux RENAME_EXCHANGE swap."""
+        from app.modules.versioning.application.refresh_recovery import (
+            RefreshStartupReconciler,
+        )
+        from app.modules.versioning.infrastructure.directory_swap import (
+            PHASE_SWAP_COMPLETED,
+            ROLE_LIVE_PREIMAGE,
+            ROLE_STAGED_REPLACEMENT,
+            DirectorySwapJournal,
+            read_tree_identity_marker,
+            rename_exchange,
+        )
+
+        # Verify kernel/fs supports real RENAME_EXCHANGE on tmp_path
+        probe_a = tmp_path / "probe-a"
+        probe_b = tmp_path / "probe-b"
+        probe_a.mkdir()
+        probe_b.mkdir()
+        if not rename_exchange(probe_a, probe_b):
+            pytest.skip("Filesystem does not support real RENAME_EXCHANGE")
+
+        layout = _make_test_host_layout(tmp_path)
+        servers_root = tmp_path / "servers"
+        server_id = f"srv-p002-{tier.replace('_', '')}"
+        server_dir = servers_root / server_id
+        backup_sentinel = b"RESTORE-TARGET-BYTES-V1"
+        prior_live_sentinel = b"PRIOR-LIVE-WORLD-BYTES-DO-NOT-DELETE"
+        self._seed(server_dir, backup_sentinel)
+
+        journal_dir = layout.journal / server_id
+        if tier == "tier_1":
+            snap = await create_tier1_snapshot(
+                server_id=server_id,
+                server_dir=server_dir,
+                snapshots_root=tmp_path / "snaps",
+                backup_id="b-p002",
+            )
+            t2 = None
+            storage = None
+            kek = None
+        else:
+            snap = None
+            storage = LocalStorage(str(tmp_path / "backups"))
+            kek = MasterKek(kek_version=1, key_bytes=b"\x33" * 32)
+            t2 = await create_tier2_archive(
+                server_id=server_id,
+                server_dir=server_dir,
+                backup_id="b-p002",
+                storage=storage,
+                archive_format="tar.gz",
+                include_cas_jars=False,
+                kek=kek,
+            )
+
+        (server_dir / "world" / "level.dat").write_bytes(prior_live_sentinel)
+
+        real_write = DirectorySwapJournal.write
+        fault_active = True
+
+        def fail_on_swap_completed(self_j: DirectorySwapJournal, rec: object) -> None:
+            if fault_active and rec.phase == PHASE_SWAP_COMPLETED:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(self_j, rec)
+
+        monkeypatch.setattr(DirectorySwapJournal, "write", fail_on_swap_completed)
+
+        with pytest.raises(TwoTierRestoreError, match="No space left on device"):
+            if tier == "tier_1":
+                assert snap is not None
+                await restore_tier1_snapshot(
+                    server_id=server_id,
+                    server_dir=server_dir,
+                    snapshot_dir=Path(snap.snapshot_dir),
+                    backup_id="b-p002",
+                    journal_dir=journal_dir,
+                    exchange_supported=True,
+                )
+            else:
+                assert t2 is not None
+                await restore_tier2_archive(
+                    server_id=server_id,
+                    server_dir=server_dir,
+                    storage_path=t2.storage_path,
+                    backup_id="b-p002",
+                    storage=storage,
+                    expected_checksum=t2.checksum,
+                    kek=kek,
+                    journal_dir=journal_dir,
+                    exchange_supported=True,
+                )
+
+        # Exchange happened: live now has the backup target, AND the old live
+        # tree at staging MUST NOT have been deleted by the exception handler!
+        assert (server_dir / "world" / "level.dat").read_bytes() == backup_sentinel
+        live_marker = read_tree_identity_marker(server_dir)
+        assert live_marker is not None and live_marker.role == ROLE_STAGED_REPLACEMENT
+
+        staged_dirs = list(servers_root.glob(f".onx-restore-stage-{server_id}-*"))
+        assert len(staged_dirs) == 1, "Previous live tree was deleted after exchange!"
+        old_live_at_staging = staged_dirs[0]
+        assert (old_live_at_staging / "world" / "level.dat").read_bytes() == prior_live_sentinel
+        old_marker = read_tree_identity_marker(old_live_at_staging)
+        assert old_marker is not None and old_marker.role == ROLE_LIVE_PREIMAGE
+
+        # Clear ENOSPC fault and run startup recovery TWICE (must be idempotent)
+        fault_active = False
+        reconciler = RefreshStartupReconciler(layout, servers_data_dir=servers_root)
+        first = await reconciler.reconcile()
+        assert server_id in first.recovered_swaps
+        assert first.fenced_servers == ()
+        assert first.errors == ()
+
+        second = await reconciler.reconcile()
+        assert second.recovered_swaps == ()
+        assert second.fenced_servers == ()
+        assert second.errors == ()
+
+        journal_record = DirectorySwapJournal(journal_dir / "restore-b-p002.json").read()
+        assert journal_record is not None
+        assert journal_record.phase == PHASE_SWAP_COMPLETED
+        assert journal_record.used_exchange is True
+        assert (server_dir / "world" / "level.dat").read_bytes() == backup_sentinel
+        assert (old_live_at_staging / "world" / "level.dat").read_bytes() == prior_live_sentinel
+
+    @pytest.mark.asyncio
+    async def test_fault_at_swap_completed_forced_fallback_preserves_prev_and_recovers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.application.refresh_recovery import (
+            RefreshStartupReconciler,
+        )
+        from app.modules.versioning.infrastructure.directory_swap import (
+            PHASE_SWAP_COMPLETED,
+            DirectorySwapJournal,
+        )
+
+        layout = _make_test_host_layout(tmp_path)
+        servers_root = tmp_path / "servers"
+        server_id = "srv-fb-comp"
+        server_dir = servers_root / server_id
+        backup_sentinel = b"FALLBACK-TARGET-V1"
+        prior_sentinel = b"FALLBACK-PRIOR-LIVE-BYTES"
+        self._seed(server_dir, backup_sentinel)
+
+        snap = await create_tier1_snapshot(
+            server_id=server_id,
+            server_dir=server_dir,
+            snapshots_root=tmp_path / "snaps",
+            backup_id="b-fb",
+        )
+        (server_dir / "world" / "level.dat").write_bytes(prior_sentinel)
+
+        real_write = DirectorySwapJournal.write
+        fault_active = True
+
+        def fail_on_completed(self_j: DirectorySwapJournal, rec: object) -> None:
+            if fault_active and rec.phase == PHASE_SWAP_COMPLETED:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(self_j, rec)
+
+        monkeypatch.setattr(DirectorySwapJournal, "write", fail_on_completed)
+
+        # Write journal into legacy sibling .onx-restore-journals to also prove
+        # startup recovery discovers legacy restore journals!
+        with pytest.raises(TwoTierRestoreError, match="No space left on device"):
+            await restore_tier1_snapshot(
+                server_id=server_id,
+                server_dir=server_dir,
+                snapshot_dir=Path(snap.snapshot_dir),
+                backup_id="b-fb",
+                exchange_supported=False,
+            )
+
+        prev_dir = servers_root / f"{server_id}.prev"
+        assert prev_dir.is_dir()
+        assert (prev_dir / "world" / "level.dat").read_bytes() == prior_sentinel
+        assert (server_dir / "world" / "level.dat").read_bytes() == backup_sentinel
+
+        fault_active = False
+        reconciler = RefreshStartupReconciler(layout, servers_data_dir=servers_root)
+        first = await reconciler.reconcile()
+        assert server_id in first.recovered_swaps
+        assert first.fenced_servers == ()
+        second = await reconciler.reconcile()
+        assert second.recovered_swaps == ()
+        assert second.fenced_servers == ()
+        assert (prev_dir / "world" / "level.dat").read_bytes() == prior_sentinel
+
+    @pytest.mark.asyncio
+    async def test_post_commit_retention_failure_keeps_earlier_copies_and_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.backup.application import two_tier_restore as ttr_mod
+
+        servers_root = tmp_path / "servers"
+        server_id = "srv-retain"
+        server_dir = servers_root / server_id
+        self._seed(server_dir, b"TARGET-BYTES")
+        snap = await create_tier1_snapshot(
+            server_id=server_id,
+            server_dir=server_dir,
+            snapshots_root=tmp_path / "snaps",
+            backup_id="b-ret",
+        )
+        (server_dir / "world" / "level.dat").write_bytes(b"LIVE-BEFORE-RESTORE")
+
+        older_copy = servers_root / f".onx-pre-restore-{server_id}-20260101T000000Z-aaaaaa"
+        (older_copy / "world").mkdir(parents=True)
+        (older_copy / "world" / "level.dat").write_bytes(b"OLDER-RETAINED")
+
+        real_replace = os.replace
+
+        def fail_retention_rename(src: object, dst: object) -> None:
+            if ".onx-pre-restore-" in str(dst):
+                raise OSError(errno.EIO, "Simulated retention rename failure")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(ttr_mod.os, "replace", fail_retention_rename)
+
+        res = await restore_tier1_snapshot(
+            server_id=server_id,
+            server_dir=server_dir,
+            snapshot_dir=Path(snap.snapshot_dir),
+            backup_id="b-ret",
+        )
+        assert res.tier == "tier_1"
+        assert (server_dir / "world" / "level.dat").read_bytes() == b"TARGET-BYTES"
+        # Earlier retained copy MUST NOT have been pruned when retention rename failed
+        assert (older_copy / "world" / "level.dat").read_bytes() == b"OLDER-RETAINED"
+
+    @pytest.mark.asyncio
+    async def test_legacy_restore_failed_reversal_preserves_originals_and_unhandled_pending_kept(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Failed reversal in legacy restore must NOT delete temp_dir/prev
+        server_dir = tmp_path / "srv-legacy"
+        _write(server_dir, "world/level.dat", "orig-world-bytes")
+        _write(server_dir, "world_nether/DIM1.dat", "orig-nether-bytes")
+
+        src = tmp_path / "src"
+        _write(src, "world/level.dat", "new-world")
+        _write(src, "world_nether/DIM1.dat", "new-nether")
+
+        encryption = BackupEncryption()
+        encrypted = encryption.encrypt(_make_archive(str(src), ["world", "world_nether"]))
+        storage = _FakeStorage()
+        await storage.write("legacy-rb.tar.gz.enc", encrypted)
+        await _seed_job(
+            "res-leg-rb",
+            "srv-legacy",
+            "legacy-rb.tar.gz.enc",
+            len(encrypted),
+            encryption.checksum(encrypted),
+        )
+
+        real_replace_dir = restore_module._atomic_replace_dir
+        call_count = 0
+
+        def flaky_dir(s: str, d: str, bdir: str | None = None) -> str | None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_replace_dir(s, d, bdir)
+
+        with (
+            patch.object(restore_module, "_atomic_replace_dir", side_effect=flaky_dir),
+            patch.object(restore_module, "_rollback_applied", return_value=False),
+            pytest.raises(InsufficientStorageError),
+        ):
+            await perform_safe_restore(
+                BackupJobId("res-leg-rb"),
+                str(server_dir),
+                storage=storage,
+                encryption=encryption,
+            )
+
+        preserved = list(tmp_path.glob("onx-restore-*"))
+        assert len(preserved) == 1, "temp_dir with unrecovered originals was wiped!"
+        assert any((preserved[0] / "prev").iterdir())
+
+        # 2. Unhandled non-RestoreError in consume_pending_restore must NOT clear pending row
+        await _seed_job("res-unhandled", "srv-unhandled", "any.tar.gz.enc", 10, "abc")
+        async with database.session_factory() as session:
+            await SQLBackupRepository(session).upsert_pending_restore(
+                ServerId("srv-unhandled"), BackupJobId("res-unhandled"), datetime.now(UTC)
+            )
+            await session.commit()
+
+        with (
+            patch.object(
+                restore_module,
+                "dispatch_two_tier_restore",
+                side_effect=InsufficientStorageError(details={"reason": "disk full"}),
+            ),
+            pytest.raises(InsufficientStorageError),
+        ):
+            await consume_pending_restore("srv-unhandled", str(server_dir))
+
+        assert await _pending("srv-unhandled") is not None
+
+
+# --- Tier-2 bucket validation, archive caps, and streaming I/O ---
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only archive restore tests")
+class TestTier2BucketValidation:
+    def _build(
+        self, tmp_path: Path, bucket_files: dict[str, dict[str, bytes]]
+    ) -> tuple[Path, Path, Path]:
+        server_dir = tmp_path / "srv"
+        server_dir.mkdir(parents=True, exist_ok=True)
+        triad_root = tmp_path / "triad"
+        staging_tree = tmp_path / "staging-tree"
+        staging_tree.mkdir(parents=True, exist_ok=True)
+        for bucket, files in bucket_files.items():
+            for rel, data in files.items():
+                path = triad_root / bucket / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        return server_dir, triad_root, staging_tree
+
+    def test_legal_triad_buckets_restore(self, tmp_path: Path) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path,
+            {
+                "class_e": {"world/level.dat": b"world-bytes"},
+                "class_c": {"whitelist.json": b'["alice"]'},
+                "class_b": {"server.properties": b"motd=restored\n"},
+                "lockfile": {"onx-jars.lock.json": b'{"files": []}'},
+            },
+        )
+        restored = _build_staged_live_tree(
+            server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+        )
+        assert restored == 4
+        assert (staging_tree / "world" / "level.dat").read_bytes() == b"world-bytes"
+        assert (staging_tree / "whitelist.json").read_bytes() == b'["alice"]'
+        assert (staging_tree / "server.properties").read_bytes() == b"motd=restored\n"
+        assert (staging_tree / "onx-jars.lock.json").is_file()
+
+    @pytest.mark.parametrize(
+        ("bucket", "rel"),
+        [
+            ("class_e", "ops.json"),
+            ("class_e", "whitelist.json"),
+            ("class_b", "whitelist.json"),
+            ("class_e", "mods/evil.jar"),
+            ("class_b", "config/evil.jar"),
+            ("lockfile", "server.properties"),
+        ],
+    )
+    def test_swapped_or_forbidden_buckets_rejected(
+        self, tmp_path: Path, bucket: str, rel: str
+    ) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path, {bucket: {rel: b"payload"}}
+        )
+        with pytest.raises(TwoTierRestoreError, match="Unexpected path"):
+            _build_staged_live_tree(
+                server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+            )
+
+    def test_onx_manager_dir_in_bucket_rejected(self, tmp_path: Path) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path, {"class_e": {".onx-manager/server.json": b"{}"}}
+        )
+        with pytest.raises(TwoTierRestoreError):
+            _build_staged_live_tree(
+                server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+            )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only archive restore tests")
+class TestTier2ArchiveCaps:
+    def _tar_bytes(self, members: list[tuple[str, bytes]], *, gzip_mode: bool) -> bytes:
+        buf = io.BytesIO()
+        mode = "w:gz" if gzip_mode else "w"
+        with tarfile.open(fileobj=buf, mode=mode) as tar:
+            for name, data in members:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    def test_plain_tar_byte_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "big.tar"
+        tar_file.write_bytes(self._tar_bytes([("world/level.dat", b"x" * 5000)], gzip_mode=False))
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 100)
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=False)
+
+    def test_gzip_decompressed_byte_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "bomb.tar.gz"
+        tar_file.write_bytes(
+            self._tar_bytes([("world/level.dat", b"\x00" * 100_000)], gzip_mode=True)
+        )
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 1000)
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=True)
+
+    def test_member_count_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "many.tar.gz"
+        tar_file.write_bytes(
+            self._tar_bytes(
+                [("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")], gzip_mode=True
+            )
+        )
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_MEMBERS", 2)
+        with pytest.raises(TwoTierRestoreError, match="member count limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=True)
+        assert not (extract_dir / "c.txt").exists()
+
+    def test_free_space_budget_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "roomy.tar"
+        tar_file.write_bytes(self._tar_bytes([("world/level.dat", b"x" * 5000)], gzip_mode=False))
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(
+            tt_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(free=100)
+        )
+        with pytest.raises(TwoTierRestoreError, match="byte or disk space limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=False)
+
+    def test_zstd_decompressed_byte_cap_and_ok(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil as _shutil
+        import subprocess
+
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        zstd_bin = _shutil.which("zstd")
+        if not zstd_bin:
+            pytest.skip("zstd binary unavailable")
+        raw_tar = self._tar_bytes([("world/level.dat", b"y" * 50_000)], gzip_mode=False)
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-c"], input=raw_tar, capture_output=True, check=True
+        )
+        zst_file = tmp_path / "bomb.tar.zst"
+        zst_file.write_bytes(proc.stdout)
+
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 1000)
+        out = tmp_path / "out.tar"
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte"):
+            tt_mod._decompress_zst_to_tar(zst_file, out)
+
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 64 * 1024**3)
+        ok_out = tmp_path / "ok.tar"
+        tt_mod._decompress_zst_to_tar(zst_file, ok_out)
+        assert ok_out.read_bytes() == raw_tar
+
+    def test_zstandard_decompressor_uses_128mib_window_size(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+        import types
+
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        seen: list[int] = []
+
+        class _FakeDecompressor:
+            def __init__(self, *, max_window_size: int) -> None:
+                seen.append(max_window_size)
+
+            def stream_reader(self, _src: object) -> io.BytesIO:
+                return io.BytesIO(b"decompressed-tar-bytes")
+
+        fake_mod = types.ModuleType("zstandard")
+        fake_mod.ZstdDecompressor = _FakeDecompressor  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "zstandard", fake_mod)
+
+        zst_file = tmp_path / "sample.tar.zst"
+        zst_file.write_bytes(b"fake-zst")
+        out = tmp_path / "sample.tar"
+        tt_mod._decompress_zst_to_tar(zst_file, out)
+
+        assert seen == [128 * 1024 * 1024]
+        assert out.read_bytes() == b"decompressed-tar-bytes"
+
+
+class _StreamingFakeStorage(StorageBackend):
+    def __init__(self) -> None:
+        self._store: dict[str, bytes] = {}
+        self.write_chunk_sizes: list[int] = []
+        self.read_chunk_sizes: list[int] = []
+        self.write_calls = 0
+        self.read_calls = 0
+
+    async def write(self, path: str, data: bytes) -> StorageResult:
+        self.write_calls += 1
+        self._store[path] = data
+        import hashlib
+
+        return StorageResult(
+            path=path, size_bytes=len(data), checksum=hashlib.sha256(data).hexdigest()
+        )
+
+    async def stream_write(self, path: str, chunks) -> StorageResult:
+        import hashlib
+
+        digest = hashlib.sha256()
+        buf = bytearray()
+        async for chunk in chunks:
+            self.write_chunk_sizes.append(len(chunk))
+            digest.update(chunk)
+            buf.extend(chunk)
+        self._store[path] = bytes(buf)
+        return StorageResult(
+            path=path, size_bytes=len(buf), checksum=digest.hexdigest()
+        )
+
+    async def stream_read(self, path: str, chunk_size: int = 65536):
+        data = self._store[path]
+        for start in range(0, len(data), chunk_size):
+            chunk = data[start : start + chunk_size]
+            self.read_chunk_sizes.append(len(chunk))
+            yield chunk
+
+    async def read(self, path: str) -> bytes:
+        self.read_calls += 1
+        return self._store.get(path, b"")
+
+    async def delete(self, path: str) -> bool:
+        return self._store.pop(path, None) is not None
+
+    async def exists(self, path: str) -> bool:
+        return path in self._store
+
+    async def list_files(self, prefix: str) -> list:
+        del prefix
+        return []
+
+    async def info(self, path: str):
+        del path
+        return None
+
+    async def copy(self, source: str, destination: str) -> StorageResult:
+        return await self.write(destination, await self.read(source))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only tier-2 streaming tests")
+class TestTier2StreamingIo:
+    async def test_create_and_restore_stream_in_64k_chunks(self, tmp_path: Path) -> None:
+        import hashlib
+
+        server_dir = tmp_path / "srv-stream"
+        (server_dir / "world").mkdir(parents=True)
+        import random
+
+        big = random.Random(1234).randbytes(300_000)  # incompressible, forces chunks
+        (server_dir / "world" / "big.dat").write_bytes(big)
+        (server_dir / "world" / "level.dat").write_bytes(b"stream-world")
+        (server_dir / "server.properties").write_text("motd=Stream\n", encoding="utf-8")
+        (server_dir / "whitelist.json").write_text('["stream"]', encoding="utf-8")
+
+        storage = _StreamingFakeStorage()
+        kek = MasterKek(kek_version=1, key_bytes=b"\x55" * 32)
+        result = await create_tier2_archive(
+            server_id="srv-stream",
+            server_dir=server_dir,
+            backup_id="t2-stream",
+            storage=storage,
+            archive_format="tar.gz",
+            include_cas_jars=False,
+            kek=kek,
+        )
+
+        stored = storage._store[result.storage_path]
+        assert result.size_bytes == len(stored)
+        assert result.checksum == hashlib.sha256(stored).hexdigest()
+        assert storage.write_calls == 0
+        assert storage.write_chunk_sizes
+        assert all(size <= 65536 for size in storage.write_chunk_sizes)
+        assert len(storage.write_chunk_sizes) > 1
+
+        (server_dir / "world" / "big.dat").write_bytes(b"mutated")
+        (server_dir / "world" / "level.dat").write_bytes(b"mutated")
+
+        restored = await restore_tier2_archive(
+            server_id="srv-stream",
+            server_dir=server_dir,
+            storage_path=result.storage_path,
+            backup_id="t2-stream",
+            storage=storage,
+            expected_checksum=result.checksum,
+            kek=kek,
+            cas=ArtifactCas(tmp_path / "cas-stream"),
+        )
+
+        assert restored.tier == "tier_2"
+        assert storage.read_calls == 0
+        assert storage.read_chunk_sizes
+        assert all(size <= 65536 for size in storage.read_chunk_sizes)
+        assert len(storage.read_chunk_sizes) > 1
+        assert (server_dir / "world" / "big.dat").read_bytes() == big
+        assert (server_dir / "world" / "level.dat").read_bytes() == b"stream-world"

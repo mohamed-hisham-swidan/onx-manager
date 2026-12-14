@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { formatDateTime } from "@/server_manager/utils/format";
 import type { BackupResponse, ScheduleResponse } from "@/types";
 
@@ -49,8 +49,8 @@ export function getScopeMeta(scope: string): ScopeMeta {
   return (
     SCOPE_MAP.get(scope) ?? {
       value: scope,
-      label: scope.charAt(0).toUpperCase() + scope.slice(1),
-      shortLabel: scope.charAt(0).toUpperCase() + scope.slice(1),
+      label: "Custom selection",
+      shortLabel: "Custom",
     }
   );
 }
@@ -98,7 +98,7 @@ export function getStatusMeta(status: string): StatusMeta {
     return STATUS_META[normalized];
   }
   return {
-    label: status.charAt(0).toUpperCase() + status.slice(1).replace(/_/g, " "),
+    label: "Unknown",
     badgeClass: "bg-surface-elevated text-text-secondary border border-border-subtle",
     pulse: false,
   };
@@ -134,20 +134,6 @@ export function formatShortDateTime(dateStr: string | null | undefined): string 
   }).format(d);
 }
 
-export interface SchedulePreset {
-  id: string;
-  label: string;
-  cron: string;
-}
-
-export const SCHEDULE_PRESETS: SchedulePreset[] = [
-  { id: "6h", label: "Every 6 hours", cron: "0 */6 * * *" },
-  { id: "daily_3am", label: "Daily at 3:00 AM", cron: "0 3 * * *" },
-  { id: "daily_midnight", label: "Daily at Midnight", cron: "0 0 * * *" },
-  { id: "weekly_sun", label: "Weekly (Sunday 3:00 AM)", cron: "0 3 * * 0" },
-  { id: "custom", label: "Custom Cron...", cron: "" },
-];
-
 export type ScheduleFrequency = "hourly" | "daily" | "weekly" | "monthly";
 
 export interface VisualCronSchedule {
@@ -173,6 +159,27 @@ export const WEEKDAY_LABELS = [
   "Fri",
   "Sat",
 ] as const;
+
+/** Canonical unambiguous 3-letter cron weekday names (aligned with APScheduler 3.x). */
+export const WEEKDAY_CRON_NAMES = [
+  "sun",
+  "mon",
+  "tue",
+  "wed",
+  "thu",
+  "fri",
+  "sat",
+] as const;
+
+const WEEKDAY_NAME_TO_INDEX: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
 
 export const HOURLY_INTERVALS = [1, 2, 3, 4, 6, 8, 12] as const;
 export const SCHEDULE_MINUTE_OPTIONS = [0, 15, 30, 45] as const;
@@ -202,7 +209,13 @@ function parseWeekdays(field: string): number[] | null {
   if (!field || field === "*" || field === "?") return null;
   const days: number[] = [];
   for (const part of field.split(",")) {
-    const parsed = parseCronNumber(part, 0, 7);
+    const lower = part.trim().toLowerCase();
+    if (lower in WEEKDAY_NAME_TO_INDEX) {
+      const day = WEEKDAY_NAME_TO_INDEX[lower];
+      if (!days.includes(day)) days.push(day);
+      continue;
+    }
+    const parsed = parseCronNumber(lower, 0, 7);
     if (parsed === null) return null;
     const day = parsed === 7 ? 0 : parsed;
     if (!days.includes(day)) days.push(day);
@@ -300,7 +313,9 @@ export function buildCronExpression(schedule: VisualCronSchedule): string {
       const days = Array.from(new Set(schedule.days.length > 0 ? schedule.days : [0]))
         .filter((day) => day >= 0 && day <= 6)
         .sort((a, b) => a - b);
-      const dayField = (days.length > 0 ? days : [0]).join(",");
+      const dayField = (days.length > 0 ? days : [0])
+        .map((day) => WEEKDAY_CRON_NAMES[day] ?? "sun")
+        .join(",");
       return `${minute} ${hour} * * ${dayField}`;
     }
     case "monthly": {
@@ -340,9 +355,38 @@ function isValidCronField(field: string, min: number, max: number): boolean {
   });
 }
 
+function parseDowAtom(atom: string): number | null {
+  const lower = atom.trim().toLowerCase();
+  if (lower in WEEKDAY_NAME_TO_INDEX) {
+    return WEEKDAY_NAME_TO_INDEX[lower];
+  }
+  return parseCronNumber(lower, 0, 7);
+}
+
+function isValidDowField(field: string): boolean {
+  if (!field) return false;
+  return field.split(",").every((part) => {
+    const segments = part.split("/");
+    if (segments.length > 2) return false;
+    const [rangePart, stepPart] = segments;
+    if (stepPart !== undefined) {
+      const step = parseCronNumber(stepPart, 1, 7);
+      if (step === null) return false;
+    }
+    if (rangePart === "*") return true;
+    if (rangePart.includes("-")) {
+      const rangeSegments = rangePart.split("-");
+      if (rangeSegments.length !== 2) return false;
+      const start = parseDowAtom(rangeSegments[0]);
+      const end = parseDowAtom(rangeSegments[1]);
+      return start !== null && end !== null;
+    }
+    return parseDowAtom(rangePart) !== null;
+  });
+}
+
 /**
- * Validates basic numeric 5-field cron syntax. This intentionally accepts
- * expressions the visual builder cannot represent (ranges, steps, etc.).
+ * Validates basic 5-field cron syntax (including canonical 3-letter weekday names).
  */
 export function isValidCronExpression(expr: string): boolean {
   const parts = expr.trim().split(/\s+/);
@@ -353,7 +397,7 @@ export function isValidCronExpression(expr: string): boolean {
     isValidCronField(hour, 0, 23) &&
     isValidCronField(dom, 1, 31) &&
     isValidCronField(month, 1, 12) &&
-    isValidCronField(dow, 0, 7)
+    isValidDowField(dow)
   );
 }
 
@@ -397,8 +441,17 @@ export function formatCronPreview(expr: string): string | null {
   return `Runs ${description.charAt(0).toLowerCase()}${description.slice(1)}`;
 }
 
+export function isForbiddenError(err: unknown): boolean {
+  if (err instanceof ApiError && err.status === 403) return true;
+  return err instanceof Error && /\b403\b|forbidden|permission/i.test(err.message);
+}
+
 export function isBackupSchedule(schedule: ScheduleResponse): boolean {
   return schedule.task_name === "run_backup_task" || schedule.task_name === "backup";
+}
+
+export function isActiveBackupSchedule(schedule: ScheduleResponse): boolean {
+  return schedule.enabled && isBackupSchedule(schedule);
 }
 
 export function useBackupPermissions(serverId?: string) {
@@ -419,5 +472,6 @@ export function useBackupPermissions(serverId?: string) {
     canRestore: fallback || auth.canBackups(serverId),
     canDelete: fallback || auth.canBackups(serverId),
     canManageSchedules: fallback || auth.canBackups(serverId),
+    canManageForServer: (targetServerId?: string) => fallback || auth.canBackups(targetServerId),
   };
 }

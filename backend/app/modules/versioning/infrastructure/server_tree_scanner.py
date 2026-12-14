@@ -1,7 +1,4 @@
-"""Server tree scanner for deterministic, allow-list-driven filesystem inventories.
-
-P2-1 Core Substrate — B4c
-"""
+"""Server tree scanner for deterministic, allow-list-driven filesystem inventories."""
 
 from __future__ import annotations
 
@@ -76,12 +73,24 @@ class _TruncationLimitReachedError(Exception):
     """Internal sentinel indicating max_files or max_total_bytes limit was hit."""
 
 
+def _is_pruned_dir(name: str, current_relpath: str, *, prune_worlds: bool = False) -> bool:
+    if name in PRUNED_DIR_NAMES:
+        return True
+    if not prune_worlds:
+        return False
+    lower = name.lower()
+    if lower in ("dim-1", "dim1"):
+        return True
+    return not current_relpath and lower.startswith("world")
+
+
 def scan_server_tree(
     root: str | Path,
     *,
     max_files: int = 200_000,
     max_total_bytes: int = 20 * 1024**3,
     dynamic_class_c: Set[str] = frozenset(),
+    prune_worlds: bool = False,
 ) -> ScanReport:
     """Scan a server tree deterministically according to allow-list classification rules."""
     root_str = str(root)
@@ -138,7 +147,7 @@ def scan_server_tree(
                 raise ValueError(f"Cannot stat entry {rel_path}: {e}") from e
 
             if is_dir:
-                if entry.name in PRUNED_DIR_NAMES:
+                if _is_pruned_dir(entry.name, current_relpath, prune_worlds=prune_worlds):
                     skipped_dirs.append(rel_path)
                 else:
                     _walk(entry.path, rel_path)

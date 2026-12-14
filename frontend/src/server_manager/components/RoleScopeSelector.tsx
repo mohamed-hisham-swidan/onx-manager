@@ -110,7 +110,7 @@ export function RoleScopeSelector({
                 aria-checked={selected}
                 disabled={disabled}
                 onClick={() => onRoleChange(opt.value)}
-                className={`text-left rounded-lg border p-2.5 sm:p-3 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                className={`text-left rounded-lg border p-4 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                   selected
                     ? "border-accent-primary bg-accent-primary/10"
                     : "border-border-subtle bg-surface-muted hover:border-border-hover"
@@ -141,7 +141,7 @@ export function RoleScopeSelector({
         </div>
       ) : (
         <>
-          <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5 sm:p-3 space-y-2">
+          <div className="rounded-lg border border-border-subtle bg-surface-muted p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
                 Server Access
@@ -181,7 +181,7 @@ export function RoleScopeSelector({
             </label>
 
             {!allServersAccess && (
-              <div className="max-h-40 overflow-y-auto overscroll-contain space-y-1.5 pt-1">
+              <div className="space-y-1.5 pt-1">
                 {isLoadingServers ? (
                   <p className="text-xs text-text-muted">Loading servers...</p>
                 ) : serversError ? (
@@ -223,7 +223,7 @@ export function RoleScopeSelector({
             )}
           </div>
 
-          <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5 sm:p-3 space-y-2">
+          <div className="rounded-lg border border-border-subtle bg-surface-muted p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
                 {role === "viewer" ? "Read-Only Capabilities" : "Server Capabilities"}

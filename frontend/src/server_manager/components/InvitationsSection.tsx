@@ -1,17 +1,16 @@
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { createAuthenticatedApi } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
-import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
-import { Banner } from "@/components/ui/Banner";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ErrorState, Skeleton } from "@/components/ui/States";
 import { toast } from "@/stores/toastStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 import { ROLE_LABELS, useAuthPermissions } from "@/hooks/useAuthPermissions";
-import { RoleScopeSelector } from "@/server_manager/components/RoleScopeSelector";
-import type { CanonicalRole, InvitationItem, CreateInviteRequest } from "@/types";
+import { invalidateInviteCaches } from "@/server_manager/components/users/accountAccessUtils";
+import type { InvitationItem } from "@/types";
 import type { ServerResponse } from "@/server_manager/types";
 
 function formatInviteRoleLabel(inv: InvitationItem): string {
@@ -27,21 +26,10 @@ function formatInviteRoleLabel(inv: InvitationItem): string {
 export function InvitationsSection() {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const auth = useAuthPermissions();
 
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [createdInvite, setCreatedInvite] = useState<{ token: string; link: string } | null>(null);
-  const [copiedField, setCopiedField] = useState<"link" | "token" | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<{ id: string; prefix: string } | null>(null);
-
-  // Form State — safely defaults to lowest-privilege 'viewer'
-  const [email, setEmail] = useState("");
-  const [role, setRole] = useState<CanonicalRole>("viewer");
-  const [allServersAccess, setAllServersAccess] = useState(false);
-  const [serverIds, setServerIds] = useState<string[]>([]);
-  const [deniedPermissions, setDeniedPermissions] = useState<string[]>([]);
-  const [expiresInHours, setExpiresInHours] = useState(48);
-  const [formError, setFormError] = useState<string | null>(null);
 
   const canManageInvites = auth.canManageUsers;
 
@@ -52,11 +40,7 @@ export function InvitationsSection() {
   });
 
   const hasListServers = typeof api.listServers === "function";
-  const {
-    data: servers = [],
-    isLoading: isLoadingServers,
-    isError: serversError,
-  } = useQuery({
+  const { data: servers = [] } = useQuery({
     queryKey: ["servers"],
     queryFn: () => api.listServers(),
     enabled: hasListServers && canManageInvites,
@@ -67,65 +51,16 @@ export function InvitationsSection() {
     [servers],
   );
 
-  const createMutation = useMutation({
-    mutationFn: (req: CreateInviteRequest) => api.createInvite(req),
-    onSuccess: (res) => {
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
-      setCreatedInvite({
-        token: res.token,
-        link: `${origin}/invite/${res.token}`,
-      });
-      setIsModalOpen(false);
-      queryClient.invalidateQueries({ queryKey: ["invites"] });
-      toast("success", "Invitation generated", "Copy the invite link to share access safely.");
-    },
-    onError: (err) => {
-      setFormError(err instanceof Error ? err.message : "Failed to generate invitation");
-    },
-  });
-
   const revokeMutation = useMutation({
     mutationFn: (id: string) => api.revokeInvite(id),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["invites"] });
+      invalidateInviteCaches(queryClient);
       toast("success", "Invitation revoked", "The invitation link is no longer valid.");
     },
     onError: (err) => {
       toast("error", "Revoke failed", err instanceof Error ? err.message : "Unknown error");
     },
   });
-
-  const openModal = () => {
-    setEmail("");
-    setRole("viewer");
-    setAllServersAccess(false);
-    setServerIds([]);
-    setDeniedPermissions([]);
-    setExpiresInHours(48);
-    setFormError(null);
-    setIsModalOpen(true);
-  };
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-    const req: CreateInviteRequest = {
-      email: email.trim() || undefined,
-      role,
-      all_servers_access: role === "owner" || role === "admin" ? true : allServersAccess,
-      server_ids: role === "owner" || role === "admin" || allServersAccess ? [] : serverIds,
-      denied_permissions: role === "owner" || role === "admin" ? [] : deniedPermissions,
-      expires_in_hours: expiresInHours || 48,
-    };
-    createMutation.mutate(req);
-  };
-
-  const handleCopy = (value: string, field: "link" | "token") => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(value);
-    setCopiedField(field);
-    setTimeout(() => setCopiedField(null), 2000);
-  };
 
   if (auth.isLoading) {
     return (
@@ -179,45 +114,10 @@ export function InvitationsSection() {
             Generate single-use or expiring invitation links with scoped roles, multi-server access, and capability limits.
           </p>
         </div>
-        <Button onClick={openModal} icon="plus" size="md">
+        <Button onClick={() => navigate("/settings/users/invite")} icon="plus" size="md">
           New Invite
         </Button>
       </div>
-
-      {createdInvite && (
-        <Banner
-          variant="success"
-          title="Invitation generated — copy link now"
-          onDismiss={() => setCreatedInvite(null)}
-          action={
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={copiedField === "link" ? "check" : "copy"}
-                onClick={() => handleCopy(createdInvite.link, "link")}
-              >
-                {copiedField === "link" ? "Copied Link" : "Copy Link"}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={copiedField === "token" ? "check" : "copy"}
-                onClick={() => handleCopy(createdInvite.token, "token")}
-              >
-                {copiedField === "token" ? "Copied Token" : "Copy Token"}
-              </Button>
-            </div>
-          }
-        >
-          <p className="text-xs opacity-90 mb-2">
-            The invitation secret is shown only once and will not be visible again after closing this alert.
-          </p>
-          <code className="block rounded-lg bg-surface-page/70 border border-border-subtle px-3 py-2 text-xs font-mono break-all text-text-primary select-all">
-            {createdInvite.link}
-          </code>
-        </Banner>
-      )}
 
       {invites.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border-subtle bg-surface-card p-10 text-center">
@@ -228,7 +128,7 @@ export function InvitationsSection() {
           <p className="text-xs text-text-muted mt-1 max-w-sm mx-auto">
             Create an invitation link to onboard new team members with a clearly scoped role and server list.
           </p>
-          <Button variant="secondary" size="sm" onClick={openModal} className="mt-4">
+          <Button variant="secondary" size="sm" onClick={() => navigate("/settings/users/invite")} className="mt-4">
             Create Invitation
           </Button>
         </div>
@@ -338,108 +238,6 @@ export function InvitationsSection() {
           </table>
         </div>
       )}
-
-      <Modal
-        open={isModalOpen}
-        onClose={() => {
-          if (!createMutation.isPending) setIsModalOpen(false);
-        }}
-        title="Generate Invitation"
-        description="Configure an invitation link with a canonical role, server assignments, and optional capability limits."
-        size="xl"
-        closeOnBackdrop={false}
-        closeOnEscape={!createMutation.isPending}
-        footer={
-          <div className="flex justify-end gap-3">
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              onClick={() => setIsModalOpen(false)}
-              disabled={createMutation.isPending}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form="create-invite-form"
-              variant="primary"
-              size="md"
-              disabled={createMutation.isPending}
-            >
-              {createMutation.isPending ? "Generating..." : "Generate Invitation"}
-            </Button>
-          </div>
-        }
-      >
-        <form id="create-invite-form" onSubmit={handleSubmit} className="space-y-3">
-          {formError && (
-            <div
-              role="alert"
-              className="rounded-lg bg-status-danger-bg border border-status-danger-border px-3 py-2 text-xs text-status-danger"
-            >
-              {formError}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
-            <div>
-              <label
-                htmlFor="invite-email"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Email Address (optional)
-              </label>
-              <input
-                id="invite-email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                disabled={createMutation.isPending}
-                placeholder="teammate@example.com (leave empty for anyone)"
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-60"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="invite-expiry"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Expires In
-              </label>
-              <select
-                id="invite-expiry"
-                value={expiresInHours}
-                onChange={(e) => setExpiresInHours(Number(e.target.value))}
-                disabled={createMutation.isPending}
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-60"
-              >
-                <option value={1}>1 Hour</option>
-                <option value={24}>24 Hours</option>
-                <option value={48}>48 Hours (Default)</option>
-                <option value={168}>7 Days</option>
-              </select>
-            </div>
-          </div>
-
-          <RoleScopeSelector
-            role={role}
-            onRoleChange={setRole}
-            allowOwner={auth.isOwner}
-            allServersAccess={allServersAccess}
-            onAllServersAccessChange={setAllServersAccess}
-            serverIds={serverIds}
-            onServerIdsChange={setServerIds}
-            deniedPermissions={deniedPermissions}
-            onDeniedPermissionsChange={setDeniedPermissions}
-            servers={servers}
-            isLoadingServers={isLoadingServers}
-            serversError={serversError}
-            disabled={createMutation.isPending}
-          />
-        </form>
-      </Modal>
 
       <ConfirmDialog
         open={Boolean(revokeTarget)}

@@ -33,9 +33,6 @@ export const ALLOWED_OVERLAY_FILES: Record<string, { reason: string }> = {
   "components/ui/Modal.tsx": {
     reason: "Canonical modal dialog primitive with focus trap, Escape handler, and scroll locking",
   },
-  "components/ui/ConfirmDialog.tsx": {
-    reason: "Canonical confirmation dialog primitive with focus trap and action styling",
-  },
   "components/layout/Sidebar.tsx": {
     reason: "Mobile navigation drawer backdrop overlay",
   },
@@ -169,8 +166,8 @@ describe("Overlay Ratchet Test (ADR-0007 & F5d-3)", () => {
     }
   });
 
-  it("asserts exact count of allowlisted overlay files equals 4", () => {
-    expect(foundOverlayFiles.length).toBe(4);
-    expect(Object.keys(ALLOWED_OVERLAY_FILES).length).toBe(4);
+  it("asserts exact count of allowlisted overlay files equals 3", () => {
+    expect(foundOverlayFiles.length).toBe(3);
+    expect(Object.keys(ALLOWED_OVERLAY_FILES).length).toBe(3);
   });
 });

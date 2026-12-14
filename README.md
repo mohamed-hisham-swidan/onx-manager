@@ -6,7 +6,7 @@
 
 **Self-hosted Minecraft server panel for Docker.**
 
-Run Minecraft servers in containers, manage plugins, mods, and modpacks, and change server versions safely with compatibility checks and automatic rollback.
+Run Minecraft servers in containers, manage plugins, mods, and modpacks, and test server-version changes with compatibility checks and rollback tooling.
 
 <p align="center">
   <a href="https://github.com/mohamed-hisham-swidan/onx-manager/releases"><img src="https://img.shields.io/badge/v0.1.0-0ea5e9?style=flat&logo=git&logoColor=white" alt="v0.1.0" /></a>&nbsp;&nbsp;<a href="https://github.com/mohamed-hisham-swidan/onx-manager/actions/workflows/ci-linux.yml"><img src="https://img.shields.io/github/actions/workflow/status/mohamed-hisham-swidan/onx-manager/ci-linux.yml?style=flat&logo=githubactions&logoColor=white&label=Tests" alt="Tests" /></a>&nbsp;&nbsp;<a href="#quick-start"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker" /></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/AGPL--3.0-663399?style=flat&logo=gnu&logoColor=white" alt="AGPL-3.0" /></a>&nbsp;&nbsp;<a href="https://discord.gg/8AfQMv4CH"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
@@ -20,13 +20,15 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 ## What It Does
 
-- **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config and plugin changes on isolated Git branches before going live.
-- **Change Version**: Checks Modrinth compatibility, snapshots the server, checks health, and rolls back on failure. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for creation, upgrade, and modpack loaders.
-- **Plugins, Mods & Modpacks**: Search Modrinth, install dependencies, or import a `.mrpack` or CurseForge `.zip` on a supported POSIX host.
-- **Network Exposure**: Use Playit.gg, Cloudflare Tunnel, or UPnP. Companion services include Bedrock Edition (Geyser, `19132/UDP`), Simple Voice Chat (`24454/UDP`), and BlueMap (`8100/TCP`).
-- **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to manage a local backend or connect to a remote panel.
+These features describe the current development branch. The quick start below installs the latest tagged release; see the [changelog](CHANGELOG.md#unreleased) for unreleased changes.
 
-> **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and the [Security Policy](.github/SECURITY.md).
+- **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux to test config and plugin changes on isolated Git branches before going live.
+- **Change Version**: Checks compatibility and requires a verified recovery artifact before changing the live server. Keep an independent backup. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for supported loaders.
+- **Plugins, Mods & Modpacks**: Browse add-ons and create a server from a Modrinth pack or a local archive. Installing into an existing server is a separate action; selecting a pack for inspection does not install it.
+- **Network Exposure**: Panel access and Minecraft exposure are separate. The panel needs credentials before external exposure; turning off managed game exposure does not unpublish Docker ports.
+- **Backups & Desktop**: Schedule backups, use local or S3 archive storage, and start a Local Panel or connect to a Remote VPS with the isolated [Electron app](desktop/README.md).
+
+> **Security:** Role and credential controls do not protect host ports published directly. See [remote ingress](docs/DEPLOYMENT.md#remote-panel-ingress), the [DooD socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood), and the [Security Policy](.github/SECURITY.md).
 
 ### In Action
 
@@ -62,7 +64,7 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 2. **Docker Compose with DooD.** Follow the [Compose setup and socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood). The Compose service name for logs is `backend` (`docker compose logs backend`; use both Compose files for DooD).
 
-3. **Desktop App.** The [desktop wrapper](desktop/README.md) connects to a remote panel or uses a separately installed local backend.
+3. **Desktop App.** The [desktop app](desktop/README.md) connects to a Remote VPS or starts a separately installed Local Panel.
 
 See [Getting Started](docs/getting-started.md) for prerequisites and [Access and First Run](docs/DEPLOYMENT.md#access-and-first-run-matrix) for setup tokens, bind addresses, and panel URLs.
 
@@ -70,15 +72,15 @@ See [Getting Started](docs/getting-started.md) for prerequisites and [Access and
 
 ## Platform Support & Roadmap
 
-- **Linux / macOS:** Simple Mode and Advanced Mode (Git & Versioning). Use Docker Desktop on macOS.
-- **Native Windows:** Simple Mode; Windows Advanced Mode is for a future release. A Windows desktop client can manage a remote Linux panel in Advanced Mode.
-- **Modpacks:** Start with Simple Mode. Advanced Mode already has branch-aware installs on POSIX; fuller Advanced Mode modpack workflows are tentatively targeted for [`v0.1.1`](docs/roadmap/v0.1.1.md).
+- **Linux:** Native Docker Engine; Simple Mode and Advanced Mode (Git & Versioning).
+- **Native Windows:** Docker Desktop with WSL 2 and Linux containers; Simple Mode. A Windows desktop client can manage a remote Linux panel in Advanced Mode.
+- **Compose / macOS:** DooD is opt-in. See [Deployment](docs/DEPLOYMENT.md) for the Linux reference topology and platform validation limits. A macOS source path is not a verified or signed release.
 
 ---
 
 ## Architecture
 
-ONX Manager is a FastAPI modular monolith with 13 backend modules (10 layered bounded contexts and 3 flat support modules), SQLite by default, and an in-process task queue. The native install serves the React SPA from the backend; the Electron shell is optional. Minecraft servers run in Docker containers managed by the host daemon.
+ONX Manager is a FastAPI modular monolith with SQLite and an in-process task queue. The native install serves the React SPA from the backend; the Electron shell is optional. Minecraft servers run in Docker containers managed by the host daemon. Stopping the panel normally leaves games running; use **Safe Drain / Stop All** for a planned game shutdown.
 
 See [Architecture Overview](docs/architecture/ARCHITECTURE.md) for the runtime topology and module boundaries.
 
@@ -87,7 +89,7 @@ See [Architecture Overview](docs/architecture/ARCHITECTURE.md) for the runtime t
 ## Development & Testing
 
 ```bash
-./scripts/bootstrap && backend/.venv/bin/python launcher.py --dev
+./scripts/bootstrap && backend/.venv/bin/python launcher.py --dev --profile local
 ```
 
 For manual setup, `launcher.py` options, CI quality gates, and test suites, see the [Development Guide](docs/DEVELOPMENT.md) and [Testing Guide](docs/testing.md).

@@ -1,4 +1,4 @@
-"""Encrypted panel-level integration secrets (P5.5).
+"""Encrypted panel-level integration secrets.
 
 The CurseForge API key is never stored in ``config/settings.yaml``. It lives in
 ``panel_integration_secrets`` encrypted with a fresh 256-bit DEK per record.
@@ -38,6 +38,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, resolve_host_state_layout
+from app.core.safe_paths import check_windows_path
 from app.modules.versioning.infrastructure.models import PanelIntegrationSecretModel
 from app.modules.versioning.infrastructure.vault_crypto import MasterKek, load_master_kek
 
@@ -212,38 +213,35 @@ def _read_local_key(path: Path) -> bytes:
 
 
 def _load_or_create_local_key(path: Path) -> bytes:
+    if os.name == "nt":
+        check_windows_path(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         return _read_local_key(path)
     except FileNotFoundError:
         pass
 
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | getattr(os, "O_EXCL", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return _read_local_key(path)
-    except OSError as exc:
-        raise SecurityPermissionError(
-            f"Failed to create panel integration key {path}: errno={exc.errno}"
-        ) from exc
+    import tempfile
 
     try:
-        if _is_posix_host() and hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        os.write(fd, secrets.token_hex(_DEK_BYTES).encode("ascii"))
-        os.fsync(fd)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                if _is_posix_host():
+                    os.fchmod(stream.fileno(), 0o600)
+                stream.write(secrets.token_hex(_DEK_BYTES).encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return _read_local_key(path)
+        finally:
+            os.unlink(temporary)
     except OSError as exc:
         raise SecurityPermissionError(
-            f"Failed to write panel integration key {path}: errno={exc.errno}"
+            f"Failed to publish panel integration key {path}: errno={exc.errno}"
         ) from exc
-    finally:
-        os.close(fd)
     return _read_local_key(path)
 
 

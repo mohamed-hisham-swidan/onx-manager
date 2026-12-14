@@ -1,19 +1,24 @@
 import logging
+import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 
 from pydantic import Field
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
+from app.core.config import AppSettings
 from app.core.event_bus import EventBus
+from app.core.exceptions import MCSError
 from app.core.idempotency import IdempotencyKey
 from app.core.identity import IDENTITY
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.server.application.services.identity_writer import write_server_identity
 from app.modules.server.application.services.import_service import (
-    _find_server_jar,
+    _detect_worlds,
     _safe_extract_zip,
     get_effective_server_dir,
+    inspect_import_layout,
 )
 from app.modules.server.application.services.jar_service import resolve_server_dir
 from app.modules.server.domain.aggregate import Server
@@ -31,6 +36,10 @@ from app.modules.server.domain.value_objects import (
 )
 from app.modules.server.infrastructure.fs import local_fs
 from app.modules.server.infrastructure.repository import SQLServerRepository
+from app.modules.server.infrastructure.world_inventory import (
+    confirm_world_inventory,
+    save_world_inventory,
+)
 from app.modules.shared.value_objects import MinecraftVersion, ServerId
 
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.commands.import_server")
@@ -64,6 +73,7 @@ class ImportServerCommand(Command):
     group_id: str = "default"
     mode: str = "simple"
     provider: str | None = None
+    confirmed_world_roots: list[str] | None = None
 
 
 class ImportServerHandler(CommandHandler[ImportServerCommand]):
@@ -102,8 +112,6 @@ class ImportServerHandler(CommandHandler[ImportServerCommand]):
 
         def _cleanup_staging() -> None:
             try:
-                from app.core.config import AppSettings
-
                 staging_root = Path(AppSettings().import_staging_dir).resolve()
                 if source.is_relative_to(staging_root):
                     rel_parts = source.relative_to(staging_root).parts
@@ -118,66 +126,25 @@ class ImportServerHandler(CommandHandler[ImportServerCommand]):
                 )
 
         try:
-            server_id = ServerId()
-            target = Path(resolve_server_dir(str(server_id), name=command.name)).resolve()
+            with tempfile.TemporaryDirectory() as td:
+                import_source = source
+                if is_zip:
+                    import_source = Path(td) / "extracted"
+                    import_source.mkdir()
+                    _safe_extract_zip(source, import_source)
+                    import_source = get_effective_server_dir(import_source)
+                layout = inspect_import_layout(import_source)
+                layout.require_launch_target(import_source)
+                if layout.server_type != command.server_type:
+                    raise ValueError("Selected server software does not match the inspected source")
 
-            if target.exists():
-                return CommandResult(
-                    success=False,
-                    error=f"Target directory already exists: {target}",
-                )
-
-            async with UnitOfWork(self._event_bus) as uow:
-                try:
-                    if is_zip:
-                        with tempfile.TemporaryDirectory() as td:
-                            temp_extracted = Path(td) / "extracted"
-                            temp_extracted.mkdir(parents=True, exist_ok=True)
-                            _safe_extract_zip(source, temp_extracted)
-                            effective = get_effective_server_dir(temp_extracted)
-                            local_fs.copy_dir(str(effective), str(target))
-                    else:
-                        local_fs.copy_dir(str(source), str(target))
-                except Exception as exc:
-                    logger.error("Failed to copy server directory: %s", exc)
-                    return CommandResult(
-                        success=False,
-                        error=f"Failed to copy server directory: {exc}",
-                    )
-
-                uow.defer_cleanup(lambda p=str(target): local_fs.delete_dir(p))
-
-                # Remove any stale legacy identity folder copied from source archive
-                legacy_identity_dir = target / IDENTITY.identity_dir_legacy
-                if legacy_identity_dir.exists():
-                    local_fs.delete_dir(str(legacy_identity_dir))
-
-                # Authoritatively stamp new server identity
+                server_id = ServerId()
+                target = Path(resolve_server_dir(str(server_id), name=command.name)).absolute()
                 provider_type = "docker"
-                write_server_identity(
-                    dir_path=str(target),
-                    uid=str(server_id),
-                    provider=provider_type,
-                    fs=local_fs,
-                )
-
-                detected_jar = _find_server_jar(str(target), local_fs) or "server.jar"
-
-                deployment = ServerDeployment(
-                    location_type=LocationType.DOCKER,
-                    location_uri=f"file://{target}",
-                    root_path=str(target),
-                    working_directory=".",
-                    startup_jar=detected_jar,
-                    primary_world="world",
-                )
-
-                repo: ServerRepository = SQLServerRepository(uow.session)
-
                 server = Server.create(
                     server_id=server_id,
                     name=command.name,
-                    server_type=ServerType(command.server_type),
+                    server_type=ServerType(layout.server_type),
                     minecraft_version=MinecraftVersion.parse(command.minecraft_version),
                     memory=MemoryAllocation(
                         min_mb=command.min_memory_mb,
@@ -199,26 +166,65 @@ class ImportServerHandler(CommandHandler[ImportServerCommand]):
                         simulation_distance=command.simulation_distance,
                     ),
                     group_id=command.group_id,
-                    deployment=deployment,
-                    runtime=RuntimeInfo(provider="docker", port=command.port),
+                    deployment=ServerDeployment(
+                        location_type=LocationType.DOCKER,
+                        location_uri=target.as_uri(),
+                        root_path=str(target),
+                        startup_jar=layout.jar or "",
+                        startup_command=f"@{layout.argfile}" if layout.argfile else "",
+                        primary_world=layout.primary_world,
+                    ),
+                    runtime=RuntimeInfo(provider=provider_type, port=command.port),
                     owner_id=command.creator_id,
-                    mode=ServerMode(command.mode),
+                    mode=ServerMode.SIMPLE,
                 )
-                await repo.save(server)
 
-                for event in server.collect_events():
-                    uow.add_event(event)
-                await uow.commit()
-
-            logger.info(
-                'Server "%s" imported from %s → %s (jar=%s server_id=%s)',
-                command.name,
-                source,
-                target,
-                detected_jar,
-                server_id,
+                async with UnitOfWork(self._event_bus) as uow:
+                    target.mkdir(parents=True, exist_ok=False)
+                    uow.defer_cleanup(lambda: local_fs.delete_dir(str(target)))
+                    local_fs.copy_dir(str(import_source), str(target))
+                    excluded = {
+                        ".git", ".onx-tree-identity.json",
+                        IDENTITY.identity_dir_new, IDENTITY.identity_dir_legacy,
+                    }
+                    for entry in target.iterdir():
+                        if entry.name.casefold() in excluded:
+                            if entry.is_dir():
+                                shutil.rmtree(entry)
+                            else:
+                                entry.unlink()
+                    write_server_identity(target, str(server_id), provider_type, fs=local_fs)
+                    repo: ServerRepository = SQLServerRepository(uow.session)
+                    await repo.save(server)
+                    detected_roots = [
+                        w["path"] for w in _detect_worlds(str(target), layout.primary_world, local_fs)
+                    ]
+                    roots_to_confirm = (
+                        command.confirmed_world_roots
+                        if command.confirmed_world_roots is not None
+                        else detected_roots
+                    )
+                    if roots_to_confirm:
+                        inventory = confirm_world_inventory(
+                            target, layout.primary_world, roots_to_confirm
+                        )
+                        await save_world_inventory(uow.session, str(server_id), inventory)
+                    for event in server.collect_events():
+                        uow.add_event(event)
+                    await uow.commit()
+        except (ValueError, zipfile.BadZipFile) as exc:
+            return CommandResult(success=False, error=str(exc), error_code="INVALID_SERVER_IMPORT")
+        except MCSError as exc:
+            return CommandResult(
+                success=False, error=exc.message, error_code=exc.code, details=exc.details
+            )
+        except OSError as exc:
+            logger.warning("Failed to stage imported server: %s", type(exc).__name__)
+            return CommandResult(
+                success=False,
+                error="Could not copy imported files. Check disk space and filesystem permissions.",
+                error_code="IMPORT_FILESYSTEM_ERROR",
             )
 
-            return CommandResult(success=True, data={"server_id": str(server_id)})
-        finally:
-            _cleanup_staging()
+        _cleanup_staging()
+        return CommandResult(success=True, data={"server_id": str(server_id)})

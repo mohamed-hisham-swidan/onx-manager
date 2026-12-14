@@ -7,7 +7,10 @@ the same port as FastAPI without registering catch-all routes in ``app.routes``
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import re
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -50,6 +53,48 @@ _ASSET_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 _DISABLE_TOKENS: frozenset[str] = frozenset({"none", "off", "disabled", "false", "0"})
+
+_INLINE_SCRIPT_RE = re.compile(
+    rb"<script(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _script_hashes(html_bytes: bytes) -> list[str]:
+    hashes: list[str] = []
+    for match in _INLINE_SCRIPT_RE.finditer(html_bytes):
+        # HTML parsing normalizes line endings before the browser checks CSP.
+        script = match.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        digest = hashlib.sha256(script).digest()
+        hashes.append(f"'sha256-{base64.b64encode(digest).decode('ascii')}'")
+    return hashes
+
+
+def build_content_security_policy(html_bytes: bytes) -> str:
+    """Build the SPA document CSP, hashing any inline scripts from the served HTML."""
+    script_sources = " ".join(["'self'", *_script_hashes(html_bytes)])
+    return "; ".join(
+        [
+            "default-src 'self'",
+            f"script-src {script_sources}",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob: https:",
+            "font-src 'self' data:",
+            "connect-src 'self' ws: wss:",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "frame-ancestors 'none'",
+        ]
+    )
+
+
+def html_security_headers(html_bytes: bytes) -> dict[str, str]:
+    return {
+        "Content-Security-Policy": build_content_security_policy(html_bytes),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    }
 
 
 def resolve_static_dir(explicit: str | Path | None = None) -> Path | None:
@@ -140,7 +185,10 @@ class SpaStaticMiddleware:
             resp = HTMLResponse(
                 _MISSING_BUNDLE_HTML,
                 status_code=503,
-                headers={"Cache-Control": "no-store"},
+                headers={
+                    "Cache-Control": "no-store",
+                    **html_security_headers(_MISSING_BUNDLE_HTML.encode("utf-8")),
+                },
             )
             await resp(scope, receive, send)
             return
@@ -178,7 +226,13 @@ class SpaStaticMiddleware:
                     if rel.startswith("assets/")
                     else "no-cache"
                 )
-                resp = FileResponse(candidate, headers={"Cache-Control": cache})
+                headers = {"Cache-Control": cache}
+                if candidate.suffix.lower() in {".html", ".htm"}:
+                    try:
+                        headers.update(html_security_headers(candidate.read_bytes()))
+                    except OSError:
+                        headers.update(html_security_headers(b""))
+                resp = FileResponse(candidate, headers=headers)
                 await resp(scope, receive, send)
                 return
 
@@ -188,9 +242,13 @@ class SpaStaticMiddleware:
                 return
 
         index_file = self._root / "index.html"
+        try:
+            index_bytes = index_file.read_bytes()
+        except OSError:
+            index_bytes = b""
         resp = FileResponse(
             index_file,
             media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-cache"},
+            headers={"Cache-Control": "no-cache", **html_security_headers(index_bytes)},
         )
         await resp(scope, receive, send)

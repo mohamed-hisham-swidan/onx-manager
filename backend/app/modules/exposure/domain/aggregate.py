@@ -270,15 +270,39 @@ class ServerExposureTarget(AggregateRoot):
         self._status = new_status
         self._updated_at = datetime.now(UTC)
 
+    def set_local_port(self, local_port: int) -> None:
+        self._local_port = local_port
+        self._updated_at = datetime.now(UTC)
+
+    def mark_pending_start(self, message: str | None = None) -> None:
+        """Saved but waiting for the container to start before activation."""
+        if self._status != ExposureStatus.PENDING_START:
+            self._transition_to(ExposureStatus.PENDING_START)
+        self.set_error(
+            "PENDING_START", message or "Saved — tunnel will activate when the server starts."
+        )
+
     def mark_starting(self) -> None:
         if self._status != ExposureStatus.STARTING:
             self._transition_to(ExposureStatus.STARTING)
+        if self._error_code == "PENDING_START":
+            self.set_error(None)
 
     def mark_active(self, public_address: str | None = None) -> None:
+        effective = public_address
+        if effective is None or not str(effective).strip():
+            effective = self._public_address
+        if effective is None or not str(effective).strip():
+            # No resolved public address yet: stay in starting observation
+            # instead of reporting ACTIVE with an empty address.
+            if self._status != ExposureStatus.STARTING:
+                self._transition_to(ExposureStatus.STARTING)
+            self._public_address = None
+            self._updated_at = datetime.now(UTC)
+            return
         if self._status != ExposureStatus.ACTIVE:
             self._transition_to(ExposureStatus.ACTIVE)
-        if public_address is not None:
-            self._public_address = public_address
+        self._public_address = effective
         self._error_code = None
         self._error_message = None
         self._updated_at = datetime.now(UTC)
@@ -292,6 +316,11 @@ class ServerExposureTarget(AggregateRoot):
             self._transition_to(ExposureStatus.ERROR)
         self.set_error(code, message)
         self._updated_at = datetime.now(UTC)
+
+    def mark_claim_required(self, code: str | None = None, message: str | None = None) -> None:
+        if self._status != ExposureStatus.CLAIM_REQUIRED:
+            self._transition_to(ExposureStatus.CLAIM_REQUIRED)
+        self.set_error(code, message)
 
     def mark_reclaim_required(self, code: str | None = None, message: str | None = None) -> None:
         if self._status != ExposureStatus.RECLAIM_REQUIRED:
@@ -321,21 +350,37 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
     ExposureStatus.DISABLED: {
         ExposureStatus.CLAIM_REQUIRED,
         ExposureStatus.STARTING,
+        ExposureStatus.PENDING_START,
         ExposureStatus.ACTIVE,
         ExposureStatus.ERROR,
         ExposureStatus.RECLAIM_REQUIRED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.CLAIM_REQUIRED: {
         ExposureStatus.STARTING,
+        ExposureStatus.PENDING_START,
         ExposureStatus.ACTIVE,
         ExposureStatus.DISABLED,
+        ExposureStatus.ERROR,
+        ExposureStatus.DEGRADED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.RECLAIM_REQUIRED,
     },
     ExposureStatus.STARTING: {
         ExposureStatus.ACTIVE,
         ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.PENDING_START,
         ExposureStatus.ERROR,
         ExposureStatus.RECLAIM_REQUIRED,
         ExposureStatus.DEGRADED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.DISABLED,
+    },
+    ExposureStatus.PENDING_START: {
+        ExposureStatus.STARTING,
+        ExposureStatus.ACTIVE,
+        ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.ERROR,
         ExposureStatus.STOPPED,
         ExposureStatus.DISABLED,
     },
@@ -346,17 +391,26 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.RECLAIM_REQUIRED,
         ExposureStatus.DISABLED,
         ExposureStatus.STARTING,
+        ExposureStatus.PENDING_START,
         ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.STOPPING: {
         ExposureStatus.STOPPED,
         ExposureStatus.ERROR,
         ExposureStatus.DISABLED,
+        ExposureStatus.STARTING,
+        ExposureStatus.CLAIM_REQUIRED,
     },
     ExposureStatus.STOPPED: {
         ExposureStatus.STARTING,
+        ExposureStatus.PENDING_START,
         ExposureStatus.CLAIM_REQUIRED,
         ExposureStatus.DISABLED,
+        ExposureStatus.ACTIVE,
+        ExposureStatus.ERROR,
+        ExposureStatus.DEGRADED,
+        ExposureStatus.RECLAIM_REQUIRED,
     },
     ExposureStatus.DEGRADED: {
         ExposureStatus.ACTIVE,
@@ -364,20 +418,28 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.CLAIM_REQUIRED,
         ExposureStatus.RECLAIM_REQUIRED,
         ExposureStatus.STARTING,
+        ExposureStatus.PENDING_START,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.ERROR: {
         ExposureStatus.STARTING,
         ExposureStatus.ACTIVE,
         ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.PENDING_START,
         ExposureStatus.RECLAIM_REQUIRED,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.DEGRADED,
     },
     ExposureStatus.RECLAIM_REQUIRED: {
         ExposureStatus.STARTING,
         ExposureStatus.ACTIVE,
         ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.PENDING_START,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.ERROR,
     },
 }
 

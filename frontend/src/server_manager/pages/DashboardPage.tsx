@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { notice } from "@/server_manager/utils/notice";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -9,7 +10,9 @@ import {
   useStopServer,
 } from "@/server_manager/hooks/useServers";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
-import { StartingMonitorBanner } from "@/server_manager/components/StartingMonitorBanner";
+import { useSchedulesList } from "@/server_manager/hooks/useBackups";
+import { isActiveBackupSchedule } from "@/server_manager/components/backups/backupUtils";
+import { formatDateTime, formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 import { useFleetMetrics } from "@/server_manager/components/servers/useFleetMetrics";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { DashboardHeader } from "@/server_manager/components/dashboard/DashboardHeader";
@@ -20,23 +23,13 @@ import {
   computeServerCounts,
   getHostTelemetry,
 } from "@/server_manager/utils/telemetryAdapter";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { Icon } from "@/components/ui/Icon";
-import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
+import { useWSStore } from "@/stores/wsStore";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
 import type { ServerResponse } from "@/server_manager/types";
-
-function extractErrorMessage(err: unknown): string {
-  if (err && typeof err === "object") {
-    const record = err as Record<string, unknown>;
-    if (typeof record.message === "string" && record.message) return record.message;
-    if (typeof record.error === "string" && record.error) return record.error;
-  }
-  return "Request failed. Please try again.";
-}
 
 export function DashboardPage() {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -47,8 +40,8 @@ export function DashboardPage() {
     refetch: refetchServers,
   } = useServersList();
   const { data: hostBudget, refetch: refetchHostBudget } = useHostResources();
-  const { isLocal, showFullControls } = useDeploymentProfile();
   const permissions = useFleetPermissions();
+  const isWsConnected = useWSStore((s) => s.connected);
 
   const startServer = useStartServer();
   const stopServer = useStopServer();
@@ -59,7 +52,6 @@ export function DashboardPage() {
   const [startCooldowns, setStartCooldowns] = useState<Record<string, number>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedAddressId, setCopiedAddressId] = useState<string | null>(null);
-  const [stopTarget, setStopTarget] = useState<ServerResponse | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const serverList = useMemo(() => servers ?? [], [servers]);
@@ -92,7 +84,7 @@ export function DashboardPage() {
     queryKey: queryKeys.health.daemon(),
     queryFn: () => api.health(),
     enabled: canFetchHealth,
-    refetchInterval: 15_000,
+    refetchInterval: isWsConnected ? 60_000 : 15_000,
     staleTime: 10_000,
     retry: false,
   });
@@ -113,7 +105,7 @@ export function DashboardPage() {
     queryKey: queryKeys.health.dashboard(),
     queryFn: () => api.getHealthDashboard(),
     enabled: canFetchHealthDashboard,
-    refetchInterval: 15_000,
+    refetchInterval: isWsConnected ? 60_000 : 15_000,
     staleTime: 10_000,
     retry: false,
   });
@@ -128,14 +120,20 @@ export function DashboardPage() {
     retry: false,
   });
 
-  const canFetchSchedules = typeof api?.listSchedules === "function";
-  const schedulesQuery = useQuery({
-    queryKey: queryKeys.schedules.list(),
-    queryFn: () => api.listSchedules(),
-    enabled: canFetchSchedules,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const schedulesQuery = useSchedulesList();
+  const nextBackup = useMemo(() => {
+    let next;
+    let earliest = Infinity;
+    for (const job of schedulesQuery.data ?? []) {
+      if (!isActiveBackupSchedule(job)) continue;
+      const time = parseServerDate(job.next_run_at)?.getTime();
+      if (time && time > nowMs && time < earliest) {
+        earliest = time;
+        next = job;
+      }
+    }
+    return next;
+  }, [schedulesQuery.data, nowMs]);
 
   const serverNames = useMemo(() => {
     const map: Record<string, string> = {};
@@ -172,11 +170,6 @@ export function DashboardPage() {
     ],
   );
 
-  const startingServers = useMemo(
-    () => serverList.filter((s) => s.status === "starting"),
-    [serverList],
-  );
-
   function markServerBusy(serverId: string, busy: boolean) {
     setBusyServerIds((prev) => {
       const next = new Set(prev);
@@ -205,7 +198,7 @@ export function DashboardPage() {
           delete next[server.server_id];
           return next;
         });
-        toast("error", "Start failed", extractErrorMessage(err));
+        toast("error", "Start failed", notice(err));
       },
       onSettled: () => markServerBusy(server.server_id, false),
     });
@@ -238,7 +231,7 @@ export function DashboardPage() {
             delete next[server.server_id];
             return next;
           });
-          toast("error", "Start failed", extractErrorMessage(err));
+          toast("error", "Start failed", notice(err));
         })
         .finally(() => {
           markServerBusy(server.server_id, false);
@@ -246,26 +239,18 @@ export function DashboardPage() {
     }
   }
 
-  function handleStopRequest(server: ServerResponse, e?: React.MouseEvent) {
-    if (e) e.stopPropagation();
-    setStopTarget(server);
-  }
+  function handleStop(server: ServerResponse) {
+    if (busyServerIds.has(server.server_id)) return;
+    markServerBusy(server.server_id, true);
 
-  function handleConfirmStop() {
-    if (!stopTarget || stopServer.isPending) return;
-    const target = stopTarget;
-    markServerBusy(target.server_id, true);
-
-    stopServer.mutate(target.server_id, {
+    stopServer.mutate(server.server_id, {
       onSuccess: () => {
-        setStopTarget(null);
-        toast("info", "Server stopping", `"${target.name}" is stopping.`);
+        toast("info", "Server stopping", `"${server.name}" is stopping.`);
       },
       onError: (err) => {
-        setStopTarget(null);
-        toast("error", "Stop failed", extractErrorMessage(err));
+        toast("error", "Stop failed", notice(err));
       },
-      onSettled: () => markServerBusy(target.server_id, false),
+      onSettled: () => markServerBusy(server.server_id, false),
     });
   }
 
@@ -276,7 +261,7 @@ export function DashboardPage() {
     restartServer.mutate(server.server_id, {
       onSuccess: () =>
         toast("info", "Server restarting", `"${server.name}" restart initiated.`),
-      onError: (err) => toast("error", "Restart failed", extractErrorMessage(err)),
+      onError: (err) => toast("error", "Restart failed", notice(err)),
       onSettled: () => markServerBusy(server.server_id, false),
     });
   }
@@ -288,7 +273,7 @@ export function DashboardPage() {
     retryProvisioning.mutate(server.server_id, {
       onSuccess: () =>
         toast("success", "Retry started", `Provisioning retry started for "${server.name}".`),
-      onError: (err) => toast("error", "Retry failed", extractErrorMessage(err)),
+      onError: (err) => toast("error", "Retry failed", notice(err)),
       onSettled: () => markServerBusy(server.server_id, false),
     });
   }
@@ -309,10 +294,8 @@ export function DashboardPage() {
   }
 
   return (
-    <div className="@container mx-auto w-full max-w-[1600px] px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <div className="dashboard-workspace @container flex min-h-0 w-full flex-1 flex-col gap-4">
       <DashboardHeader
-        isLocal={isLocal}
-        showFullControls={showFullControls}
         health={healthQuery.data ?? null}
         setupVersion={setupStatusQuery.data?.version ?? null}
         healthDashboard={healthDashboardQuery.data ?? null}
@@ -323,53 +306,14 @@ export function DashboardPage() {
         }}
       />
 
-      {startingServers.map((s) => (
-        <StartingMonitorBanner
-          key={`starting-${s.server_id}`}
-          targetName={s.name}
-          startedAt={s.updated_at}
-          timeoutSeconds={120}
-          onCheckNow={async () => {
-            await refetchServers();
-          }}
-        />
-      ))}
-
       {isLoading ? (
-        <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-[140px] rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <Skeleton className="h-3 w-24" />
-                  <Skeleton className="h-5 w-16 rounded-full" />
-                </div>
-                <Skeleton className="h-7 w-28" />
-                <Skeleton className="h-2 w-full rounded-full" />
-                <Skeleton className="h-3 w-36" />
-              </div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 @5xl:grid-cols-12">
-            <div className="h-[360px] rounded-xl border border-border-subtle bg-surface-card p-5 xl:col-span-8 @5xl:col-span-8 space-y-3">
-              <Skeleton className="h-5 w-32" />
-              {Array.from({ length: 4 }).map((_, i) => (
-                <Skeleton key={i} className="h-16 w-full rounded-lg" />
-              ))}
-            </div>
-            <div className="h-[360px] rounded-xl border border-border-subtle bg-surface-card p-5 xl:col-span-4 @5xl:col-span-4 space-y-3">
-              <Skeleton className="h-5 w-36" />
-              <Skeleton className="h-[280px] w-full rounded-lg" />
-            </div>
-          </div>
+        <div className="space-y-4">
+          <Skeleton className="h-28 w-full rounded-xl" />
+          <Skeleton className="h-64 w-full rounded-xl" />
         </div>
       ) : error ? (
         <ErrorState
-          message={error instanceof Error ? error.message : "Failed to load dashboard telemetry"}
+          message={notice(error, "Could not load the dashboard. Try again.")}
           onRetry={() => {
             void refetchServers?.();
             void refetchHostBudget?.();
@@ -408,6 +352,7 @@ export function DashboardPage() {
       ) : (
         <>
           <DashboardKpiStrip
+            hostBudget={hostBudget}
             counts={counts}
             totalServers={serverList.length}
             telemetry={telemetry}
@@ -416,8 +361,8 @@ export function DashboardPage() {
             servers={serverList}
           />
 
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 @5xl:grid-cols-12 items-start">
-            <section className="xl:col-span-8 @5xl:col-span-8 @container min-w-0">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.85fr)_minmax(19rem,1fr)] lg:[@media(min-height:40rem)]:grid-rows-[minmax(0,1fr)]">
+            <section className="@container flex min-h-0 min-w-0 flex-col">
               <DashboardFleetPanel
                 servers={serverList}
                 metricsByServerId={metricsByServerId}
@@ -426,45 +371,44 @@ export function DashboardPage() {
                 startCooldowns={startCooldowns}
                 nowMs={nowMs}
                 copiedAddressId={copiedAddressId}
+                onRefresh={() => void refetchServers()}
                 canPower={permissions.canPower}
                 onStart={handleStart}
                 onStartAll={handleStartAll}
-                onStop={handleStopRequest}
+                onStop={handleStop}
                 onRestart={handleRestart}
                 onRetryProvisioning={handleRetryProvisioning}
                 onCopyAddress={handleCopyAddress}
-              />
+              >
+                {nextBackup && (
+                  <Link
+                    to="/backups?tab=schedules"
+                    className="mt-4 flex items-center gap-3 rounded-xl border border-border-subtle bg-surface-card px-4 py-3 hover:border-border-hover"
+                  >
+                    <Icon name="clock" size={18} className="shrink-0 text-text-accent" />
+                    <div className="min-w-0 flex-1">
+                      <h2 className="text-xs text-text-muted">Next backup</h2>
+                      <div className="truncate text-sm font-medium">{nextBackup.name}</div>
+                    </div>
+                    <span className="text-xs text-text-accent" title={formatDateTime(nextBackup.next_run_at)}>
+                      {formatRelativeTime(nextBackup.next_run_at)}
+                    </span>
+                    <Icon name="chevron-right" size={14} className="text-text-muted" />
+                  </Link>
+                )}
+              </DashboardFleetPanel>
             </section>
 
-            <section className="xl:col-span-4 @5xl:col-span-4 min-w-0 flex flex-col">
+            <section className="flex min-h-0 min-w-0 flex-col">
               <DashboardActivityPanel
                 servers={serverList}
                 serverNames={serverNames}
-                hostBudget={hostBudget}
               />
             </section>
           </div>
         </>
       )}
 
-      <ConfirmDialog
-        open={stopTarget !== null}
-        title="Stop server?"
-        description={
-          stopTarget
-            ? `Are you sure you want to stop "${stopTarget.name}"? Active players will be disconnected cleanly.`
-            : undefined
-        }
-        confirmLabel={stopServer.isPending ? "Stopping..." : "Stop Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={stopServer.isPending}
-        onConfirm={handleConfirmStop}
-        onCancel={() => {
-          if (stopServer.isPending) return;
-          setStopTarget(null);
-        }}
-      />
     </div>
   );
 }

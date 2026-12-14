@@ -1,4 +1,4 @@
-"""Tier-2 portable disaster-recovery archive engine for P7-1 (OD-v8.6-2, OD-v8.7-7)."""
+"""Tier-2 portable disaster-recovery archive engine."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -232,12 +233,10 @@ async def create_tier2_archive(
         with tarfile.open(uncompressed_tar, tar_mode) as tf:
             for bucket, rel in entries:
                 with open_safe_read_handle(server_dir, rel) as src_fh:
-                    data = src_fh.read()
-                arcname = f"triad/{bucket}/{rel}"
-                info = tarfile.TarInfo(name=arcname)
-                info.size = len(data)
-                info.mode = 0o644
-                tf.addfile(info, io.BytesIO(data))
+                    info = tarfile.TarInfo(name=f"triad/{bucket}/{rel}")
+                    info.size = os.fstat(src_fh.fileno()).st_size
+                    info.mode = 0o644
+                    tf.addfile(info, src_fh)
 
             if include_cas_jars and cas is not None:
                 for meta in user_blobs_meta:
@@ -249,12 +248,10 @@ async def create_tier2_archive(
                     with open_safe_read_handle(
                         cas.root, f"sha256/{digest[:2]}/{digest}"
                     ) as blob_fh:
-                        blob_bytes = blob_fh.read()
-                    arcname = f"cas_blobs/{digest}"
-                    info = tarfile.TarInfo(name=arcname)
-                    info.size = len(blob_bytes)
-                    info.mode = 0o644
-                    tf.addfile(info, io.BytesIO(blob_bytes))
+                        info = tarfile.TarInfo(name=f"cas_blobs/{digest}")
+                        info.size = os.fstat(blob_fh.fileno()).st_size
+                        info.mode = 0o644
+                        tf.addfile(info, blob_fh)
                     bundled_blobs.append(meta)
 
             manifest_doc: dict[str, Any] = {
@@ -294,10 +291,14 @@ async def create_tier2_archive(
             EnvelopeBackupCipher(active_kek).encrypt_file(raw_archive_path, enc_path)
             final_artifact = enc_path
 
-        size_bytes, checksum = _sha256_file(final_artifact)
-        storage_key = f"{segment}/tier2/{backup_id}.{ext}"
+        async def chunks() -> AsyncIterator[bytes]:
+            with final_artifact.open("rb") as stream:
+                while chunk := stream.read(65536):
+                    yield chunk
 
-        store_result = await storage.write(storage_key, final_artifact.read_bytes())
+        storage_key = f"{segment}/tier2/{backup_id}.{ext}"
+        store_result = await storage.stream_write(storage_key, chunks())
+        size_bytes, checksum = store_result.size_bytes, store_result.checksum
         stored_path = getattr(store_result, "path", None) or storage_key
 
         with contextlib.suppress(OSError):

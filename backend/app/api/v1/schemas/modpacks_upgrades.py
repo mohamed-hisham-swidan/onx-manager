@@ -11,8 +11,12 @@ from app.api.v1.schemas.common import BaseResponse
 from app.api.v1.schemas.versioning import StartBranchRunResponse
 from app.core.allowlist import validate_canonical_relpath
 from app.core.exceptions import UntrustedDownloadHostError, ValidationError
+from app.core.upstream import upstream_segment
 from app.modules.versioning.domain.lockfile import parse_lec_key
-from app.modules.versioning.infrastructure.download_allowlist import normalize_allowed_host
+from app.modules.versioning.infrastructure.download_allowlist import (
+    normalize_allowed_host,
+    resolve_download_ip,
+)
 
 
 def _validate_and_normalize_lec_key(raw_key: str) -> str:
@@ -46,6 +50,11 @@ class CurseForgeIntegrationStatusResponse(BaseResponse):
     hint: str | None = None
 
 
+class CachedLoaderServer(BaseModel):
+    server_id: str
+    name: str
+
+
 class LecEntryResponse(BaseResponse):
     lec_key: str
     loader_id: str
@@ -60,6 +69,17 @@ class LecEntryResponse(BaseResponse):
     ready_on_disk: bool = False
     last_used_at: datetime | None = None
     updated_at: datetime | None = None
+    used_by: list[CachedLoaderServer] = Field(default_factory=list)
+    reference_status: Literal["in_use", "orphaned", "unused"] = "unused"
+    orphan_server_ids: list[str] = Field(default_factory=list)
+
+
+class CacheUsageResponse(BaseResponse):
+    loader_bytes: int
+    modpack_bytes: int
+    modpack_file_count: int
+    orphaned_server_count: int = 0
+    orphaned_bytes: int = 0
 
 
 class LecPrewarmRequest(BaseModel):
@@ -116,18 +136,23 @@ class LecGcRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     min_age_days: int = Field(default=7, ge=0, le=3650)
+    scope: Literal["all", "loaders", "modpacks"] = "all"
+    lec_key: str | None = Field(default=None, min_length=3, max_length=256)
+    confirm_in_use: bool = Field(default=False, strict=True)
+    purge_orphans: bool = Field(default=False, strict=True)
 
 
 class LecGcResponse(BaseResponse):
     pruned_lec_keys: list[str]
     pruned_cas_digests: list[str]
     freed_bytes: int
+    pruned_orphan_server_ids: list[str] = Field(default_factory=list)
 
 
 class ServerP55SettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    health_gate_boot_timeout_seconds: int | None = Field(default=None, ge=300, le=900)
+    health_gate_boot_timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
     install_optional_server_files: bool | None = None
     allow_experimental_paper_builds: bool | None = None
     download_host_allowlist: list[str] | None = Field(default=None, max_length=64)
@@ -142,6 +167,8 @@ class ServerP55SettingsUpdateRequest(BaseModel):
         for raw in value:
             try:
                 host = normalize_allowed_host(raw)
+                if host not in seen:
+                    resolve_download_ip(host)
             except UntrustedDownloadHostError as exc:
                 raise ValueError(str(exc)) from exc
             if host not in seen:
@@ -198,6 +225,16 @@ class ModpackInstallRequest(BaseModel):
     build_lec: bool = False
     fabric_installer_version: str = Field(default="1.0.1", min_length=1, max_length=64)
     async_mode: bool = False
+    excluded_paths: list[str] = Field(default_factory=list, max_length=500)
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
+
+    @field_validator("excluded_paths")
+    @classmethod
+    def _validate_excluded_paths(cls, paths: list[str]) -> list[str]:
+        try:
+            return [validate_canonical_relpath(path) for path in paths]
+        except (ValueError, ValidationError) as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("branch")
     @classmethod
@@ -231,7 +268,7 @@ class PlanUpgradeRequest(BaseModel):
 
     target_mc: str = Field(..., min_length=1, max_length=32)
     target_loader_id: Literal["fabric", "quilt", "forge", "neoforge", "paper", "purpur"]
-    target_loader_version: str = Field(..., min_length=1, max_length=64)
+    target_loader_version: str = Field(default="latest", min_length=1, max_length=64)
     target_lec_key: str | None = Field(default=None, min_length=3, max_length=256)
     staged_pack_id: str | None = Field(default=None, min_length=1, max_length=64)
     branch: str | None = Field(default=None, min_length=1, max_length=128)
@@ -247,6 +284,13 @@ class PlanUpgradeRequest(BaseModel):
     def _validate_branch(cls, value: str | None) -> str | None:
         return _validate_optional_branch(value)
 
+    @field_validator("target_mc", "target_loader_version")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        try:
+            return upstream_segment(value)
+        except ValidationError as exc:
+            raise ValueError("Invalid upgrade target") from exc
     @field_validator("target_lec_key")
     @classmethod
     def _validate_target_lec_key(cls, value: str | None) -> str | None:
@@ -262,9 +306,27 @@ class PrepareUpgradeTestRequest(BaseModel):
     resolved_conflicts: dict[str, str] = Field(default_factory=dict)
     start_test: bool = True
     allow_public_test_join: bool = False
+    force_upgrade_world: bool = Field(
+        default=False,
+        description=(
+            "Opt-in one-shot --forceUpgrade world rehearsal pre-pass on the isolated "
+            "branch export before starting the test container (forward MC upgrades only)."
+        ),
+    )
+    force_upgrade_timeout_seconds: int | None = Field(
+        default=None,
+        ge=300,
+        le=7200,
+        description=(
+            "Optional wall-clock timeout for the one-shot --forceUpgrade rehearsal pre-pass "
+            "(defaults to 1800s when force_upgrade_world=True)."
+        ),
+    )
     requested_memory_mb: int | None = Field(default=None, ge=256, le=262144)
     requested_cpu_cores: int | None = Field(default=None, ge=1, le=256)
     check_os_ports: bool = True
+    async_mode: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class ApplyUpgradeRequest(BaseModel):
@@ -274,6 +336,7 @@ class ApplyUpgradeRequest(BaseModel):
     async_mode: bool = False
     verify_public_network: bool | None = None
     run_health_gate: bool = True
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class RollbackUpgradeRequest(BaseModel):
@@ -282,6 +345,9 @@ class RollbackUpgradeRequest(BaseModel):
     reason: str = Field(
         default="operator emergency rollback", min_length=1, max_length=500
     )
+    async_mode: bool = False
+    run_health_gate: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class ServerUpgradeResponse(BaseResponse):
@@ -310,9 +376,10 @@ class ServerUpgradeResponse(BaseResponse):
     data_template_id: str | None = None
     plan: dict[str, Any] | None = None
     matrix: dict[str, Any] | None = None
+    merge_conflicts: list[dict[str, Any]] = Field(default_factory=list)
     manual_blockers: list[dict[str, Any]] | None = None
     pinned_until_confirm: bool = False
-    health_gate_passed: bool = False
+    health_gate_passed: bool | None = None
     reminder_72h_overdue: bool = False
     error_code: str | None = None
     error_message: str | None = None
@@ -333,3 +400,4 @@ class ServerUpgradeListResponse(BaseResponse):
 class PrepareUpgradeTestResponse(BaseResponse):
     upgrade: ServerUpgradeResponse
     runtime: StartBranchRunResponse | None = None
+    operation_id: str | None = None

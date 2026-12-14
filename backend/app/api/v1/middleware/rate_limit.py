@@ -1,10 +1,13 @@
 import ipaddress
 import os
 import time
+from collections import OrderedDict
 
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+
+from app.core.config import ConfigFactory
 
 
 def _normalize_ip(raw: str | None) -> str:
@@ -72,9 +75,11 @@ def resolve_client_ip(request: Request) -> str:
         # Untrusted public peer: never honor spoofable forwarding headers.
         return peer_ip
 
-    cf_ip = _normalize_ip(request.headers.get("CF-Connecting-IP"))
-    if cf_ip:
-        return cf_ip
+    trust_cf = ConfigFactory.global_settings().trust_cloudflare_header
+    if "cf-connecting-ip" in request.headers and trust_cf:
+        cf_ip = _normalize_ip(request.headers.get("CF-Connecting-IP"))
+        if cf_ip:
+            return cf_ip
 
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
@@ -82,19 +87,16 @@ def resolve_client_ip(request: Request) -> str:
         for ip in reversed(parsed_chain):
             if not is_trusted_proxy_ip(ip):
                 return ip
-        if parsed_chain:
-            return parsed_chain[0]
-
-    real_ip = _normalize_ip(request.headers.get("X-Real-IP"))
-    if real_ip:
-        return real_ip
 
     return peer_ip
 
 
 class InMemoryRateLimitStore:
-    def __init__(self) -> None:
-        self._hits: dict[str, list[float]] = {}
+    def __init__(self, max_keys: int = 10_000) -> None:
+        if max_keys < 1:
+            raise ValueError("max_keys must be positive")
+        self._max_keys = max_keys
+        self._hits: OrderedDict[str, list[float]] = OrderedDict()
         self._last_cleanup: float = 0.0
 
     def check(self, key: str, max_requests: int, window_seconds: int) -> bool:
@@ -102,7 +104,11 @@ class InMemoryRateLimitStore:
         window_start = now - window_seconds
         self._cleanup_if_needed(now, window_seconds)
         if key not in self._hits:
+            if len(self._hits) >= self._max_keys:
+                self._hits.popitem(last=False)
             self._hits[key] = []
+        else:
+            self._hits.move_to_end(key)
         self._hits[key] = [t for t in self._hits[key] if t > window_start]
         if len(self._hits[key]) >= max_requests:
             return False
@@ -114,11 +120,11 @@ class InMemoryRateLimitStore:
             return
         self._last_cleanup = now
         cutoff = now - window_seconds
-        self._hits = {
-            k: [t for t in v if t > cutoff]
-            for k, v in self._hits.items()
-            if any(t > cutoff for t in v)
-        }
+        while self._hits:
+            hits = next(iter(self._hits.values()))
+            if hits and hits[-1] > cutoff:
+                break
+            self._hits.popitem(last=False)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

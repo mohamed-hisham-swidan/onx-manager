@@ -1,14 +1,12 @@
 # REST & WebSocket API Reference
 
-**Base URL:** `/api/v1` on the panel's origin (through Nginx on port 80 in the bundled Compose deployment). Direct `http://<host>:8000/api/v1` bypasses the proxy; restrict that port with a firewall or publish it on loopback only.  
+**Base URL:** `/api/v1` on the panel's origin. Use the [protected HTTPS origin](DEPLOYMENT.md#remote-panel-ingress) remotely. Base and DooD Compose do not publish the raw API.
 **Content-Type:** `application/json` (responses and mutating requests, except `multipart/form-data` uploads)  
-**Auth:** `Authorization: Bearer <jwt>` or `Authorization: Bearer <api_key>` — see [Authentication](#authentication)
+**Auth:** Browser session cookies or `Authorization: Bearer onx_…` for machine access. See [Authentication](#authentication).
 
 > Cross-references: [Architecture](architecture/ARCHITECTURE.md), [Security](architecture/SECURITY.md), [Frontend](architecture/FRONTEND.md), [Deployment Guide](DEPLOYMENT.md)
 >
-> Maintained against the live FastAPI routers (`backend/app/api/v1/routers/`) and verified against [`../contracts/permissions.yaml`](../contracts/permissions.yaml) (**v1.6**, **219 contract routes**: **218 HTTP** + **1 WebSocket `/ws`** via `./scripts/check-route-contract`).
->
-> Router modules (20): `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, `versioning`.
+> FastAPI routers and schemas own behavior. The [repository contract inventory](../contracts/README.md) checks 230 HTTP method/path pairs and one WebSocket route against the live router and dependency shape, not authorization behavior.
 
 ---
 
@@ -46,18 +44,14 @@
 
 ## Authentication
 
-Two Bearer token mechanisms are accepted via the `Authorization` header:
+Browser authentication uses host-only `HttpOnly; Secure; SameSite=Lax` cookies.
+`POST /api/v1/auth/login` accepts `remember_me` (default `false`). Login and refresh return nonsecret session metadata, not bearer credentials. Use the panel origin, `X-ONX-Intent: 1`, and an exact matching `Origin` for browser mutations. The cookie is session-only unless Remember Me is selected; the server enforces idle and absolute deadlines in both cases.
 
-```
-Authorization: Bearer <jwt>
-Authorization: Bearer <api_key>
-```
+Machine callers use `Authorization: Bearer onx_…` API keys, scoped to the presented key and live account. Keys are shown once at creation and stored hashed; `mcs_` keys must be reissued. The RS256 browser access token lives only in its cookie and is not accepted as an API bearer token.
 
-**JWTs** are RS256-signed (`alg: RS256`, `kid` header). Access tokens expire after 15 minutes (`exp: 900s`) and include `sub`, `roles`, `permissions`, and `scope` claims. Public keys are published at `GET /.well-known/jwks.json`. The RSA keypair is auto-generated on first boot unless `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` (or legacy `MCS_*`) are set (see [Environment Variables](DEPLOYMENT.md#environment-variables)).
+For a bot, open **Settings → API Keys** (on Local Panel, enable **VPS & Team Controls**). New keys from this screen include `server:read` for `GET /api/v1/servers` and `GET /api/v1/servers/{server_id}`. Check **Start**, **Stop** or **Restart** individually for `POST /api/v1/servers/{server_id}/start`, `/stop` or `/restart`. Each needs the matching `server:start`, `server:stop` or `server:restart` scope; `server:write` covers all three. Key scopes do not grant server membership. Use the panel origin, keep the key in your bot's secret store, and honor `Retry-After` on `429` (default 60 requests per minute per client IP and path).
 
-**API keys** are generated with `mcs_`; authentication accepts both `onx_` and `mcs_`. Generating `onx_` keys is tentative for v0.1.1. Keys are stored hashed, carry their own permissions, and are shown in plaintext only on creation.
-
-The web UI persists access and refresh tokens in `localStorage` (`onx_auth`), not HttpOnly cookies. Scripts running in the panel origin (including via XSS) can read them.
+Browser clients can list their own active sessions (`GET /api/v1/auth/sessions`), revoke one (`DELETE /api/v1/auth/sessions/{session_id}`), or revoke the others (`POST /api/v1/auth/sessions/revoke-others`). The list marks the current session explicitly. Successful bootstrap creates the Owner without signing in.
 
 ### Scope of authentication
 
@@ -76,38 +70,32 @@ The web UI persists access and refresh tokens in `localStorage` (`onx_auth`), no
 
 #### Conditional visibility (not unconditionally public)
 
-- `/docs`, `/redoc`, `/openapi.json`, and `/docs/oauth2-redirect` are four public contract entries. Runtime middleware separately returns `404` when `debug` is off and either the profile is `vps` or the request is not direct loopback. Otherwise they pass through without auth. The bundled Compose proxy blocks them independently.
-- `/metrics`: direct loopback callers bypass auth; non-loopback callers must authenticate and hold `admin` or `owner` role (`403` otherwise).
+- The four API documentation endpoints and `/metrics` are unavailable on VPS, even in debug mode. The Compose frontend also blocks them.
+- On Local, docs require direct loopback; metrics accept direct loopback or an authenticated Owner/admin.
 
 #### Loopback auto-authentication (`local_zero_login`)
 
-When the `Authorization` header is omitted, `AuthMiddleware` resolves `local_zero_login` **only** when all of the following hold (`local_auth.py`):
+When no browser session or API key is presented, the `local` profile can resolve the passwordless Local Owner on a direct loopback HTTP connection. The peer and listener must be loopback, with one valid loopback `Host` on the verified listener port and no forwarding headers. Browser requests use `X-ONX-Intent: 1`; browser reads require same-origin Fetch Metadata, and mutations require exact `Origin`. An explicit host-private launcher/CLI capability can be required in Settings, without exposing it to the browser. See [Local capability operations](DEPLOYMENT.md#local-capability).
 
-- `deployment_profile == "local"`
-- Panel is bound to loopback (`127.0.0.1` / `::1`)
-- Request is a strict direct loopback request (loopback client IP, no proxy forwarding headers, loopback `Host` header)
-- No owner password is configured yet
-- Instance is uninitialized or in `LOCAL` access mode
-
-The WebSocket endpoint checks the same local eligibility when no token is supplied. Enabling external exposure or a non-loopback panel bind without an Owner password fails with `403 PASSWORD_REQUIRED_FOR_EXPOSURE`. See the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix).
+Setting a password or changing the Local authority boundary revokes affected tickets and sockets. Managed panel exposure and non-loopback binding require an Owner password.
 
 <a id="authorization-model"></a>
 ### Authorization model (RBAC v2)
 
 Canonical roles: `owner`, `admin`, `server_admin`, `viewer`. Legacy `dev` maps to `server_admin`; `member` resolves to `server_admin` if the live context shows an administrative membership or server ownership, otherwise `viewer`. Per-user `denied_permissions` constrain non-admin capabilities.
 
-Authorization is enforced at route dependencies in two forms:
+Authorization is enforced by application dependencies, middleware and handler-specific checks. The main permission dependencies are:
 
 1. **Global permissions** (`require_permission(...)`): checks effective permissions such as `server:create`, `user:write`, or `settings:read`, with an `admin:full` bypass. Dedicated role guards apply to admin/Owner and Owner-only routes.
 2. **Server-scoped RBAC** (`require_server_permission(...)` and resource-specific guards): resolves the target server, rejects conflicting IDs with `400`, and checks live roles, membership, `owner_id`, capability denials, and all-server assignment. A general read claim is not fleet-wide access.
 
-Ten [contract](../contracts/permissions.yaml) entries are marked `missing` because they lack a declarative permission dependency. They still authenticate and apply the account, role, or scope checks below: logout, current profile, own API keys, user detail, servers, backups, alerts, health dashboard, schedules, and host resources.
+The [contract](../contracts/permissions.yaml) uses `missing` for routes without a recognized declarative permission dependency. Authentication and in-handler account, role and scope checks still apply.
 
 ### 401 vs 403
 
 | Status | Meaning |
 |---|---|
-| `401 AUTHENTICATION_ERROR` | Missing, malformed, expired, or invalid Bearer token; revoked/expired API key; deactivated account. |
+| `401 AUTHENTICATION_ERROR` | Missing or invalid browser session or API key, or a deactivated account. |
 | `403 PERMISSION_DENIED` | Caller lacks permission or self-registration is blocked. The exposure password gate instead uses `403 PASSWORD_REQUIRED_FOR_EXPOSURE`. |
 
 ---
@@ -213,27 +201,26 @@ Prefix `/api/v1/auth`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `POST` | `/api/v1/auth/login` | Public | `LoginRequest` | `200 LoginResponse` | Email/username + password → token pair |
-| `POST` | `/api/v1/auth/refresh` | Public | `RefreshTokenRequest` | `200 LoginResponse` | Refresh token → new pair |
-| `POST` | `/api/v1/auth/logout` | Bearer | `LogoutRequest` | `200 dict` | Revokes only a refresh token belonging to the caller |
-| `GET` | `/api/v1/auth/me` | Bearer | — | `200 dict` | Current user info |
-| `GET` | `/api/v1/auth/api-keys` | Bearer | — | `200 list[ApiKeyResponse]` | Active keys for current user (`key` is `null`) |
+| `POST` | `/api/v1/auth/login` | Same-origin intent | `LoginRequest` | `200 LoginResponse` | Sets session cookies and returns metadata |
+| `POST` | `/api/v1/auth/refresh` | Refresh cookie and same-origin intent | — | `200 RefreshResponse` | Rotates cookies without extending idle time |
+| `POST` | `/api/v1/auth/logout` | Same-origin intent | — | `200 LogoutResponse` | Revokes the affected browser session and clears cookies |
+| `GET` | `/api/v1/auth/me` | Authenticated | — | `200 dict` | Current user info |
+| `GET` | `/api/v1/auth/api-keys` | Authenticated | — | `200 list[ApiKeyResponse]` | Active keys for current user (`key` is `null`) |
 | `POST` | `/api/v1/auth/api-keys` | `user:write` | `ApiKeyCreateRequest` | `201 ApiKeyResponse` | **Plaintext `key` returned only here** |
 | `DELETE` | `/api/v1/auth/api-keys/{api_key_id}` | `user:write` | — | `204` | Revokes an API key |
+| `GET` | `/api/v1/auth/sessions` | Browser session | — | `200 list[SessionItemResponse]` | Lists own sessions |
+| `DELETE` | `/api/v1/auth/sessions/{session_id}` | Browser session and same-origin intent | — | `204` | Revokes one own session |
+| `POST` | `/api/v1/auth/sessions/revoke-others` | Browser session and same-origin intent | — | `200 RevokeOtherSessionsResponse` | Revokes other own sessions |
 
 ### Request / response schemas
 
 `LoginRequest`: `username` or `email` (identifier aliases), and `password` (min 1 char). A nonempty `username` takes precedence; the selected value is trimmed and looked up by username first, then by email if no username matches. The UI sends `username` even when the Username field contains an email address.
 
-`LoginResponse`: `{"access_token":"eyJ...","refresh_token":"rJ5Kq0YyF3dGc9aWmT8sV6zQxL2oN1uEhP7iB4kAfC0tXnZlSWDeygHjU9MvI3Ra","token_type":"bearer","expires_in":900}`. The refresh token is opaque URL-safe text generated from 48 random bytes, not a JWT.
-
-`RefreshTokenRequest`: `refresh_token` (string).
-
-`LogoutRequest`: `refresh_token` (required string).
+`LoginResponse` and `RefreshResponse` contain `authenticated`, `session_id`, `remember_me`, `expires_in`, `idle_expires_at`, and `absolute_expires_at`; login also returns user identity. Neither response returns credentials. Logout returns `authenticated: false` and `logged_out: true`.
 
 `ApiKeyCreateRequest`: `name` (required, min 1), `permissions` (list of strings, default `[]`).
 
-`ApiKeyResponse`: `api_key_id`, `name`, `prefix` (`"mcs_..."`), `key` (`null` except on creation), `permissions`, `expires_at`, `is_revoked`, `created_at`.
+`ApiKeyResponse`: `api_key_id`, `name`, `prefix` (`"onx_..."`), `key` (`null` except on creation), `permissions`, `expires_at`, `is_revoked`, `created_at`.
 
 ---
 
@@ -244,7 +231,7 @@ Prefix `/api/v1/servers`.
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/available-port` | `server:create` | — | — | `200 dict` | Returns `{"port": <int>}` — first free port ≥ 25565 |
-| `GET` | `/api/v1/servers` | Bearer + server visibility filter | — | `status`, `group_id`, `name_search`, `minecraft_version` | `200 list[ServerResponse]` | Returns only accessible servers |
+| `GET` | `/api/v1/servers` | Authenticated; server visibility filter | — | `status`, `group_id`, `name_search`, `minecraft_version` | `200 list[ServerResponse]` | Returns only accessible servers |
 | `POST` | `/api/v1/servers` | `server:create` | `ServerCreateRequest` | — | `201 dict` | Creates a server; creator becomes `owner_id` |
 | `POST` | `/api/v1/servers/scan` | `server:write` | `ScanDirectoryRequest` | — | `200 ScanResult` | Scans an uploaded staging directory by `import_id` |
 | `POST` | `/api/v1/servers/import` | `server:write` | `ImportServerRequest` | — | `201 dict` | Finalizes server import from staging directory |
@@ -255,17 +242,21 @@ Prefix `/api/v1/servers`.
 | `DELETE` | `/api/v1/servers/{server_id}` | `server:delete` | — | — | `204` | Delete server |
 | `POST` | `/api/v1/servers/{server_id}/start` | `server.{id}.power` | — | — | `200 dict` | Start server |
 | `POST` | `/api/v1/servers/{server_id}/stop` | `server.{id}.power` | `ServerActionRequest` | — | `200 dict` | Stop server; body `reason` (default `""`) |
+| `GET` | `/api/v1/servers/{server_id}/isolation` | `admin:full` | — | — | `200 dict` | Owner/admin only. Check the last successful isolation against current runtime and route state. |
+| `POST` | `/api/v1/servers/{server_id}/isolation` | `admin:full` | — | — | `200 dict` | Owner/admin only. Force stop this server and its branch runtimes, disable managed routes, and audit the outcome. Unconfirmed isolation returns 409. Manual forwarding remains configured; review before starting and re-enabling exposure. |
 | `POST` | `/api/v1/servers/{server_id}/restart` | `server.{id}.power` | — | — | `200 dict` | Restart server |
 | `POST` | `/api/v1/servers/{server_id}/retry-provisioning` | `server.{id}.settings` | — | — | `200 dict` | Retry failed server provisioning |
 | `GET` | `/api/v1/servers/{server_id}/console` | `server.{id}.console.view` | — | `tail` (default `100`, 1–10000) | `200 ConsoleResponse` | Recent console lines |
 | `GET` | `/api/v1/servers/{server_id}/crash-reports` | `server.{id}.files.logs` | — | `limit` (default `5`, 1–50) | `200 list[CrashReportSummaryResponse]` | Parsed crash reports with blamed mod and stack snippet |
 | `POST` | `/api/v1/servers/{server_id}/command` | `server.{id}.console` | `CommandRequest` | — | `200 dict` | Sends console command (`404 SERVER_NOT_RUNNING` if stopped) |
 | `GET` | `/api/v1/servers/{server_id}/runtime` | `server.{id}.view` | — | — | `200 RuntimeDiagnosticsResponse` | Live runtime diagnostics |
-| `GET` | `/api/v1/servers/runtime/ownership` | Contract: `server:read`; runtime: admin/Owner JWT or valid API key with `server:read` | — | — | `200 RuntimeOwnershipResponse` | Host-wide orphan/conflict snapshot; a scoped Viewer JWT gets `403`. API key access is pending hardening in v0.1.1. `orphan_tmux` is legacy. |
+| `GET` | `/api/v1/servers/runtime/ownership` | Admin/Owner with `server:read` | — | — | `200 RuntimeOwnershipResponse` | Observational host-wide orphan/conflict snapshot, including legacy `orphan_tmux` evidence |
 | `POST` | `/api/v1/servers/runtime/ownership/claim` | `server:write` | — | `server_id` (query) | `200 ClaimLocalhostResponse` | Claim localhost ownership for a server |
 | `GET` | `/api/v1/servers/{server_id}/runtime/validate` | `server.{id}.view` | — | — | `200 ValidationChainResponse` | Runs ownership validation chain |
 | `POST` | `/api/v1/servers/reconcile` | `server:write` | `ReconcileRequest` (optional) | — | `200 dict` | Runtime reconciliation + orphan cleanup (`scope` defaults `project_owned`) |
 | `POST` | `/api/v1/servers/refresh` | `server:write` | — | `dry_run` (bool, default `false`) | `200 ReconciliationResultResponse` | Filesystem reconciliation (DB ↔ disk) |
+
+Owner-only `GET /api/v1/runtime/drain` previews main runtime targets; `POST /api/v1/runtime/drain` executes the confirmation and returns per-server results. Admin/Owner `GET /api/v1/update` reports native update status; `POST /api/v1/update/preview` authorizes a tag and bundle SHA-256. Apply and rollback use the host CLI.
 
 ### Request schemas
 
@@ -327,7 +318,7 @@ Prefix `/api/v1/backups`. Encryption is configured via `ONX_BACKUP_ENCRYPTION_KE
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/backups` | Bearer + `backups.view` scope | — | `server_id` (optional) | `200 list[BackupResponse]` | Filters by accessible servers; `403` for an explicitly requested unauthorized server |
+| `GET` | `/api/v1/backups` | Authenticated; `backups.view` scope | — | `server_id` (optional) | `200 list[BackupResponse]` | Filters by accessible servers; `403` for an explicitly requested unauthorized server |
 | `POST` | `/api/v1/backups` | `server.{id}.backups` | `CreateBackupRequest` | — | `201 dict` | Starts a backup job |
 | `GET` | `/api/v1/backups/{backup_id}` | `backup:read` | — | — | `200 BackupResponse` | |
 | `DELETE` | `/api/v1/backups/{backup_id}` | `backup:delete` | — | — | `204` | Rejects pinned backups with `409 BACKUP_PINNED` |
@@ -356,7 +347,7 @@ Prefix `/api/v1/servers/{server_id}/plugins`.
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/plugins` | `server.{id}.plugins.view` | — | — | `200 list[PluginResponse]` | Reconciles on-disk `.jar` files before returning |
-| `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/search` | `server.{id}.plugins` | — | `query`, `limit`, `offset`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}` |
+| `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/search` | `server.{id}.plugins` | — | `query`, `limit`, `offset`, `project_type`, `loader`, `game_version`, `category`, `server_side`, `sort`, `compatible_only`, `branch` | `200 PluginSearchResultsResponse` | Paginated Modrinth search. Set `server_side` to `required` or `optional` to filter by server environment. |
 | `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/projects/{project_id}/versions` | `server.{id}.plugins` | — | `limit`, `offset` | `200 PluginVersionsResponse` | Versions + best-version selection (`selected`, `notice`, `notice_kind`) |
 | `POST` | `/api/v1/servers/{server_id}/plugins/marketplace/install` | `server.{id}.plugins` | `InstallModrinthPluginRequest` | — | `201 InstallModrinthPluginResponse` | Downloads `.jar` (SHA-1/SHA-512 verified) |
 | `GET` | `/api/v1/servers/{server_id}/plugins/{plugin_id}` | `server.{id}.plugins.view` | — | — | `200 PluginResponse` | Single plugin detail |
@@ -384,7 +375,7 @@ Prefix `/api/v1/marketplace`. Global catalog routes with no `server_id` context.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}` |
+| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader`, `game_version`, `category`, `server_side`, `sort` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}`. Use `project_type=modpack` for server-installable packs. Set `server_side` to `required` or `optional` to filter by server environment. |
 | `GET` | `/api/v1/marketplace/projects/{project_id}` | Contract: `plugin:manage`; runtime: same guard as search | — | — | `200 PluginProjectResponse` | Full project detail (`description`, `body`, `game_versions`, `loaders`, nullable URLs) |
 | `GET` | `/api/v1/marketplace/projects/{project_id}/versions` | Contract: `plugin:manage`; runtime: same guard as search | — | `limit` (default 20, max 50), `offset` (default 0) | `200 PluginVersionsResponse` | All versions (`selected` is always `null`; `total` = full count) |
 
@@ -403,7 +394,7 @@ Prefix `/api/v1/users`.
 | `GET` | `/api/v1/users` | `user:read` | — | `200 list[UserResponse]` | List users |
 | `POST` | `/api/v1/users` | Public* | `CreateUserRequest` | `201 UserResponse` | Public only when initialized in `LOCAL` mode |
 | `POST` | `/api/v1/users/manage` | `user:write` (admin/owner) | `AdminCreateUserRequest` | `201 UserResponse` | Admin/Owner user creation with roles, server scope, and `denied_permissions` |
-| `GET` | `/api/v1/users/{user_id}` | Bearer + self or admin/Owner | — | `200 UserResponse` | `403` for an unauthorized caller; `404` if not found |
+| `GET` | `/api/v1/users/{user_id}` | Self or admin/Owner | — | `200 UserResponse` | `403` for an unauthorized caller; `404` if not found |
 | `PATCH` | `/api/v1/users/{user_id}` | `user:write` | `UpdateUserRequest` | `200 UserResponse` | Update email, display name, or active status |
 | `PUT` | `/api/v1/users/{user_id}/access` | `user:write` (admin/owner) | `UpdateUserAccessRequest` | `200 UserResponse` | Update role, `server_ids`, `all_servers_access`, `denied_permissions`, `is_active` |
 | `DELETE` | `/api/v1/users/{user_id}` | `user:delete` | — | `204` | Delete user |
@@ -431,7 +422,7 @@ Prefix `/api/v1/health`.
 | `GET` | `/api/v1/health/status/{server_id}` | `server.{id}.view` | — | `200 HealthStatusResponse` | `status` is `"unknown"` when no record exists |
 | `POST` | `/api/v1/health/evaluate/{server_id}` | `server.{id}.view` | — | `200 dict` | Triggers health evaluation |
 | `GET` | `/api/v1/health/timeline/{server_id}` | `server.{id}.view` | `limit` (default `100`, 1–10000) | `200 HealthTimelineResponse` | State-change history |
-| `GET` | `/api/v1/health/dashboard` | Bearer + server visibility filter | — | `200 HealthDashboardResponse` | Counts and summaries reflect accessible servers |
+| `GET` | `/api/v1/health/dashboard` | Authenticated; server visibility filter | — | `200 HealthDashboardResponse` | Counts and summaries reflect accessible servers |
 
 ### Schemas
 
@@ -450,9 +441,9 @@ Prefix `/api/v1/monitoring`.
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
 | `GET` | `/api/v1/monitoring/metrics` | `server.{id}.view` | — | `server_id` (required), `limit` (default `100`, 1–10000) | `200 list[dict]` | `tps`, `players`, `ram_used_mb`, `cpu_percent`, `timestamp` |
-| `GET` | `/api/v1/monitoring/host-resources` | Bearer + Owner/admin/server_admin | — | — | `200 dict` | Host CPU/RAM budget and per-server allocation; viewers get `403` |
+| `GET` | `/api/v1/monitoring/host-resources` | Owner/admin/server_admin | — | — | `200 dict` | Observational host CPU/RAM budget and per-server allocation; viewers get `403` |
 | `POST` | `/api/v1/monitoring/alerts/{server_id}` | `server.{id}.settings` | `CreateAlertRuleRequest` | — | `201 dict` | Create alert rule |
-| `GET` | `/api/v1/monitoring/alerts` | Bearer + server `view` scope | — | `server_id` (optional) | `200 list[dict]` | Returns rules for accessible servers |
+| `GET` | `/api/v1/monitoring/alerts` | Authenticated; server `view` scope | — | `server_id` (optional) | `200 list[dict]` | Returns rules for accessible servers |
 | `DELETE` | `/api/v1/monitoring/alerts/{alert_rule_id}` | `settings:write` (contract) | — | — | `204` | Admin/Owner or `settings` access on the rule's server |
 
 `CreateAlertRuleRequest`: `metric_name` (string, required), `condition` (default `"gt"`), `threshold` (float, required), `severity` (default `"warning"`), `cooldown_minutes` (int, default `15`, ≥ 1).
@@ -495,8 +486,8 @@ See the [software support matrix](architecture/ARCHITECTURE.md#software-support)
 
 | Method | Path | Auth / Contract | Response | Notes |
 |---|---|---|---|---|
-| `GET` | `/api/v1/software` | Bearer | `200 list[dict]` | Supported software types (`type`, `name`, `description`, `url`, `supports_versions`) |
-| `GET` | `/api/v1/software/{software_type}/versions` | Bearer | `200 list[string]` | Available versions; `404` for unknown `software_type` |
+| `GET` | `/api/v1/software` | Authenticated | `200 list[dict]` | Supported software types (`type`, `name`, `description`, `url`, `supports_versions`) |
+| `GET` | `/api/v1/software/{software_type}/versions` | Authenticated | `200 list[string]` | Available versions; `404` for unknown `software_type` |
 
 ---
 
@@ -513,6 +504,7 @@ Prefix `/api/v1/servers/{server_id}/files`. Sensitive files (e.g. `.env`) are re
 | `POST` | `/api/v1/servers/{server_id}/files/upload` | `server.{id}.files` | `multipart/form-data` (`file`) | `path` (default `""`) | `201 FileEntryResponse` | Upload file |
 | `GET` | `/api/v1/servers/{server_id}/files/download` | `server.{id}.files.read` | — | `path` (required) | `200 FileResponse` | Download file |
 | `POST` | `/api/v1/servers/{server_id}/files/mkdir` | `server.{id}.files` | — | `path` (required) | `201 FileEntryResponse` | Create directory |
+| `POST` | `/api/v1/servers/{server_id}/files/resolve-addon-config` | `server.{id}.files.read` | `ResolveAddonConfigRequest` | — | `200 ResolveAddonConfigResponse` | Resolve a plugin/mod config directory or file; on a writable branch, imports missing generated Class-B files from the live root |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state` | `server.{id}.files.read` | — | `path` (optional) | `200 list[FileEntryResponse]` | List live-state directory entries |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state/content` | `server.{id}.files.read` | — | `path` (required) | `200 FileContentResponse` | Read live-state file content |
 | `PUT` | `/api/v1/servers/{server_id}/files/live-state/content` | `server.{id}.files` | `WriteFileContentRequest` | `path` (required) | `200 FileContentResponse` | Write live-state file content |
@@ -534,8 +526,8 @@ Prefix `/api/v1/setup`.
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/setup/status` | Public | — | `200 SystemStatusResponse` | Initialization state, `access_mode`, `deployment_profile`, `password_configured`, `auth_mode`, `bootstrap_token_required` |
-| `POST` | `/api/v1/setup/bootstrap` | Public | `BootstrapRequest` | `201 BootstrapResponse` | Single-use Owner creation; `409` once initialized |
-| `POST` | `/api/v1/setup/credentials` | `owner` | `ConfigureCredentialsRequest` | `200 BootstrapResponse` | Sets username/password on a `local_zero_login` instance, issues tokens, and switches auth mode to `jwt` |
+| `POST` | `/api/v1/setup/bootstrap` | Public | `BootstrapRequest` | `201 BootstrapResponse` | Single-use Owner creation; no session issued; continue to Login |
+| `POST` | `/api/v1/setup/credentials` | `owner` | `ConfigureCredentialsRequest` | `200 BootstrapResponse` | Sets credentials, revokes Local authority, and requires explicit login |
 | `PUT` | `/api/v1/setup/access-mode` | `owner` | `AccessModeRequest` | `200 SystemStatusResponse` | Flips `LOCAL` ↔ `GLOBAL`; `400` if uninitialized |
 
 ### Registration behavior by access mode
@@ -587,8 +579,8 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/exposure/agent` | `exposure.credentials.manage` | — | `200 dict` | Global Playit.gg / tunnel agent status |
-| `POST` | `/api/v1/exposure/agent/claim` | `owner` | `dict` | `200 dict` | Claim Playit.gg agent |
+| `GET` | `/api/v1/exposure/agent` | `exposure.credentials.manage` | — | `200 dict` | Host status; `claim_code` and `claim_url` are available only during an active claim. |
+| `POST` | `/api/v1/exposure/agent/claim` | `owner` | — | `201 dict` | Use `?restart=true` to replace an active claim. If cleanup fails, retry or remove tunnels manually. `?force=true` skips cleanup and may leave public tunnels on the account. |
 | `POST` | `/api/v1/exposure/agent/reset` | `owner` | — | `200 dict` | Reset Playit.gg agent state |
 | `POST` | `/api/v1/exposure/agent/reconcile` | `exposure.credentials.manage` | — | `200 dict` | Reconcile agent runtime |
 | `POST` | `/api/v1/exposure/stop-all` | `owner` | — | `200 dict` | Stop all active exposure tunnels |
@@ -683,23 +675,13 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/servers/{server_id}/versioning/test-definitions` | `server:version:read` | — | `200 list[dict]` | List test definitions |
-| `POST` | `/api/v1/servers/{server_id}/versioning/test-definitions` | `server:test:configure` | `dict` | `201 dict` | Create test definition |
-| `GET` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:version:read` | — | `200 dict` | Get test definition |
-| `PUT` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:test:configure` | `dict` | `200 dict` | Update test definition |
-| `DELETE` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:test:configure` | — | `204` | Delete test definition |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests` | `server:version:read` | — | `200 list[dict]` | List test runs |
-| `POST` | `/api/v1/servers/{server_id}/versioning/tests` | `server:test:execute` | `dict` | `201 dict` | Execute test run |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}` | `server:version:read` | — | `200 dict` | Get test run status |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}/evidence` | `server:version:read` | — | `200 dict` | Get test run evidence bundle |
-| `POST` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}/discard` | `server:test:execute` | — | `200 dict` | Discard test run |
 
 ### Live Refresh, Rollback, Class-C Vault & Secrets
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:read` | — | `200 dict` | Get refresh/pin status |
-| `POST` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:commit` | `dict` (optional) | `200 dict` | Refresh live state from Git |
+| `POST` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:commit` | `dict` (optional) | `200 dict` | Apply the reviewed files with `edit_selection`. Use `start_after_apply` to restart and `run_health_gate` to verify startup. With `background=true`, follow `operation_id` for the final outcome. |
 | `POST` | `/api/v1/servers/{server_id}/versioning/refresh/release-pins` | `server:version:commit` | — | `200 dict` | Release refresh recovery pins |
 | `POST` | `/api/v1/servers/{server_id}/versioning/rollback` | `server:version:commit` | `dict` | `200 dict` | Rollback to target commit/snapshot |
 | `POST` | `/api/v1/servers/{server_id}/versioning/upgrade/confirm` | `server:version:commit` | `dict` | `200 dict` | Confirm staged versioning upgrade |
@@ -732,21 +714,21 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/versioning/settings` | `server:version:read` | — | `200 dict` | Get versioning settings |
-| `PUT` | `/api/v1/servers/{server_id}/versioning/settings` | `server:test:configure` | `dict` | `200 dict` | Update versioning settings |
+| `PUT` | `/api/v1/servers/{server_id}/versioning/settings` | `server:version:commit` | `dict` | `200 dict` | Update versioning settings |
 | `GET` | `/api/v1/servers/{server_id}/versioning/preflight` | `server:version:read` | — | `200 dict` | Run versioning preflight checks |
 
 ### Modpacks, Change Version & Mode Conversion
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `POST` | `/api/v1/servers/{server_id}/modpacks/inspect` | `server.{id}.write` | `multipart/form-data` | `200 ModpackInspectResponse` | Inspect `.mrpack` or CurseForge `.zip` manifest |
-| `POST` | `/api/v1/servers/{server_id}/modpacks/install` | `server.{id}.write` | `ModpackInstallRequest` (JSON) | `200` or `202 ModpackInstallResponse` | POSIX only; `202` if `async_mode` is set |
+| `POST` | `/api/v1/servers/{server_id}/modpacks/inspect` | `server.{id}.write` | `multipart/form-data` | `200 ModpackInspectResponse` | Inspect one uploaded `.mrpack` or CurseForge `.zip`, or a Modrinth version |
+| `POST` | `/api/v1/servers/{server_id}/modpacks/install` | `server.{id}.write` | `ModpackInstallRequest` (JSON) | `200` or `202 ModpackInstallResponse` | POSIX only; `202` with `async_mode: true` |
 | `GET` | `/api/v1/servers/{server_id}/upgrades` | `server.{id}.view` | — | `200 list[dict]` | List Change Version upgrade plans |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/plan` | `server.{id}.write` | `dict` | `201 dict` | Compute Change Version upgrade plan |
 | `GET` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}` | `server.{id}.view` | — | `200 dict` | Get upgrade plan details |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/manual-upload` | `server.{id}.write` | `multipart/form-data` | `200 dict` | Supply manual-download mod JAR |
-| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/prepare-test` | `server.{id}.write` | — | `200 dict` | Stage upgrade in isolated test branch |
-| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/apply` | `server.{id}.write` | — | `200 dict` | Apply upgrade to live server |
+| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/prepare-test` | `server.{id}.write` | Optional `PrepareUpgradeTestRequest` (JSON) | `200` or `202 PrepareUpgradeTestResponse` | Stage an upgrade in an isolated Advanced Mode test branch; `202` with `async_mode: true` |
+| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/apply` | `server.{id}.write` | Optional `ApplyUpgradeRequest` (JSON) | `200` or `202 ServerUpgradeResponse` | Apply to the selected target; `202` with `async_mode: true` |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/confirm` | `server.{id}.write` | — | `200 dict` | Confirm upgrade after health gate |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/rollback` | `server.{id}.write` | — | `200 dict` | Rollback upgrade |
 | `GET` | `/api/v1/servers/{server_id}/p55-settings` | `server.{id}.view` | — | `200 dict` | Get modpack/upgrade policy settings |
@@ -754,7 +736,13 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `POST` | `/api/v1/servers/{server_id}/convert/to-advanced` | `server.versioning.manage` | — | `200 dict` | Convert Simple Mode server to Advanced Mode |
 | `POST` | `/api/v1/servers/{server_id}/convert/to-simple` | `server.versioning.manage` | — | `200 dict` | Convert Advanced Mode server to Simple Mode |
 
-`p55-settings` is the current v0.1.0 path for modpack and Change Version policy. A descriptive path rename is tentative for v0.1.1.
+- **Inspect:** Send exactly one of `file` or `modrinth_version_id`. If `modrinth_project_id` is supplied with a version ID, the server checks the association against Modrinth. For a remote archive, an optional `inspection_id` UUID correlates live `ModpackArchiveProgressEvent` messages on the server WebSocket channel. The event sends the UUID as lowercase hex without separators, plus `bytes_done`, `bytes_total` (which may be `null`), `speed_bps` (measured over a recent rolling window, so a stalled transfer reports `0`), `status` (`downloading`, `stalled`, or `retrying`), `retry_attempt`, and `max_retries`. A stalled archive download automatically retries with HTTP Range resume.
+- **Install:** Set `async_mode: true` to return `202` with an `operation_id` while installation runs (the panel does this by default). Direct API calls default to `async_mode: false` and wait for completion. `excluded_paths` excludes archive entries by canonical relative path; `timeout_seconds` overrides the 45-minute operation timeout (60–7200 seconds).
+- **Prepare test:** `force_upgrade_world` defaults to `false`. Set it to `true` with `start_test: true` (the default) to run a one-shot `--forceUpgrade` rehearsal before the test server starts. Only forward Minecraft upgrades are eligible. `force_upgrade_timeout_seconds` accepts 300–7200 seconds and defaults to 1800 when rehearsing, capped by the operation timeout.
+
+Health Gate Check 4 (`world_nbt`) verifies world metadata (`DataVersion` in `level.dat`), not every region. Check 1 (`startup_log`) scans startup logs for chunk and region errors; `force_upgrade_world` opts into chunk conversion and a full conversion-log scan on a disposable export. See [ADR-0020](decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md).
+
+`p55-settings` is the path for modpack and Change Version policy. The download-host list applies only to this server's verified downloads. `health_gate_boot_timeout_seconds` reads and updates the same server override as `startup_timeout_seconds` (30–1800 seconds). Set `startup_timeout_seconds` to `null` on the server to inherit the panel startup timeout (600 seconds by default). Startup monitoring and post-deployment boot checks use that effective value.
 
 ---
 
@@ -764,9 +752,12 @@ Prefix `/api/v1/lec`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/lec/entries` | `settings:read` | — | `200 list[dict]` | List cached Forge/NeoForge/Fabric/Quilt loader entries |
+| `GET` | `/api/v1/lec/entries` | `settings:read` | — | `200 list[dict]` | List cached loaders; `used_by` includes the IDs and names of servers whose live lock or current branches reference each loader. `reference_status` is `in_use`, `orphaned` (referenced only by leftover host data from a deleted server), or `unused`; `orphan_server_ids` lists the deleted-server IDs for orphaned entries |
+| `GET` | `/api/v1/lec/usage` | `settings:read` | — | `200 dict` | Files on disk: `loader_bytes`, `modpack_bytes`, `modpack_file_count`, `orphaned_server_count`, and `orphaned_bytes` (leftover per-server host data for deleted servers) |
 | `POST` | `/api/v1/lec/prewarm` | `settings:write` | `dict` | `200 dict` | Prewarm loader environment cache |
-| `POST` | `/api/v1/lec/gc` | `settings:write` | — | `200 dict` | Run LEC garbage collection |
+| `POST` | `/api/v1/lec/gc` | `settings:write` | `scope`, `min_age_days`, optional `lec_key`, `confirm_in_use`, and `purge_orphans` | `200 dict` | Clean both caches (`all`), only `loaders`, or only `modpacks`. A loader in use by a live server can be removed only by key with explicit confirmation; an orphaned loader can be removed by key without that confirmation. With `purge_orphans`, leftover per-server host data for deleted servers is removed first, then newly unreferenced loaders and files are pruned; live servers and local snapshots keep the data they reference. Deployed files are not changed. |
+
+Modpack cache cleanup excludes files referenced by server lockfiles, reachable Git history, and local snapshots. It also keeps files less than seven days old and files with other hard links. Cleanup is blocked while an operation is active.
 
 ---
 
@@ -809,7 +800,8 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 | Method | Path | Auth / Visibility | Response | Notes |
 |---|---|---|---|---|
 | `GET` | `/health` | Public | `200 dict` | Liveness: `{"status":"ok","version":"0.1.0","database":"connected","uptime_seconds":142}` (example uptime) |
-| `GET` | `/metrics` | Loopback or Bearer (`admin`/`owner`) | `200 text/plain` | Prometheus metrics (`403` for non-admin remote callers; `501` if `prometheus_client` unavailable) |
+| `GET` | `/api/v1/system/connectivity` | Authenticated | `200 dict` | Host internet check: `online`, ISO `checked_at`, `latency_ms` (null offline). Cached 45 seconds; `?refresh=true` rechecks. Set `ONX_CONNECTIVITY_DISABLED=1` to suppress outbound checks and report offline. |
+| `GET` | `/metrics` | Local profile: direct loopback or authenticated admin/Owner | `200 text/plain` | Prometheus metrics; not exposed on VPS |
 | `GET` | `/.well-known/jwks.json` | Public | `200 dict` | JWKS for RS256 public keys |
 | `GET` | `/docs` | Public contract; runtime gate below | `200 text/html` | Swagger UI |
 | `GET` | `/docs/oauth2-redirect` | Public contract; runtime gate below | `200 text/html` | Swagger OAuth2 redirect helper |
@@ -824,13 +816,13 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 
 | Method | Path | Auth / Contract |
 |---|---|---|
-| `WS` | `/ws` | JWT query parameter or eligible `local_zero_login`; externally enforced |
+| `POST` | `/api/v1/ws/ticket` | Same-origin browser session or proven Local Owner; returns one short-lived ticket |
+| `WS` | `/ws` | Exactly `onx.v1` and `ticket.<opaque>` offered as subprotocols; server selects `onx.v1` |
 
-- **Authentication:** Pass the access JWT as `/ws?token=<jwt>`. If omitted or empty, the endpoint attempts local auto-auth. If the caller is ineligible or the JWT is invalid or expired, the endpoint rejects the upgrade before accepting the socket.
-- **Transport:** Use `wss://` outside direct local development. The URL contains a credential: omit the query string or redact `token` in access logs and traces for `/ws`, including at the bundled Nginx proxy and application server. Don't log full upgrade URLs.
+- **Authentication:** Request a new ticket before each connection. It is single-use, valid for 30 seconds before admission, and bound to the exact Origin (scheme, host, port) and current session or Local authority. Do not put credentials in the URL or log subprotocol headers. Use WSS for remote panels.
 - **Framing:** Client sends text JSON; server sends binary UTF-8 JSON. The outgoing serializer limits payloads to 256 KiB.
 - **Limits:** 50 channel subscriptions and 50 messages per second per connection (`RATE_LIMITED` when exceeded).
-- **Token lifetime:** See [WebSocket token lifetime](architecture/SECURITY.md#websocket-token-lifetime) for JWT expiry, the no-`exp` fallback, and the local zero-login session window.
+- **Lifetime:** Admission does not extend browser session idle time. The socket closes when access-cookie/session validity expires, including on quiet connections, and on revocation. Reconnect with a new ticket; operation status is recovered from REST, not from a guaranteed stream replay.
 
 ### Client → server messages
 
@@ -839,7 +831,6 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 | `ping` | `{}` | Keepalive; replies `pong` |
 | `subscribe` | `{"channels":["server:abc","metrics:abc"]}` | Subscribe to authorized channels |
 | `unsubscribe` | `{"channels":["metrics:abc"]}` | Unsubscribe |
-| `refresh_token` | `{"token":"<new-access-jwt>"}` | Update session with a fresh access JWT for the same user, not a REST refresh token |
 | `exec_input` | `{"target_type":"server","target_id":"abc","input":"..."}` | Send input to a server (default) or a test run (`target_type: "test"`). Requires console rights and, for tests, versioning rights |
 | `exec_resize` | `{"cols":120,"rows":40}` | No-op: replies `exec_resize_ack` with the dimensions (defaults `80` by `24`) but does not resize a PTY |
 
@@ -857,7 +848,6 @@ Unknown message types and invalid payloads return an `error` message (`UNKNOWN_T
 | `exec_result` | `{"target_id":"abc","target_type":"server","output":"...","exit_code":0}` | Success; failures are `error` frames |
 | `exec_resize_ack` | `{"cols":120,"rows":40}` | Echoed dimensions; no target ID |
 | `error` | `{"code":"PERMISSION_DENIED","message":"..."}` | Protocol or operation error |
-| `auth_expired` | `{}` | The authentication deadline passed; sent in response to a valid message other than `refresh_token` |
 
 `state` (`server_id`, `status`) and `metrics` (`server_id`, `tps`, `players`, `ram_mb`) are serializer-only formats. The live dispatcher sends `event` for state changes and `metrics_batch` for metrics samples; clients should not expect `state` or `metrics` on the wire.
 

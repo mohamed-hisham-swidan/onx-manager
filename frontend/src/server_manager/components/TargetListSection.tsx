@@ -29,6 +29,7 @@ export function TargetListSection({
   onDeleteTarget,
   isCreatingTarget = false,
   isUpdatingTargetAddress = false,
+  isDeletingTarget = false,
   isReadOnly = false,
 }: TargetListSectionProps) {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -53,18 +54,16 @@ export function TargetListSection({
   };
 
   return (
-    <div className="space-y-4">
-      {/* Section Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border-default pb-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h3 className="text-base font-semibold text-text-primary">
-              Service Targets & Port Mappings
-            </h3>
-            <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-surface-muted text-text-secondary font-medium">
-              {targets.length} {targets.length === 1 ? "Target" : "Targets"}
-            </span>
-          </div>
+    <section aria-label="Ports & Targets" className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Icon name="network" size={16} className="shrink-0 text-text-accent" />
+          <h3 className="text-sm font-semibold text-text-primary">
+            Ports &amp; Targets
+          </h3>
+          <span className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-xs font-medium tabular-nums text-text-secondary">
+            {targets.length} {targets.length === 1 ? "Target" : "Targets"}
+          </span>
         </div>
 
         {!isReadOnly && isEnabled && (
@@ -88,20 +87,24 @@ export function TargetListSection({
               target={target}
               onEditAddress={(t) => setEditingTarget(t)}
               onRemoveTarget={(targetId) => onDeleteTarget(targetId)}
-              isReadOnly={isReadOnly}
+              isDeleting={isDeletingTarget}
+              isReadOnly={isReadOnly || (
+                target.service_type === "java" && exposure?.method === "port_forward" &&
+                exposure.upnp_status !== "MANUAL" && Boolean(target.public_address)
+              )}
             />
           ))}
         </div>
       ) : (
-        <div className="rounded-xl border border-dashed border-border-default p-8 text-center">
-          <Icon name="activity" size={28} className="mx-auto text-text-muted mb-2" />
-          <p className="text-sm font-medium text-text-secondary">
-            No active targets configured
-          </p>
-          <p className="text-xs text-text-muted mt-1 max-w-sm mx-auto">
+        <div className="rounded-lg border border-border-subtle bg-surface-page px-3 py-2.5">
+          <p className="text-xs leading-relaxed text-text-muted">
+            <span className="font-medium text-text-secondary">No active targets configured</span>
+            {" · "}
             {isEnabled
-              ? "Select an exposure method and apply changes to provision primary Java and companion service targets."
-              : "Enable an exposure method above to publish this server to the internet."}
+              ? "Apply an exposure method to provision the primary game target."
+              : isReadOnly
+                ? "Public access is disabled."
+                : "Enable an exposure method to publish this server."}
           </p>
         </div>
       )}
@@ -124,6 +127,6 @@ export function TargetListSection({
         target={editingTarget}
         isSubmitting={isUpdatingTargetAddress}
       />
-    </div>
+    </section>
   );
 }

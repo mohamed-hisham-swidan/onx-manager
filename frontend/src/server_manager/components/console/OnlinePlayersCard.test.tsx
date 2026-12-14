@@ -48,5 +48,40 @@ describe("OnlinePlayersCard", () => {
       expect(screen.getByText("Alex")).toBeInTheDocument();
     });
     expect(screen.getByTestId("online-players-count")).toHaveTextContent("2 / 20");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("region", { name: "Online players" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("refresh-players-btn")).toHaveFocus();
+  });
+
+  it("queries the roster on the branch when a branch is provided", async () => {
+    mockSendServerCommand.mockResolvedValueOnce({
+      success: true,
+      output: "There are 1 of a max of 20 players online: Steve",
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={qc}>
+        <OnlinePlayersCard
+          serverId="srv-1"
+          branch="dev"
+          isRunning={true}
+          livePlayersCount={1}
+          maxPlayers={20}
+          canConsole={true}
+        />
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByTestId("refresh-players-btn"));
+
+    await waitFor(() => expect(screen.getByText("Steve")).toBeInTheDocument());
+    expect(mockSendServerCommand).toHaveBeenCalledWith(
+      "srv-1",
+      { command: "list" },
+      "dev",
+    );
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("1 / 20");
   });
 });

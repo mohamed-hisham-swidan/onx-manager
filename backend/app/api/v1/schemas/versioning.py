@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.api.v1.schemas.common import BaseResponse
+from app.modules.versioning.application.edit_preview import EditSelection
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
@@ -15,6 +16,7 @@ class CreateBranchRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     head_commit_id: str | None = None
     from_commit: str | None = Field(default=None, max_length=64)
+    move_dirty_from: str | None = Field(default=None, max_length=100)
 
     @field_validator("from_commit")
     @classmethod
@@ -79,6 +81,8 @@ class CommitResponse(BaseResponse):
     changes_summary: dict[str, Any] | None = None
     warnings: list[Any] = Field(default_factory=list)
     noop: bool = False
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
 
 class CreateTagRequest(BaseModel):
@@ -122,140 +126,33 @@ class DiffResponse(BaseResponse):
     to_commit_id: str
     has_changes: bool
     server_type: dict[str, str] | None = None
+    loader_version: dict[str, str] | None = None
     minecraft_version: dict[str, str] | None = None
     java_args: dict[str, str] | None = None
     configs: dict[str, Any]
     env_vars: dict[str, Any]
     mods: dict[str, Any]
+    version_changed: bool = False
+    loader_changed: bool = False
+    core_jar_changed: bool = False
+    source_version: str | None = None
+    target_version: str | None = None
+    runtime_changes: str | None = None
+    plugins_mods_changed: int = 0
+    config_files_changed: int = 0
+    settings_changed: bool = False
+    settings_changed_count: int = 0
+    commits_ahead: int = 0
 
 
-class RunIsolatedTestRequest(BaseModel):
-    commit_id: str | None = None
-    bot_count: int | None = None
-    duration_minutes: int | None = None
-    placement_mode: str | None = None
-    bot_tech: str | None = None
-    test_definition_id: str | None = None
-
-
-class TestRunResponse(BaseResponse):
-    id: str
-    server_id: str
-    commit_id: str
-    node_id: str
-    status: str
-    ephemeral_port: int | None = None
-    log_output: str | None = None
-    failure_reason: str | None = None
-    created_at: str
-    expires_at: str | None = None
-    bot_count: int
-    duration_minutes: int
-    placement_mode: str
-    bot_tech: str
-    runtime_id: str | None = None
-    test_definition_id: str | None = None
-    artifacts_purged: bool = False
-    evidence_bundle: dict[str, Any] | None = None
-    reserved_ram_mb: int | None = None
-    reserved_cores: int | None = None
-    operation_id: str | None = None
-
-
-class TestDefinitionCreateRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=100)
-    description: str = Field(default="", max_length=500)
-    server_type: str = Field(default="vanilla", min_length=1, max_length=50)
-    bot_technology: str = Field(default="mineflayer")
-    bot_count: int = Field(default=5, ge=0, le=100)
-    duration_seconds: int = Field(default=60, ge=10, le=3600)
-    join_stagger_seconds: float = Field(default=1.0, ge=0.0)
-    connect_grace_seconds: int = Field(default=20, ge=0)
-    placement_mode: str = Field(default="sidecar")
-    assertion_rules: dict[str, Any] = Field(default_factory=dict)
-    timeout_seconds: int = Field(default=300, ge=30, le=7200)
-
-    @field_validator("assertion_rules")
-    @classmethod
-    def validate_assertion_rules(cls, v: dict[str, Any]) -> dict[str, Any]:
-        if v:
-            from app.modules.versioning.domain.value_objects import AssertionRulesConfig
-
-            AssertionRulesConfig.from_dict(v)
-        return v
-
-
-class TestDefinitionUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=100)
-    description: str | None = Field(default=None, max_length=500)
-    server_type: str | None = Field(default=None, min_length=1, max_length=50)
-    bot_technology: str | None = None
-    bot_count: int | None = Field(default=None, ge=0, le=100)
-    duration_seconds: int | None = Field(default=None, ge=10, le=3600)
-    join_stagger_seconds: float | None = Field(default=None, ge=0.0)
-    connect_grace_seconds: int | None = Field(default=None, ge=0)
-    placement_mode: str | None = None
-    assertion_rules: dict[str, Any] | None = None
-    timeout_seconds: int | None = Field(default=None, ge=30, le=7200)
-
-    @field_validator("assertion_rules")
-    @classmethod
-    def validate_assertion_rules(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
-        if v is not None:
-            from app.modules.versioning.domain.value_objects import AssertionRulesConfig
-
-            AssertionRulesConfig.from_dict(v)
-        return v
-
-
-class TestDefinitionResponse(BaseResponse):
-    id: str
-    server_id: str
-    name: str
-    description: str = ""
-    server_type: str = "vanilla"
-    bot_technology: str = "mineflayer"
-    bot_count: int = 5
-    duration_seconds: int = 60
-    join_stagger_seconds: float = 1.0
-    connect_grace_seconds: int = 20
-    placement_mode: str = "sidecar"
-    assertion_rules: dict[str, Any] = Field(default_factory=dict)
-    timeout_seconds: int = 300
-    created_at: str
-    updated_at: str
-
-
-class EvidenceBundleResponse(BaseResponse):
-    test_id: str
-    server_id: str
-    commit_id: str
-    runtime: dict[str, Any] = Field(default_factory=dict)
-    assertions: dict[str, Any] = Field(default_factory=dict)
-    crash_analysis: dict[str, Any] = Field(default_factory=dict)
-    log_tail: list[str] = Field(default_factory=list)
-
-
-class BotSettingsRequest(BaseModel):
+class VersioningSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    bot_count: int | None = None
-    duration_minutes: int | None = None
-    bot_tech: str | None = None
-    placement_mode: str | None = None
     previous_tree_retention: str | int | None = None
 
 
-class BotSettingsResponse(BaseResponse):
+class VersioningSettingsResponse(BaseResponse):
     server_id: str
-    bot_count: int | None = None
-    duration_minutes: int | None = None
-    bot_tech: str | None = None
-    placement_mode: str | None = None
-    effective_bot_count: int
-    effective_duration_minutes: int
-    effective_bot_tech: str
-    effective_placement_mode: str
     previous_tree_retention: str = "until_health_gate"
 
 
@@ -383,7 +280,7 @@ class BranchProtectionResponse(BaseResponse):
     policy: BranchProtectionPolicySchema | None = None
 
 
-# --- P3-4 Batch B schemas ---
+# --- Refresh, rollback, and Class-C schemas ---
 
 
 class RefreshJournalSummaryResponse(BaseModel):
@@ -412,17 +309,23 @@ class RefreshStateResponse(BaseModel):
     can_rollback: bool = False
     previous_tree_retention: str = "until_health_gate"
     live_commit_sha: str | None = None
+    main_sync_state: Literal["current", "sync", "conflict", "dirty_main", "diverged"] | None = None
 
 
 class RefreshServerHttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    edit_selection: EditSelection | None = None
     target_main_sha: str | None = Field(default=None, min_length=1, max_length=64)
     retention_policy: str | int | None = None
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
     background: bool = False
-    run_health_gate: bool = True
+    run_health_gate: bool = False
+    start_after_apply: bool = False
+    apply_to_live: bool = True
+    allow_unknown_runtime_override: bool = Field(default=False, strict=True)
+    runtime_override_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class RefreshServerResponse(BaseModel):
@@ -433,6 +336,9 @@ class RefreshServerResponse(BaseModel):
     operation_id: str | None = None
     rolled_back: bool = False
     error: str | None = None
+    commit_sha: str | None = None
+    target_main_sha: str | None = None
+    applied_to_live: bool = True
 
 
 class RollbackRefreshHttpRequest(BaseModel):
@@ -443,7 +349,9 @@ class RollbackRefreshHttpRequest(BaseModel):
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
     background: bool = False
-    run_health_gate: bool = True
+    run_health_gate: bool = False
+    allow_unknown_runtime_override: bool = Field(default=False, strict=True)
+    runtime_override_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class RollbackRefreshResponse(BaseModel):
@@ -551,7 +459,7 @@ class DeleteSecretResponse(BaseModel):
     status: str = "deleted"
 
 
-# --- P4-3 schemas ---
+# --- Data template, port set, branch runtime, and activity schemas ---
 
 class DataTemplateResponse(BaseResponse):
     id: str
@@ -630,6 +538,13 @@ class BranchRuntimeStatusResponse(BaseResponse):
     data_template_id: str | None = None
     allow_public_test_join: bool = False
     container_liveness: bool | None = None
+    pid: int | None = None
+    internal_ip: str | None = None
+    container_id: str | None = None
+    java_version: str | None = None
+    uptime_seconds: float = 0.0
+    restart_count: int = 0
+    started_at: float | None = None
     port_set: PortSetSchema | None = None
     worktree_locked: bool = False
     worktree_lock_reason: str | None = None
@@ -733,7 +648,7 @@ class BranchConsoleCommandResponse(BaseResponse):
     output: str
 
 
-# --- P5-3 GitHub sync schemas ---
+# --- GitHub sync schemas ---
 
 
 class GenerateGitHubDeployKeyRequest(BaseModel):

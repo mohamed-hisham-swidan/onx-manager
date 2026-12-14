@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 
-class RuntimeError_(Exception):
+class RuntimeError_(Exception):  # noqa: N801, N818
     def __init__(
         self,
         message: str = "",
@@ -280,15 +280,23 @@ class InstallerExecutionError(InstallerProvisionError):
         detail: str = "",
         exit_code: int | None = None,
         timed_out: bool = False,
+        output_tail: str = "",
     ) -> None:
         self.exit_code = exit_code
         self.timed_out = timed_out
+        self.output_tail = output_tail
+        enriched_detail = detail
+        if output_tail:
+            enriched_detail = f"{detail}\n--- installer output (tail) ---\n{output_tail}"
+        diagnostics: dict[str, Any] = {"exit_code": exit_code, "timed_out": timed_out}
+        if output_tail:
+            diagnostics["output_tail"] = output_tail
         super().__init__(
-            f"Installer execution failed: {detail}",
+            f"Installer execution failed: {enriched_detail}",
             code="INSTALLER_EXECUTION_ERROR",
             server_id=server_id,
-            detail=detail,
-            diagnostics={"exit_code": exit_code, "timed_out": timed_out},
+            detail=enriched_detail,
+            diagnostics=diagnostics,
         )
 
 
@@ -297,7 +305,8 @@ class InsufficientDiskError(InstallerProvisionError):
         self.free_mb = free_mb
         self.required_mb = required_mb
         super().__init__(
-            f"Insufficient disk space for install: {free_mb} MB free, need at least {required_mb} MB",
+            f"Insufficient disk space for install: {free_mb} MB free, "
+            f"need at least {required_mb} MB",
             code="INSUFFICIENT_DISK",
             server_id=server_id,
             diagnostics={"free_mb": free_mb, "required_mb": required_mb},

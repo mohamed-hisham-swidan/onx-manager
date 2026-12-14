@@ -9,6 +9,8 @@ from app.modules.server.infrastructure.signal_detection import (
     poll_boot_signals,
 )
 
+pytestmark = pytest.mark.no_isolated_db
+
 
 @pytest.mark.asyncio
 async def test_poll_boot_signals_timeout_formats_markers_cleanly() -> None:

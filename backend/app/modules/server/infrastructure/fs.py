@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from app.core.fs_utils import assert_inside_root
+from app.core.safe_paths import check_windows_path
 
 logger = logging.getLogger(__name__)
 
@@ -99,30 +100,41 @@ class LocalFileSystem(FileSystem):
     @staticmethod
     def _force_rm_error_handler(func, path, _exc):
         try:
-            if os.path.exists(path):
-                os.chmod(path, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.exists(path):
+                os.chmod(path, 0o700, follow_symlinks=False)
                 func(path)
         except Exception:
             pass
 
     def delete(self, path: str) -> None:
         p = Path(path)
-        if p.is_dir():
+        if p.is_symlink():
+            p.unlink()
+        elif p.is_dir():
             self.delete_dir(path)
         elif p.exists():
             try:
                 p.unlink()
             except PermissionError:
-                try:
-                    os.chmod(p, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                    p.unlink()
-                except Exception:
-                    pass
-            if p.exists():
-                raise PermissionError(f"File could not be completely removed: {path}")
+                self._force_rm_error_handler(os.unlink, p, None)
+                if os.path.lexists(p):
+                    raise PermissionError(f"File could not be completely removed: {path}") from None
 
     @staticmethod
     def _try_docker_root_cleanup(p: Path) -> None:
+        from app.core.config import AppSettings
+        from app.modules.server.infrastructure.providers.docker import resolve_host_mount_path
+
+        root = Path(AppSettings().servers_data_dir).resolve()
+        if p.is_symlink() or not p.is_dir() or p.absolute() != p.resolve():
+            return
+        if root not in p.resolve().parents:
+            return
+        source = resolve_host_mount_path(p.resolve())
+        if not Path(source).is_absolute() or any(c in source for c in (",", '"', "\n")):
+            return
         docker_bin = shutil.which("docker")
         if not docker_bin:
             return
@@ -155,8 +167,12 @@ class LocalFileSystem(FileSystem):
                     docker_bin,
                     "run",
                     "--rm",
-                    "-v",
-                    f"{p.resolve()}:/target",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges:true",
+                    "--network=none",
+                    "--pids-limit=64",
+                    "--mount",
+                    f"type=bind,src={source},dst=/target",
                     chosen_image,
                     "sh",
                     "-c",
@@ -171,34 +187,20 @@ class LocalFileSystem(FileSystem):
 
     def delete_dir(self, path: str, *, root: str | None = None) -> None:
         p = Path(path)
+        if p.is_symlink():
+            if root is not None:
+                assert_inside_root(p.parent, root)
+            p.unlink()
+            return
         if not p.is_dir():
             return
         if root is not None:
             assert_inside_root(p, root)
         shutil.rmtree(p, onexc=self._force_rm_error_handler)
 
-        if p.exists():
-            for root, dirs, files in os.walk(p, topdown=False):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    try:
-                        os.chmod(fpath, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                        os.unlink(fpath)
-                    except Exception:
-                        pass
-                for dname in dirs:
-                    dpath = os.path.join(root, dname)
-                    try:
-                        os.chmod(dpath, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                        os.rmdir(dpath)
-                    except Exception:
-                        pass
-            try:
-                os.chmod(p, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
-                os.rmdir(p)
-            except Exception:
-                pass
-
+        if p.is_symlink():
+            p.unlink()
+            return
         if p.exists() and os.name == "posix":
             self._try_docker_root_cleanup(p)
 
@@ -241,6 +243,8 @@ class LocalFileSystem(FileSystem):
     def write_binary_atomic(self, path: str, content: bytes) -> None:
         dest = Path(path)
         parent = dest.parent
+        if os.name == "nt":
+            check_windows_path(dest)
         self.ensure_dir(str(parent))
         orig_mode: int | None = None
         if dest.exists():

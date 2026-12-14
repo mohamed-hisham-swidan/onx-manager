@@ -76,11 +76,13 @@ _SERVER_TRANSITIONS: dict[ServerStatus, set[ServerStatus]] = {
         ServerStatus.STOPPING,
         ServerStatus.CRASHED,
         ServerStatus.STOPPED,
+        ServerStatus.STARTING,
     },
     ServerStatus.STOPPING: {
         ServerStatus.STOPPED,
         ServerStatus.CRASHED,
         ServerStatus.RUNNING,
+        ServerStatus.STARTING,
     },
     ServerStatus.STOPPED: {
         ServerStatus.STARTING,
@@ -431,6 +433,21 @@ class Server(AggregateRoot):
             pid=self._runtime.pid,
             start_time=self._runtime.start_time,
             running_start_time=self._runtime.running_start_time,
+            restart_count=self._runtime.restart_count,
+            external_id=self._runtime.external_id,
+        )
+        self._updated_at = datetime.now(UTC)
+
+    def revert_to_starting(self) -> None:
+        self._transition_to(ServerStatus.STARTING)
+        self._runtime = RuntimeInfo(
+            status="starting",
+            provider=self._runtime.provider,
+            host=self._runtime.host,
+            port=self._runtime.port,
+            pid=self._runtime.pid,
+            start_time=self._runtime.start_time,
+            running_start_time=None,
             restart_count=self._runtime.restart_count,
             external_id=self._runtime.external_id,
         )

@@ -7,9 +7,11 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.modules.versioning.domain.events import ModpackArchiveProgressEvent
+from app.websocket.authorization import ChannelAuthorizer
 from app.websocket.buffer import BufferedMessage, OfflineMessageBuffer
 from app.websocket.manager import ConnectionRegistry
-from app.websocket.serializers import MessageSerializer
+from app.websocket.serializers import MessageSerializer, WSMessage
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,8 @@ WS_DISPATCH_ALLOWLIST: list[str] = [
     "RecoveryFailedEvent",
     "RecoverySucceededEvent",
     "HealthStatusChangedEvent",
-    # Operations (Phase 5.5 Stage A)
+    "ModpackArchiveProgressEvent",
+    # Operations
     "OperationStartedEvent",
     "OperationStepEvent",
     "OperationLogEvent",
@@ -74,10 +77,12 @@ class EventDispatcher(EventHandler):
         registry: ConnectionRegistry,
         buffer: OfflineMessageBuffer,
         event_bus: EventBus,
+        authorizer: ChannelAuthorizer,
     ) -> None:
         self._registry = registry
         self._buffer = buffer
         self._event_bus = event_bus
+        self._authorizer = authorizer
         self._subscriptions: list[Any] = []
 
     async def start(self, event_types: list[str] | None = None) -> None:
@@ -95,44 +100,51 @@ class EventDispatcher(EventHandler):
     async def handle(self, event: DomainEvent) -> None:
         channels = self._resolve_channels(event)
         message = MessageSerializer.event_to_message(event)
-        serialized = message.to_json()
+        payload = message.data["event"]
+        payload.pop("storage_path", None)
+        if payload.get("event_type") in {"OperationStepEvent", "OperationLogEvent"}:
+            from app.core.persistence.db import database
+            from app.modules.operations.infrastructure.models import OperationModel
 
-        sent = set()
-        for channel in channels:
-            conn_ids = await self._get_connection_ids_for_channel(channel)
-            for cid in conn_ids:
-                if cid in sent:
-                    continue
-                sent.add(cid)
-                ws = await self._registry.get(cid)
-                if ws is not None:
-                    with contextlib.suppress(Exception):
-                        await ws.send_bytes(serialized)
+            async with database.session_factory() as db:
+                row = await db.get(OperationModel, payload["operation_id"])
+                if row is None:
+                    return
+                payload["type"] = str(row.type)
+                payload["server_id"] = row.target_id if row.target_type == "server" else None
+        frames: dict[bool, bytes] = {}
 
-        user_ids_from_disconnected = await self._find_disconnected_user_ids(channels, sent)
+        def frame_for(user_id: str) -> bytes | None:
+            visible = self._authorizer.filter_event(user_id, payload)
+            if visible is None:
+                return None
+            full = visible is payload
+            if full not in frames:
+                frames[full] = WSMessage("event", {"event": visible}).to_json()
+            return frames[full]
+
+        await self._registry.broadcast_channels(channels, frame_for)
+        if isinstance(event, ModpackArchiveProgressEvent):
+            return  # Progress snapshots are superseded by the next sample.
+
+        user_ids_from_disconnected = await self._find_disconnected_user_ids(channels)
         for user_id in user_ids_from_disconnected:
+            visible = self._authorizer.filter_event(user_id, payload)
+            if visible is None:
+                continue
             self._buffer.add(
                 user_id,
                 BufferedMessage(
-                    data=message.to_dict(),
+                    data={"type": "event", "event": visible},
                     timestamp=event.timestamp,
                     channels=list(channels),
                 ),
             )
 
-    async def _get_connection_ids_for_channel(self, channel: str) -> list[str]:
-        async with self._registry._lock:
-            conn_ids = list(self._registry._channel_connections.get(channel, set()))
-        return conn_ids
-
-    async def _find_disconnected_user_ids(
-        self, channels: set[str], sent_connections: set[str]
-    ) -> set[str]:
+    async def _find_disconnected_user_ids(self, channels: set[str]) -> set[str]:
         """Return user IDs that have a channel binding overlapping *channels*
-        but hold no live connection (and were therefore not reached by the
-        send loop).  After the scan, prune stale bindings for offline users
-        whose buffer bucket is empty (no pending data) to prevent unbounded
-        growth.
+        but hold no live connection. After the scan, prune stale bindings for
+        offline users whose buffer bucket is empty (no pending data).
         """
         user_ids: set[str] = set()
         offline_with_no_match: list[str] = []

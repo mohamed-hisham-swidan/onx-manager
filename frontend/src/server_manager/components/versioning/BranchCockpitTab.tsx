@@ -8,7 +8,6 @@ import type {
   DataTemplate,
   GitHubConnectionStatusResponse,
   PortSet,
-  RefreshStateResponse,
   ServerBranch,
 } from "@/server_manager/types";
 
@@ -19,7 +18,8 @@ export interface BranchCockpitTabProps {
   onSelectBranch: (branchName: string) => void;
   branchRuntime: BranchRuntimeStatus | null;
   liveChangesCount: number;
-  refreshState: RefreshStateResponse | null;
+  liveSha: string | null;
+  deploymentKnown: boolean;
   githubStatus: GitHubConnectionStatusResponse | null;
   dataTemplates: DataTemplate[];
   hasPendingSettings: boolean;
@@ -29,6 +29,10 @@ export interface BranchCockpitTabProps {
   onBrowseFiles: (branchName: string) => void;
   onDeployMainToLive: () => void;
   onNewBranch: () => void;
+  mainSyncState?: "current" | "sync" | "conflict" | "dirty_main" | "diverged" | null;
+  serverRunning?: boolean;
+  onRestartMain?: () => void;
+  onResolveLiveConflict?: () => void;
   onOpenSnapshotModal: (branchName: string) => void;
   onOpenMergeModal: (sourceBranch: string) => void;
   onOpenDiffVsMain: (branchName: string) => void;
@@ -67,7 +71,7 @@ export function BranchCockpitTab({
   onSelectBranch,
   branchRuntime,
   liveChangesCount,
-  refreshState,
+  liveSha,
   githubStatus,
   dataTemplates,
   hasPendingSettings,
@@ -77,6 +81,10 @@ export function BranchCockpitTab({
   onBrowseFiles,
   onDeployMainToLive,
   onNewBranch,
+  mainSyncState = null,
+  serverRunning = false,
+  onRestartMain,
+  onResolveLiveConflict,
   onOpenSnapshotModal,
   onOpenMergeModal,
   onOpenDiffVsMain,
@@ -123,11 +131,10 @@ export function BranchCockpitTab({
     (b) => b.name !== "main" && b.status === "archived",
   );
 
-  const liveSha = refreshState?.latest_journal?.target_main_sha || null;
   const mainHeadSha = mainBranch?.head_commit_id || null;
-  const mainHasUndeployed = Boolean(
-    liveSha && mainHeadSha && liveSha !== mainHeadSha,
-  );
+  const syncState =
+    mainSyncState ??
+    (mainHeadSha && liveSha ? (mainHeadSha === liveSha ? "current" : "sync") : null);
 
   const findGitHubBranch = (name: string) =>
     githubStatus?.connected
@@ -143,7 +150,7 @@ export function BranchCockpitTab({
         <section
           data-testid="production-branch-card"
           aria-label="Production branch main"
-          className={`rounded-xl border bg-surface-card p-4 shadow-2xs space-y-3 transition-colors ${
+          className={`rounded-xl border bg-surface-card p-4 sm:p-5 shadow-2xs space-y-3 transition-colors ${
             selectedBranch === "main"
               ? "border-accent-primary/50"
               : "border-border-default"
@@ -159,13 +166,10 @@ export function BranchCockpitTab({
                 <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[11px] font-semibold text-accent-primary">
                   Production
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[11px] font-semibold text-status-success">
-                  <Icon name="lock" size={10} />
-                  Protected
-                </span>
-                {mainHeadSha && (
-                  <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                    HEAD {mainHeadSha.slice(0, 8)}
+                {mainBranch.is_protected === true && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[11px] font-semibold text-status-success">
+                    <Icon name="lock" size={10} />
+                    Protected
                   </span>
                 )}
                 {mainBranch.server_type && (
@@ -194,44 +198,90 @@ export function BranchCockpitTab({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-text-muted">
-                {mainHasUndeployed ? (
-                  <span className="text-status-warning font-medium">
-                    New merged commits on main are ready to deploy to the live server (currently live: {liveSha?.slice(0, 8)}).
-                  </span>
-                ) : liveSha ? (
-                  <span>
-                    Live server is up to date with main ({liveSha.slice(0, 8)}).
-                  </span>
-                ) : (
-                  <span>
-                    Protected production baseline. Create a working branch to test changes safely, then merge to main.
-                  </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
+                {!liveSha && <span>Not deployed</span>}
+                {(liveSha || mainHeadSha) && (
+                  <details>
+                    <summary className="cursor-pointer">Snapshot details</summary>
+                    {liveSha && <code className="block">Live: {liveSha.slice(0, 8)}</code>}
+                    {mainHeadSha && <code className="block">Main: {mainHeadSha.slice(0, 8)}</code>}
+                  </details>
                 )}
-              </p>
+                {syncState === "sync" && (
+                  <span className="font-medium text-status-warning">Pending changes on main.</span>
+                )}
+                {syncState === "conflict" && (
+                  <span className="font-medium text-status-warning">Live file conflict with main.</span>
+                )}
+                {syncState === "diverged" && (
+                  <span className="font-medium text-status-warning">Live diverged from main.</span>
+                )}
+                {syncState === "dirty_main" && (
+                  <span className="font-medium text-status-warning">Uncommitted changes on main.</span>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {canEdit && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canEdit && syncState === "current" && (
                 <button
                   type="button"
-                  onClick={onDeployMainToLive}
+                  disabled
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted opacity-60 cursor-not-allowed"
+                >
+                  Up to date
+                </button>
+              )}
+              {canEdit && syncState === "sync" && serverRunning && (
+                <button
+                  type="button"
+                  onClick={() => (onRestartMain ?? onDeployMainToLive)()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
                 >
-                  <Icon name="upload" size={13} />
-                  Deploy main to Live
+                  <Icon name="restart" size={13} />
+                  Restart
                 </button>
               )}
-              {canEdit && (
+              {canEdit && syncState === "sync" && !serverRunning && (
+                <span
+                  data-testid="main-syncs-on-start"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted"
+                >
+                  Syncs on Start
+                </span>
+              )}
+              {canEdit && syncState === "conflict" && (
                 <button
                   type="button"
-                  onClick={onNewBranch}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
+                  onClick={onResolveLiveConflict}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
                 >
-                  <Icon name="plus" size={13} />
-                  New Branch
+                  Resolve
                 </button>
               )}
+              {syncState === "diverged" && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-page px-2.5 py-1 text-xs font-semibold text-text-muted">
+                  Diverged
+                </span>
+              )}
+              {syncState === "dirty_main" && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-1 text-xs font-semibold text-status-warning">
+                  Pending
+                </span>
+              )}
+              {canEdit &&
+                mainBranch.is_protected !== true &&
+                selectedBranch === "main" &&
+                liveChangesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSnapshotModal("main")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
+                  >
+                    <Icon name="check" size={13} />
+                    Commit changes
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => onBrowseFiles("main")}
@@ -326,7 +376,7 @@ export function BranchCockpitTab({
                 <div
                   key={branch.name}
                   data-testid={`branch-card-${branch.name}`}
-                  className={`rounded-xl border bg-surface-card p-4 shadow-2xs space-y-3 transition-colors ${
+                  className={`rounded-xl border bg-surface-card p-4 sm:p-5 shadow-2xs space-y-4 transition-colors ${
                     isSelected
                       ? "border-accent-primary/60 ring-1 ring-accent-primary/20"
                       : "border-border-default hover:border-border-hover"
@@ -350,7 +400,7 @@ export function BranchCockpitTab({
                         </button>
                         {isSelected && (
                           <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-accent-primary">
-                            Active Context
+                            Selected
                           </span>
                         )}
                         <span
@@ -370,11 +420,6 @@ export function BranchCockpitTab({
                             ? capitalize(runtimeStatus)
                             : "No Container"}
                         </span>
-                        {branch.head_commit_id && (
-                          <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                            HEAD {branch.head_commit_id.slice(0, 8)}
-                          </span>
-                        )}
                         {branch.server_type && (
                           <LoaderBadge loader={branch.server_type} />
                         )}
@@ -438,10 +483,12 @@ export function BranchCockpitTab({
 
                       {/* Sandbox Ports & Commit Strip */}
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
-                        {activeCommitSha && (
-                          <span className="font-mono text-text-secondary">
-                            Serving {activeCommitSha.slice(0, 8)}
-                          </span>
+                        {(branch.head_commit_id || activeCommitSha) && (
+                          <details>
+                            <summary className="cursor-pointer">Snapshot details</summary>
+                            {branch.head_commit_id && <code className="block">Branch: {branch.head_commit_id.slice(0, 8)}</code>}
+                            {activeCommitSha && <code className="block">Running: {activeCommitSha.slice(0, 8)}</code>}
+                          </details>
                         )}
                         {isActive && (
                           <span>
@@ -478,15 +525,15 @@ export function BranchCockpitTab({
                             </button>
                           </span>
                         ) : (
-                          <span>Ports auto-assign on sandbox start</span>
+                          <span>Ports assigned when the sandbox starts</span>
                         )}
                       </div>
                     </div>
                   </div>
 
                   {/* Action Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border-subtle">
+                    <div className="flex flex-wrap items-center gap-2">
                       {canEdit &&
                         (!isActive ? (
                           <button
@@ -520,7 +567,7 @@ export function BranchCockpitTab({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
                         >
                           <Icon name="plus" size={12} />
-                          Save Snapshot
+                          Commit changes
                         </button>
                       )}
 
@@ -765,9 +812,10 @@ export function BranchCockpitTab({
                       Archived
                     </span>
                     {branch.head_commit_id && (
-                      <span className="font-mono text-text-muted">
-                        {branch.head_commit_id.slice(0, 8)}
-                      </span>
+                      <details className="text-text-muted">
+                        <summary className="cursor-pointer">Snapshot details</summary>
+                        <code>{branch.head_commit_id.slice(0, 8)}</code>
+                      </details>
                     )}
                     {branch.created_at && (
                       <span className="text-text-muted">

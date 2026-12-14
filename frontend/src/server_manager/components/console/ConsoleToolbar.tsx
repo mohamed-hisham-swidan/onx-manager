@@ -17,6 +17,7 @@ export interface ConsoleToolbarProps {
   isBooting?: boolean;
   isBranchMode: boolean;
   branch?: string;
+  readOnlyBadge?: string;
   compactHeader: boolean;
   port?: number | null;
   provider?: string | null;
@@ -42,6 +43,7 @@ export interface ConsoleToolbarProps {
   onCopyLogs: () => void;
   onDownloadLogs: () => void;
   onClearLogs: () => void;
+  onShowAllLogs?: () => void;
 }
 
 function getStreamBadge(
@@ -103,6 +105,7 @@ export function ConsoleToolbar({
   isBooting = false,
   isBranchMode,
   branch,
+  readOnlyBadge,
   compactHeader,
   port,
   provider,
@@ -128,6 +131,7 @@ export function ConsoleToolbar({
   onCopyLogs,
   onDownloadLogs,
   onClearLogs,
+  onShowAllLogs,
 }: ConsoleToolbarProps) {
   const inRouter = useInRouterContext();
   const isContainer = provider === "docker" || provider === "container";
@@ -160,7 +164,7 @@ export function ConsoleToolbar({
   ];
 
   return (
-    <div className="bg-terminal-surface border-b border-terminal-border select-none">
+    <div className="@container bg-terminal-surface border-b border-terminal-border select-none">
       {/* Row 1: Console Title, Stream Status & Actions */}
       <div className="flex items-center justify-between px-3.5 py-2 border-b border-terminal-border/60 text-xs flex-wrap gap-2">
         <div className="flex items-center gap-2 text-terminal-text font-sans font-medium text-xs flex-wrap">
@@ -185,6 +189,15 @@ export function ConsoleToolbar({
               className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 font-mono text-[10px] font-semibold text-terminal-info"
             >
               Branch: {branch}
+            </span>
+          )}
+
+          {readOnlyBadge && (
+            <span
+              data-testid="console-readonly-badge"
+              className="inline-flex items-center gap-1 rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[10px] font-semibold text-status-info"
+            >
+              {readOnlyBadge}
             </span>
           )}
 
@@ -261,31 +274,23 @@ export function ConsoleToolbar({
             </button>
           )}
 
-          {/* TPS Pill */}
-          <div
-            data-testid="console-tps-badge"
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-terminal-bg border border-terminal-border font-mono text-[11px]"
-            title={
-              liveTps != null
-                ? `Server Tick Rate: ${liveTps.toFixed(1)} / 20.0 TPS`
-                : "TPS unknown"
-            }
-          >
-            <span className="text-terminal-muted font-sans font-semibold text-[10px] uppercase tracking-wider">
-              TPS
-            </span>
-            <span className={`font-bold ${tpsColorClass}`}>
-              {liveTps != null ? liveTps.toFixed(1) : "—"}
-            </span>
-            {liveTps != null && (
-              <span className="text-[10px] text-terminal-muted">
-                ({Math.min(100, Math.round((liveTps / 20) * 100))}%)
+          {!compactHeader && (
+            <div
+              data-testid="console-tps-badge"
+              className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-terminal-bg border border-terminal-border font-mono text-[11px]"
+              title={liveTps != null ? `Server TPS: ${liveTps.toFixed(1)} TPS` : "Server TPS unknown"}
+            >
+              <span className="text-terminal-muted font-sans font-semibold text-[10px] uppercase tracking-wider">
+                TPS
               </span>
-            )}
-          </div>
+              <span className={`font-bold ${tpsColorClass}`}>
+                {liveTps != null ? `${liveTps.toFixed(1)} TPS` : "— TPS"}
+              </span>
+            </div>
+          )}
 
           {/* Players Pill */}
-          {livePlayers != null && (
+          {!compactHeader && livePlayers != null && (
             <div
               data-testid="console-players-badge"
               className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-terminal-bg border border-terminal-border text-[11px] text-terminal-text font-mono"
@@ -296,7 +301,7 @@ export function ConsoleToolbar({
             </div>
           )}
 
-          <div className="h-3.5 w-px bg-terminal-border mx-0.5 hidden sm:block" />
+          <div className="h-3.5 w-px bg-terminal-border mx-0.5 hidden @md:block" />
 
           {/* ISO Timestamp Toggle */}
           <button
@@ -318,26 +323,26 @@ export function ConsoleToolbar({
           <button
             type="button"
             data-testid="console-copy-btn"
-            disabled={!hasLines}
+            disabled={matchCount === 0}
             onClick={onCopyLogs}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg disabled:opacity-40 transition-colors cursor-pointer"
             title="Copy visible console logs"
           >
             <Icon name="copy" size={12} />
-            <span className="hidden sm:inline">Copy</span>
+            <span className="hidden @md:inline">Copy</span>
           </button>
 
           {/* Download Logs */}
           <button
             type="button"
             data-testid="console-download-btn"
-            disabled={!hasLines}
+            disabled={matchCount === 0}
             onClick={onDownloadLogs}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg disabled:opacity-40 transition-colors cursor-pointer"
             title="Download visible console logs"
           >
             <Icon name="download" size={12} />
-            <span className="hidden sm:inline">Download</span>
+            <span className="hidden @md:inline">Download</span>
           </button>
 
           {/* Open Logs & Crashes Tab */}
@@ -349,7 +354,7 @@ export function ConsoleToolbar({
               title="Open full Logs & Crashes viewer"
             >
               <Icon name="file" size={12} />
-              <span className="hidden sm:inline">Logs</span>
+              <span className="hidden @md:inline">Logs</span>
             </Link>
           ) : (
             <a
@@ -359,14 +364,14 @@ export function ConsoleToolbar({
               title="Open full Logs & Crashes viewer"
             >
               <Icon name="file" size={12} />
-              <span className="hidden sm:inline">Logs</span>
+              <span className="hidden @md:inline">Logs</span>
             </a>
           )}
 
           {/* Clear Logs */}
-          {hasLines && (
-            <button
+          <button
               type="button"
+              disabled={!hasLines}
               data-testid="console-clear-btn"
               onClick={onClearLogs}
               className="px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg transition-colors cursor-pointer"
@@ -374,13 +379,23 @@ export function ConsoleToolbar({
             >
               Clear
             </button>
+          {onShowAllLogs && (
+            <button
+              type="button"
+              data-testid="console-show-all-btn"
+              onClick={onShowAllLogs}
+              className="px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-info hover:bg-terminal-bg transition-colors cursor-pointer"
+              title="Restore previously cleared log lines"
+            >
+              Since Start
+            </button>
           )}
         </div>
       </div>
 
       {/* Row 2: Search, Level Filters & Follow Log */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-terminal-bg/60 text-xs gap-2 flex-wrap">
-        <div className="flex items-center gap-2 flex-1 min-w-[200px] max-w-md">
+        <div className="flex items-center gap-2 flex-1 min-w-[160px] max-w-md">
           <SearchInput
             variant="terminal"
             size="xs"
@@ -427,9 +442,7 @@ export function ConsoleToolbar({
                 }`}
               >
                 <span>{btn.label}</span>
-                {btn.count > 0 && (
-                  <span className="font-mono text-[10px] opacity-85">{btn.count}</span>
-                )}
+                <span className="font-mono text-[10px] tabular-nums">{btn.count}</span>
               </button>
             );
           })}

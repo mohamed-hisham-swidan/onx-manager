@@ -68,3 +68,22 @@ class FileContentResponse(BaseResponse):
 
 class WriteFileContentRequest(BaseModel):
     content: str
+    create_only: bool = False
+
+
+class ResolveAddonConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    addon_kind: Literal["plugin", "mod"]
+    candidates: list[str] = Field(default_factory=list, max_length=20)
+    branch: str | None = None
+    import_if_missing: bool = True
+
+
+class ResolveAddonConfigResponse(BaseResponse):
+    status: Literal["found", "imported", "not_generated", "protected_branch"]
+    path: str | None = None
+    file: str | None = None
+    highlight: str | None = None
+    imported_files: int = 0
+    message: str | None = None

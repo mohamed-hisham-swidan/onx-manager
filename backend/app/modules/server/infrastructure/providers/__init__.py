@@ -8,7 +8,6 @@ from app.modules.server.infrastructure.providers.base import (
     provider_factory,
 )
 from app.modules.server.infrastructure.providers.docker import DockerProvider
-from app.modules.server.infrastructure.providers.remote import SSHProvider
 
 provider_factory.register(DockerProvider())
 
@@ -21,5 +20,4 @@ __all__ = [
     "ProviderFactory",
     "provider_factory",
     "DockerProvider",
-    "SSHProvider",
 ]

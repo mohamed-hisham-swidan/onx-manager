@@ -150,9 +150,9 @@ export function ServerSettingsShell({
 
   return (
     <div className="mx-auto w-full max-w-6xl xl:max-w-[80rem] space-y-4">
-      <div className="flex flex-col lg:flex-row lg:items-stretch gap-6 lg:gap-8">
+      <div className="flex flex-col @4xl:flex-row @4xl:items-stretch gap-6 @4xl:gap-8">
         {/* Mobile & Tablet Search + Single-Row Scrollable Pill Bar */}
-        <div className="lg:hidden space-y-2.5">
+        <div className="@4xl:hidden space-y-2.5">
           <SearchInput
             size="sm"
             preventFormSubmit
@@ -173,6 +173,7 @@ export function ServerSettingsShell({
               return (
                 <button
                   key={item.id}
+                  id={`server-settings-tab-mobile-${item.id}`}
                   ref={(el) => {
                     tabRefs.current[`horizontal-${item.id}`] = el;
                   }}
@@ -223,8 +224,8 @@ export function ServerSettingsShell({
         </div>
 
         {/* Desktop Left Rail */}
-        <aside className="hidden lg:block lg:w-60 shrink-0 lg:border-r lg:border-border-subtle lg:pr-6">
-          <div className="lg:sticky lg:top-6 flex flex-col gap-5">
+        <aside className="hidden @4xl:block @4xl:w-60 shrink-0 @4xl:border-r @4xl:border-border-subtle @4xl:pr-6">
+          <div className="@4xl:sticky @4xl:top-6 flex flex-col gap-5">
             {/* Compact Rail Search */}
             <SearchInput
               size="sm"

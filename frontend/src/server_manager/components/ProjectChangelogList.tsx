@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useMemo, useState } from "react";
 import {
   MARKETPLACE_PAGE_SIZE,
   useProjectVersionsGlobal,
@@ -24,9 +23,13 @@ export function ProjectChangelogList({
   projectId,
   onInstallVersion,
 }: ProjectChangelogListProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const urlPage = Math.max(1, Number(searchParams.get("page")) || 1);
-  const offset = (urlPage - 1) * MARKETPLACE_PAGE_SIZE;
+  const [pageState, setPageState] = useState<{ projectId: string; page: number }>({
+    projectId,
+    page: 1,
+  });
+  const currentPage = pageState.projectId === projectId ? pageState.page : 1;
+  const setCurrentPage = (nextPage: number) => setPageState({ projectId, page: nextPage });
+  const offset = (currentPage - 1) * MARKETPLACE_PAGE_SIZE;
 
   const versionsQuery = useProjectVersionsGlobal(projectId, { offset });
   const { data: versionsData, isLoading, error } = versionsQuery;
@@ -34,16 +37,9 @@ export function ProjectChangelogList({
   const versions = useMemo(() => versionsData?.versions ?? [], [versionsData?.versions]);
   const totalVersions = versionsData?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalVersions / MARKETPLACE_PAGE_SIZE));
+  const clampedPage = Math.min(currentPage, totalPages);
 
   const [showEmptyNotes, setShowEmptyNotes] = useState(false);
-
-  useEffect(() => {
-    if (versionsData && urlPage > totalPages) {
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set("page", String(totalPages));
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [versionsData, urlPage, totalPages, searchParams, setSearchParams]);
 
   const versionsWithNotes = useMemo(
     () => versions.filter((v) => Boolean(v.changelog && v.changelog.trim().length > 0)),
@@ -137,15 +133,15 @@ export function ProjectChangelogList({
             <article
               key={v.version_id}
               data-testid={`changelog-entry-${v.version_id}`}
-              className="relative pl-10"
+              className="relative pl-7 sm:pl-10"
             >
               <span
                 aria-hidden="true"
                 className="absolute left-[11px] top-5 h-2.5 w-2.5 rounded-full border-2 border-accent-primary bg-surface-card"
               />
-              <div className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-3">
+              <div className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 [overflow-wrap:anywhere] sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 font-mono text-xs font-semibold text-accent-primary">
                         {v.version_number}
@@ -167,7 +163,7 @@ export function ProjectChangelogList({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {v.loaders.map((loader) => {
+                      {v.loaders.slice(0, 3).map((loader) => {
                         const display = getLoaderDisplay(loader);
                         return (
                           <span
@@ -200,7 +196,7 @@ export function ProjectChangelogList({
                       type="button"
                       onClick={() => onInstallVersion(v)}
                       aria-label={`Install version ${v.version_number}`}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-accent-primary/30 bg-accent-primary/10 px-3 py-1.5 text-xs font-semibold text-accent-primary transition-colors hover:bg-accent-primary hover:text-accent-contrast-text cursor-pointer"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover cursor-pointer"
                     >
                       <Icon name="plus" size={13} />
                       Install
@@ -223,7 +219,13 @@ export function ProjectChangelogList({
         })}
       </div>
 
-      {totalVersions > 0 && <Pagination totalItems={totalVersions} />}
+      {totalVersions > 0 && (
+        <Pagination
+          totalItems={totalVersions}
+          page={clampedPage}
+          onPageChange={setCurrentPage}
+        />
+      )}
     </div>
   );
 }

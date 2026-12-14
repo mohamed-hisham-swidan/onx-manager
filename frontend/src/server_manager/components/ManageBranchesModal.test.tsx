@@ -234,7 +234,7 @@ describe("ManageBranchesModal Component", () => {
       />
     );
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -268,7 +268,7 @@ describe("ManageBranchesModal Component", () => {
     const confirmBtn = screen.getByRole("button", { name: "Yes, Archive Branch" });
     await user.click(confirmBtn);
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();

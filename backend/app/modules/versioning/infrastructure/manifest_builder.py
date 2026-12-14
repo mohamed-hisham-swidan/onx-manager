@@ -45,8 +45,8 @@ class ManifestBuilder:
     def build_manifest(
         cls,
         server_dir: str | Path,
-        server_type: str = "vanilla",
-        minecraft_version: str = "1.21.1",
+        server_type: str = "",
+        minecraft_version: str = "",
         env_vars: dict[str, str] | None = None,
         java_args: str = "",
     ) -> CommitManifest:
@@ -57,8 +57,9 @@ class ManifestBuilder:
         configs: dict[str, str] = {}
         mods: list[dict[str, Any]] = []
 
-        st = str(server_type.value if hasattr(server_type, "value") else server_type)
-        mv = str(minecraft_version)
+        raw_type = server_type.value if hasattr(server_type, "value") else server_type
+        st = str(raw_type).strip() if raw_type is not None else ""
+        mv = str(minecraft_version).strip() if minecraft_version is not None else ""
         if not s_path.exists():
             return CommitManifest(
                 server_type=st,

@@ -1,7 +1,7 @@
 import React from "react";
 import { Icon } from "@/components/ui/Icon";
 
-export function RestartBadge() {
+function RestartBadge() {
   return (
     <span
       className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium bg-status-warning-bg text-status-warning border border-status-warning-border shrink-0"

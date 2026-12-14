@@ -46,12 +46,14 @@ const DOCKER_ISO_PREFIX_RE = /^(\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z
 // Minecraft / Log4j2 leading timestamp: "[09:51:16 ..."
 const MC_TIME_PREFIX_RE = /^\[(\d{2}:\d{2}:\d{2})\b/;
 
-const ERROR_LEVEL_RE =
-  /\[(?:[^\]]*\/)?(?:ERROR|FATAL|SEVERE)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:ERROR|FATAL|SEVERE)\b|\b(?:ERROR|FATAL|SEVERE):|\b(?:[A-Za-z0-9_.$]*(?:Exception|Error))(?::|\s|$)|^\s*Caused by:|^\s+at\s+[\w.$]+\(/i;
+const EXPLICIT_ERROR_LEVEL_RE =
+  /\[(?:[^\]]*\/)?(?:ERROR|FATAL|SEVERE)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:ERROR|FATAL|SEVERE)\b|\b(?:ERROR|FATAL|SEVERE):/i;
 const WARN_LEVEL_RE =
   /\[(?:[^\]]*\/)?(?:WARN|WARNING)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:WARN|WARNING)\b|\bWARN(?:ING)?:/i;
 const INFO_LEVEL_RE =
   /\[(?:[^\]]*\/)?INFO\b|\[(?:\d{2}:\d{2}:\d{2}\s+)INFO\b|\bINFO:/i;
+const UNTAGGED_ERROR_HEURISTIC_RE =
+  /\b(?:[A-Za-z0-9_.$]*(?:Exception|Error))(?::|\s|$)|^\s*Caused by:|^\s+at\s+[\w.$]+\(/;
 
 const INFO_MILESTONE_RE =
   /\bDone \(\d+(?:\.\d+)?s\)!|\bjoined the game\b|\bRCON running\b|\bAll events enabled\b/i;
@@ -80,7 +82,7 @@ export function classifyConsoleLineLevel(cleanLine: string): ConsoleLogLevel {
   if (cleanLine.startsWith("> ")) {
     return "command";
   }
-  if (ERROR_LEVEL_RE.test(cleanLine)) {
+  if (EXPLICIT_ERROR_LEVEL_RE.test(cleanLine)) {
     return "error";
   }
   if (WARN_LEVEL_RE.test(cleanLine)) {
@@ -88,6 +90,9 @@ export function classifyConsoleLineLevel(cleanLine: string): ConsoleLogLevel {
   }
   if (INFO_LEVEL_RE.test(cleanLine)) {
     return "info";
+  }
+  if (UNTAGGED_ERROR_HEURISTIC_RE.test(cleanLine)) {
+    return "error";
   }
   return "default";
 }
@@ -334,51 +339,6 @@ export function mergeDeduplicatedLines(
     return existing.length > maxLines ? existing.slice(-maxLines) : existing;
   }
   return [...existing, ...toAppend].slice(-maxLines);
-}
-
-/**
- * Given a watermark snapshot of lines that were visible when the user cleared
- * the console, return only newly arrived lines in `incoming` that occur after
- * the watermark so clearing is preserved across refetches and reconnects.
- */
-export function sliceLinesAfterWatermark(watermark: string[], incoming: string[]): string[] {
-  if (incoming.length === 0) return [];
-  if (watermark.length === 0) return incoming;
-
-  const maxOverlap = Math.min(watermark.length, incoming.length, 200);
-  for (let len = maxOverlap; len >= 1; len--) {
-    let matches = true;
-    const startIdx = watermark.length - len;
-    for (let i = 0; i < len; i++) {
-      if (watermark[startIdx + i] !== incoming[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      return incoming.slice(len);
-    }
-  }
-
-  if (incoming.length <= watermark.length) {
-    const tailWindow = watermark.slice(-Math.min(watermark.length, incoming.length + 50));
-    const first = incoming[0];
-    for (let idx = tailWindow.length - incoming.length; idx >= 0; idx--) {
-      if (tailWindow[idx] !== first) continue;
-      let allMatch = true;
-      for (let j = 1; j < incoming.length; j++) {
-        if (tailWindow[idx + j] !== incoming[j]) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        return [];
-      }
-    }
-  }
-
-  return incoming;
 }
 
 /**

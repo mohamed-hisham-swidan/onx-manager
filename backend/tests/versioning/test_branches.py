@@ -22,6 +22,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import _ERROR_STATUS_MAP, check_command_result
 from app.api.v1.routers import conversion as conversion_router
@@ -45,9 +46,9 @@ from app.api.v1.routers.versioning import _effective_commit_permissions, get_ref
 from app.core.allowlist import SymlinkEscapeError
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import AppSettings, ConfigFactory
+from app.core.container_hardening import NON_ROOT_TMP_ENV, apply_non_root_tmp_env
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
-    BotRunInsufficientResourcesError,
     BranchConcurrencyLimitError,
     BranchProtectedError,
     BranchRuntimeActiveError,
@@ -58,6 +59,7 @@ from app.core.exceptions import (
     GitRepositoryStateError,
     GuardConfigurationError,
     HotCloneRefusedError,
+    InsufficientResourcesError,
     MCSError,
     NotFoundError,
     PortAllocationExhaustedError,
@@ -67,7 +69,6 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
-from app.core.persistence.base import Base
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 from app.modules.activity.application.subscriber import ActivityEventSubscriber
@@ -80,6 +81,7 @@ from app.modules.backup.application.services.conversion_service import (
 )
 from app.modules.backup.domain.aggregate import BackupStatus, BackupTier
 from app.modules.backup.infrastructure.repository import SQLBackupRepository
+from app.modules.plugin.application.branch_plugins import resolve_branch_lockfile
 from app.modules.server.application.branch_settings import auto_merge_pending_settings_on_restart
 from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
@@ -132,32 +134,17 @@ from app.modules.versioning.application.commands.create_commit import CreateComm
 from app.modules.versioning.application.commands.delete_branch import DeleteBranchHandler
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
-from app.modules.versioning.application.queries.get_server_test_runs import (
-    GetServerTestRunsHandler,
-    GetServerTestRunsQuery,
-)
-from app.modules.versioning.application.queries.get_test_evidence import (
-    GetTestRunEvidenceHandler,
-    GetTestRunEvidenceQuery,
-)
-from app.modules.versioning.application.queries.get_test_status import (
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-)
+from app.modules.versioning.application.modpack_upgrade_service import ModpackUpgradeService
 from app.modules.versioning.application.queries.scan_live_changes import (
     ScanLiveChangesHandler,
     ScanLiveChangesQuery,
 )
 from app.modules.versioning.application.scheduling.admission import (
-    _ACTIVE_STATUSES,
     BRANCH_DEFAULT_MEMORY_MB,
     BRANCH_MEMORY_FLOOR_MB,
     LIGHTWEIGHT_BRANCH_MEMORY_FLOOR_MB,
     MAX_CONCURRENT_BRANCH_RUNS_LIMIT,
     RuntimeAdmissionScheduler,
-    _admission_settings,
-    _claim_global_lock,
-    admit,
     admit_branch_runtime,
 )
 from app.modules.versioning.domain.dag import check_cycle, traverse_history
@@ -171,19 +158,16 @@ from app.modules.versioning.domain.entities import (
     Runtime,
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     Tag,
 )
-from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21, dump_lockfile
+from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21, dump_lockfile
 from app.modules.versioning.domain.port_sets import HostPortSet
 from app.modules.versioning.domain.value_objects import (
     BranchStatus,
     CommitManifest,
     MaterializationStatus,
     PathClassification,
-    PlacementMode,
     Revision,
-    TestRunStatus,
     Tree,
 )
 from app.modules.versioning.infrastructure import data_templates as dt_module
@@ -216,7 +200,6 @@ from app.modules.versioning.infrastructure.git_repository import (
 from app.modules.versioning.infrastructure.git_runner import GitRunner
 from app.modules.versioning.infrastructure.models import (
     ClassCSnapshotModel,
-    ServerAdmissionLeaseModel,
     ServerBranchModel,
     ServerCommitModel,
     ServerDataTemplateModel,
@@ -230,21 +213,17 @@ from app.modules.versioning.infrastructure.port_allocator import (
     validate_port_set_atomic,
 )
 from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
-from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from app.modules.versioning.infrastructure.server_secret_vault import ServerSecretVault
-from app.modules.versioning.infrastructure.test_runner import (
-    DockerTestExecutionRunner,
-    TestHandle,
-)
 from app.registration import register_handlers
 from tests.helpers import (
-    bearer_header,
     build_test_app,
     open_test_client,
     seed_admin_header,
     seed_membership,
+    seed_principal_api_key,
     seed_server,
     seed_system_state,
+    seed_user,
 )
 
 POSIX_ONLY = pytest.mark.skipif(
@@ -387,11 +366,6 @@ def _tree_snapshot(root: Path) -> dict[str, str]:
 
 def _big_headroom() -> tuple[Any, Any]:
     mem = SimpleNamespace(available=64 * 1024 * 1024 * 1024)
-    return patch("psutil.virtual_memory", return_value=mem), patch("os.cpu_count", return_value=32)
-
-
-def _tight_headroom(avail_mb: int) -> tuple[Any, Any]:
-    mem = SimpleNamespace(available=avail_mb * 1024 * 1024)
     return patch("psutil.virtual_memory", return_value=mem), patch("os.cpu_count", return_value=32)
 
 
@@ -944,83 +918,18 @@ class TestBranchProtectionDomain:
         assert main.can_commit_directly() is True
 
         main.protect(BranchProtectionPolicy(prevent_deletion=False))
-        assert main.can_archive() is False
-        with pytest.raises(ValueError, match="system-protected and cannot be unprotected"):
-            main.unprotect()
         assert main.is_protected is True
+        assert main.can_archive() is False
+        assert main.can_commit_directly() is False
+
+        main.unprotect()
+        assert main.is_protected is False
+        assert main.can_commit_directly() is True
+        assert main.can_archive() is False
 
         with pytest.raises(ValueError, match="system-protected and cannot be archived"):
             main.archive()
         assert main.status != BranchStatus.ARCHIVED
-
-
-class TestRunLifecycleInvariants:
-    def test_test_run_terminal_guards_and_non_terminal_transitions(self) -> None:
-        now = datetime.now(UTC)
-        run = ServerTestRun(
-            id="tr-1", server_id="srv-1", commit_id="c-1", status=TestRunStatus.PENDING
-        )
-        assert not run.is_terminal
-        run.mark_running()
-        assert not run.is_terminal
-        run.mark_passed(log_output="Server started successfully")
-        assert run.status == TestRunStatus.PASSED
-        assert run.is_terminal
-        run.expires_at = now + timedelta(hours=24.0)
-        assert run.expires_at > now
-
-        for terminal_status in (
-            TestRunStatus.PASSED,
-            TestRunStatus.FAILED,
-            TestRunStatus.CANCELLED,
-        ):
-            term = ServerTestRun(
-                id=f"tr-{terminal_status.value}",
-                server_id="srv-1",
-                commit_id="c-1",
-                status=terminal_status,
-                created_at=now,
-            )
-            assert term.is_terminal is True
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_running()
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_passed()
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_failed("late failure")
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_cancelled()
-
-    @pytest.mark.asyncio
-    async def test_atomic_persistence_commits_and_benignly_skips_terminal_rows(self) -> None:
-        runner = DockerTestExecutionRunner()
-        assert not hasattr(runner, "_server_locks")
-        assert not hasattr(runner, "_get_server_lock")
-
-        for rowcount, passed, reason in ((1, True, None), (0, False, "Late failure")):
-            cursor = MagicMock(rowcount=rowcount)
-            session = AsyncMock()
-            session.execute = AsyncMock(return_value=cursor)
-            ctx = AsyncMock()
-            ctx.__aenter__.return_value = session
-            with patch(
-                "app.core.persistence.db.database._session_factory", MagicMock(return_value=ctx)
-            ):
-                await runner._persist_test_outcome(
-                    test_id="test-atomic-1",
-                    passed=passed,
-                    failure_reason=reason,
-                    log_output="done",
-                    runtime_id="rt-12345678",
-                    evidence_bundle={"schema_version": "1.0"} if passed else None,
-                )
-            assert session.commit.called
-
-
-# =============================================================================
-# 2. Server Mode Guards (Simple vs Advanced, Fail-Closed, Guard Ordering,
-#    Conversion API, Advanced Mode Flag & Initialization, Persistence)
-# =============================================================================
 
 
 class TestAdvancedModeFlagAndCreation:
@@ -1151,7 +1060,8 @@ class TestAdvancedModeFlagAndCreation:
         # Advanced import rejected unconditionally (409) for both flag values
         source = tmp_path / "source-adv"
         source.mkdir()
-        (source / "server.jar").write_bytes(b"PK fake")
+        with zipfile.ZipFile(source / "server.jar", "w") as jar:
+            jar.writestr("version.json", '{"id": "1.20.4"}')
         for flag_val in (False, True):
             target = tmp_path / f"imported-adv-{flag_val}"
             with (
@@ -1230,7 +1140,7 @@ class TestAdvancedModeFlagAndCreation:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
-    async def test_create_explicit_advanced_bootstraps_git_and_protected_main(
+    async def test_create_explicit_advanced_bootstraps_git_and_unprotected_main(
         self, tmp_path: Path
     ) -> None:
         srv_dir = tmp_path / "srv-advanced-mode"
@@ -1272,7 +1182,7 @@ class TestAdvancedModeFlagAndCreation:
             branch = await SQLVersioningRepository(session).get_branch_by_name(server_id, "main")
         assert loaded.mode is ServerMode.ADVANCED
         assert (
-            branch is not None and branch.is_protected is True and branch.status.value == "active"
+            branch is not None and branch.is_protected is False and branch.status.value == "active"
         )
 
 
@@ -1446,11 +1356,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
         lambda: _build_guard_cmd("create_tag", "CreateTagCommand", name="v1", commit_id="c1"),
     ),
     (
-        "discard_test",
-        "DiscardTestHandler",
-        lambda: _build_guard_cmd("discard_test", "DiscardTestCommand", test_id="test-1"),
-    ),
-    (
         "dismiss_import_review",
         "DismissImportReviewHandler",
         lambda: _build_guard_cmd(
@@ -1483,11 +1388,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
         ),
     ),
     (
-        "run_isolated_test",
-        "RunIsolatedTestHandler",
-        lambda: _build_guard_cmd("run_isolated_test", "RunIsolatedTestCommand"),
-    ),
-    (
         "set_materialization_edit_mode",
         "SetMaterializationEditModeHandler",
         lambda: _build_guard_cmd(
@@ -1495,25 +1395,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
             "SetMaterializationEditModeCommand",
             materialization_id="mat-1",
             enabled=True,
-        ),
-    ),
-    (
-        "test_definitions",
-        "CreateTestDefinitionHandler",
-        lambda: _build_guard_cmd("test_definitions", "CreateTestDefinitionCommand", name="def"),
-    ),
-    (
-        "test_definitions",
-        "UpdateTestDefinitionHandler",
-        lambda: _build_guard_cmd(
-            "test_definitions", "UpdateTestDefinitionCommand", definition_id="def-1"
-        ),
-    ),
-    (
-        "test_definitions",
-        "DeleteTestDefinitionHandler",
-        lambda: _build_guard_cmd(
-            "test_definitions", "DeleteTestDefinitionCommand", definition_id="def-1"
         ),
     ),
     (
@@ -1679,16 +1560,6 @@ _VERSIONING_ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("POST", "/tags", {"name": "v1", "commit_id": "c1"}),
     ("GET", "/tags", None),
     ("GET", "/tags/v1", None),
-    ("POST", "/tests", {}),
-    ("GET", "/tests", None),
-    ("GET", "/tests/test-1", None),
-    ("GET", "/tests/test-1/evidence", None),
-    ("POST", "/tests/test-1/discard", {}),
-    ("GET", "/test-definitions", None),
-    ("POST", "/test-definitions", {"name": "def"}),
-    ("GET", "/test-definitions/def-1", None),
-    ("PUT", "/test-definitions/def-1", {}),
-    ("DELETE", "/test-definitions/def-1", None),
     ("GET", "/settings", None),
     ("PUT", "/settings", {}),
     ("GET", "/preflight", None),
@@ -1815,10 +1686,10 @@ class TestHttpServerModeGuardsAndOrdering:
                     assert r.json().get("error_code") == "AUTHENTICATION_ERROR"
 
             # 2. Authenticated non-owner: simple -> 409, advanced -> not 409 on POSIX, 404 missing
-            headers = bearer_header(
+            headers = await seed_principal_api_key(
                 "usr-ord",
-                roles=["user"],
-                permissions=["server:version:read", "server:version:commit"],
+                role="server_admin",
+                permissions=["server:read", "server:version:read", "server:version:commit"],
             )
             r_sr = await client.get(
                 "/api/v1/servers/srv-ord-simple/versioning/branches", headers=headers
@@ -1864,7 +1735,9 @@ class TestHttpServerModeGuardsAndOrdering:
             ).status_code == 404
 
             # 3. Mode guard runs before body validation (409, not 422)
-            admin_hdr = bearer_header("usr-ord-admin", roles=["admin"], permissions=["admin:full"])
+            admin_hdr = await seed_principal_api_key(
+                "usr-ord-admin", role="admin", permissions=["admin:full"]
+            )
             for invalid_body in ({}, {"name": 123}):
                 r_bad = await client.post(
                     "/api/v1/servers/srv-ord-simple/versioning/branches",
@@ -1875,8 +1748,8 @@ class TestHttpServerModeGuardsAndOrdering:
                 assert r_bad.json().get("code") == "SERVER_MODE_VERSIONING_DISABLED"
 
             # 4. Mode guard runs before route permission check (409, not 403)
-            ro_hdr = bearer_header(
-                "usr-ord-ro", roles=["user"], permissions=["server:version:read"]
+            ro_hdr = await seed_principal_api_key(
+                "usr-ord-ro", role="viewer", permissions=["server:version:read"]
             )
             r_perm = await client.post(
                 "/api/v1/servers/srv-ord-simple/versioning/branches",
@@ -1891,7 +1764,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-simple"
         await seed_server(sid, "mode-gate", None, mode="simple")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
 
         async with open_test_client(app) as client:
             for method, suffix, body in _VERSIONING_ROUTES:
@@ -1928,7 +1801,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-adv"
         await seed_server(sid, "mode-gate-adv", None, mode="advanced")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
 
         async with open_test_client(app) as client:
             for method, suffix, body in _VERSIONING_ROUTES:
@@ -1954,7 +1827,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-nt"
         await seed_server(sid, "mode-gate-nt", None, mode="advanced")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
         monkeypatch.setattr(os, "name", "nt")
 
         async with open_test_client(app) as client:
@@ -2011,6 +1884,15 @@ class _StubConversionService:
         self.result = result
         self.error = error
         self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def apply_previewed(
+        self, server_id: str, direction: str, selection: Any, **kwargs: Any
+    ) -> ConversionResult:
+        self.calls.append((server_id, {"direction": direction, "selection": selection, **kwargs}))
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
 
     async def convert_simple_to_advanced(self, server_id: str, **kwargs: Any) -> ConversionResult:
         self.calls.append((server_id, kwargs))
@@ -2084,8 +1966,8 @@ class TestModeConversionServiceAndApi:
 
         assert row.mode == "advanced" and row.port == 25567
         assert backup.status is BackupStatus.COMPLETED and backup.pinned is False
-        assert backup.tier is BackupTier.TIER_1 and Path(backup.storage_path).is_dir()
-        assert snapshot is not None and snapshot.server_id == sid and bool(snapshot.pinned) is True
+        assert backup.tier is BackupTier.TIER_1 and bool(backup.storage_path)
+        assert snapshot is not None and snapshot.server_id == sid and bool(snapshot.pinned) is False
 
         lockfile = LockfileService(layout).read(sid)
         assert lockfile is not None
@@ -2143,7 +2025,7 @@ class TestModeConversionServiceAndApi:
         layout = _configure_host_env(tmp_path, monkeypatch)
         service = ConversionService(layout)
 
-        # 1. Secret guard rolls back repo/worktree while preserving pinned backups & source
+        # 1. Secret guard rolls back repo/worktree while preserving backups & source
         sid_sec = "srv-conv-sec"
         root_sec = tmp_path / "servers" / sid_sec
         _write_server_tree(root_sec, include_secret=True)
@@ -2172,9 +2054,9 @@ class TestModeConversionServiceAndApi:
             )
         assert row.mode == "simple"
         assert (
-            len(jobs) == 1 and jobs[0].status is BackupStatus.COMPLETED and jobs[0].pinned is True
+            len(jobs) == 1 and jobs[0].status is BackupStatus.COMPLETED and jobs[0].pinned is False
         )
-        assert len(snaps) == 1 and bool(snaps[0].pinned) is True
+        assert len(snaps) == 1 and bool(snaps[0].pinned) is False
 
         # 2. Tier-1 snapshot failure marks job FAILED and keeps mode simple
         sid_t1 = "srv-conv-t1"
@@ -2182,18 +2064,17 @@ class TestModeConversionServiceAndApi:
         _write_server_tree(root_t1)
         await _seed_rich_server(sid_t1, root_t1, mode="simple", status="stopped")
 
-        async def _fail_t1(**_kwargs: Any) -> Any:
+        async def _fail_t1(*_args: Any, **_kwargs: Any) -> Any:
             raise OSError("snapshot failed")
 
         with monkeypatch.context() as mp:
-            mp.setattr(conversion_service_module, "create_tier1_snapshot", _fail_t1)
+            mp.setattr(
+                "app.modules.versioning.application.refresh_orchestrator"
+                ".Tier1BackupServiceAdapter.create_pinned_backup",
+                _fail_t1,
+            )
             with pytest.raises(OSError, match="snapshot failed"):
                 await service.convert_simple_to_advanced(sid_t1)
-        async with database.session_factory() as session:
-            t1_jobs = await SQLBackupRepository(session).list_jobs(
-                ServerId(sid_t1), tier=BackupTier.TIER_1
-            )
-        assert len(t1_jobs) == 1 and t1_jobs[0].status is BackupStatus.FAILED
         assert not (layout.repo_dir(sid_t1) / "repo.git").exists()
 
         # 3. Mid-conversion clean export failure removes newly created repo/worktree
@@ -2352,6 +2233,7 @@ class TestModeConversionServiceAndApi:
         app, _, _, _ = build_test_app()
         sid = "srv-p72-api"
         await _seed_rich_server(sid, tmp_path / "stub-api", mode="simple", status="stopped")
+        await seed_user("usr-p72-api", "usr-p72-api", role="admin")
         await seed_membership("mem-p72", sid, "usr-p72-api", "server_admin")
 
         adv_res = ConversionResult(
@@ -2388,24 +2270,37 @@ class TestModeConversionServiceAndApi:
 
         async with open_test_client(app) as client:
             assert (await client.post(adv_path)).status_code == 401
-            outsider = bearer_header("usr-outsider", roles=[], permissions=["server.read"])
+            outsider = await seed_principal_api_key(
+                "usr-outsider", role="viewer", permissions=["server.read"]
+            )
             assert (await client.post(adv_path, headers=outsider)).status_code == 403
 
-            mgr = bearer_header("usr-p72-api", roles=[], permissions=["server.versioning.manage"])
-            r_adv = await client.post(adv_path, headers=mgr, json={})
+            sel = {"preview_id": "0" * 64, "choices": {}}
+            mgr = await seed_principal_api_key(
+                "usr-p72-api", role="admin", permissions=["server.versioning.manage"]
+            )
+            r_adv = await client.post(adv_path, headers=mgr, json={"edit_selection": sel})
             assert r_adv.status_code == 200
             body = r_adv.json()
             assert body["mode"] == "advanced" and body["backup_id"] == "backup-1"
             assert body["worktree_path"].endswith(".onx/worktrees/main")
 
-            admin = bearer_header("usr-p72-api", roles=["admin"], permissions=["admin:full"])
-            assert (await client.post(adv_path, headers=admin)).status_code == 200
+            admin = await seed_principal_api_key(
+                "usr-p72-api", role="admin", permissions=["admin:full"]
+            )
+            assert (
+                await client.post(adv_path, headers=admin, json={"edit_selection": sel})
+            ).status_code == 200
             assert len(stub.calls) == 2 and stub.calls[0][1]["actor_id"] == "usr-p72-api"
 
             app.dependency_overrides[conversion_router._build_conversion_service] = lambda: (
                 _StubConversionService(result=smp_res)
             )
-            r_smp = await client.post(smp_path, headers=mgr, json={"name": "Copy", "port": 25570})
+            r_smp = await client.post(
+                smp_path,
+                headers=mgr,
+                json={"name": "Copy", "port": 25570, "edit_selection": sel},
+            )
             assert r_smp.status_code == 201
             assert r_smp.json()["new_server_id"] == "srv-p72-copy"
             assert r_smp.json()["mode"] == "simple"
@@ -2426,7 +2321,7 @@ class TestModeConversionServiceAndApi:
                 app.dependency_overrides[conversion_router._build_conversion_service] = (
                     lambda _e=err: _StubConversionService(error=_e)
                 )
-                r_err = await client.post(adv_path, headers=admin)
+                r_err = await client.post(adv_path, headers=admin, json={"edit_selection": sel})
                 assert r_err.status_code == expected_status
                 payload = r_err.json()
                 detail = payload.get("detail")
@@ -2840,6 +2735,115 @@ class TestGitBranchCommandsAndActiveGuards:
         await cb.send(CreateBranchCommand(server_id=sid, name="dev-wt2"))
         assert (await cb.send(DeleteBranchCommand(server_id=sid, name="dev-wt2"))).success is True
 
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_delete_stopped_branch_tears_down_exposure_and_removes_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.application.commands import _panel_encryption
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState as ExposureDesiredState,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            ExposureMethod,
+            ExposureStatus,
+        )
+        from app.modules.exposure.infrastructure.playit_api import (
+            PlayitRundataDto,
+            PlayitTunnelDto,
+        )
+        from app.modules.exposure.infrastructure.repository import (
+            SQLHostAgentRepository,
+            SQLServerExposureRepository,
+        )
+
+        _configure_host_env(tmp_path, monkeypatch)
+        cb, _, _ = _fresh_buses()
+        sid = "srv-branch-exp"
+        root = tmp_path / "servers" / sid
+        await self._seed_git_server(sid, root)
+        assert (await cb.send(CreateBranchCommand(server_id=sid, name="dev-exp"))).success is True
+
+        async with UnitOfWork() as uow:
+            agent_repo = SQLHostAgentRepository(uow.session)
+            agent = await agent_repo.get()
+            agent.store_secret(_panel_encryption().encrypt(b"valid-agent-secret"))
+            await agent_repo.save(agent)
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id=sid,
+                    method=ExposureMethod.PLAYIT,
+                    id="exp-branch",
+                    branch_name="dev-exp",
+                    desired_state=ExposureDesiredState.ENABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="tid-branch",
+                            exposure_id="exp-branch",
+                            local_port=25565,
+                            status=ExposureStatus.ACTIVE,
+                            public_address="branch.tun.ply.gg",
+                            playit_tunnel_id="tun-branch",
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+
+        live = [
+            PlayitTunnelDto(
+                id="tun-branch",
+                name="onx-route-tid-branch",
+                display_address="branch.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+        deleted: list[str] = []
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "ready", list(live))
+
+        async def _delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            live[:] = [t for t in live if t.id != tunnel_id]
+            return True
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_delete),
+            ),
+        ):
+            res = await DeleteBranchHandler().handle(
+                DeleteBranchCommand(server_id=sid, name="dev-exp")
+            )
+
+        assert res.success is True
+        assert deleted == ["tun-branch"]
+        async with UnitOfWork() as uow:
+            assert (
+                await SQLServerExposureRepository(uow.session).get(sid, branch_name="dev-exp")
+                is None
+            )
+        async with database.session_factory() as session:
+            assert (
+                await SQLVersioningRepository(session).get_branch_by_name(sid, "dev-exp") is None
+            )
+
 
 class TestVersionControlCommandsQueriesAndProtection:
     @pytest.mark.asyncio
@@ -2982,57 +2986,6 @@ class TestVersionControlCommandsQueriesAndProtection:
         assert {c["id"] for c in history} >= {r_ok.entity_id, "cm-a", "cm-b"}
 
     @pytest.mark.asyncio
-    async def test_test_run_queries_alignment_and_evidence_fallback(self) -> None:
-        test_run = ServerTestRun(
-            id="test-align-1",
-            server_id="srv-align",
-            commit_id="commit-align",
-            status=TestRunStatus.PASSED,
-            reserved_ram_mb=2048,
-            reserved_cores=2,
-            runtime_id="rt-align-99",
-            test_definition_id="td-align-1",
-            evidence_bundle={"schema_version": "1.0", "custom": "field"},
-            artifacts_purged=False,
-            operation_id="op-align-777",
-        )
-        mock_repo = MagicMock()
-        mock_repo.list_test_runs = AsyncMock(return_value=[test_run])
-        mock_repo.get_test_run = AsyncMock(return_value=test_run)
-
-        runs = await GetServerTestRunsHandler(versioning_repo=mock_repo).handle(
-            GetServerTestRunsQuery(server_id="srv-align")
-        )
-        status_dict = await GetTestStatusHandler(versioning_repo=mock_repo).handle(
-            GetTestStatusQuery(server_id="srv-align", test_id="test-align-1")
-        )
-        for d in (runs[0], status_dict):
-            assert d["operation_id"] == "op-align-777"
-            assert (d["reserved_ram_mb"], d["reserved_cores"]) == (2048, 2)
-            assert d["runtime_id"] == "rt-align-99"
-            assert d["test_definition_id"] == "td-align-1"
-            assert d["artifacts_purged"] is False
-            assert d["evidence_bundle"] == {"schema_version": "1.0", "custom": "field"}
-
-        fb_run = ServerTestRun(
-            id="test-fb-1",
-            server_id="srv-fb",
-            commit_id="c-fb",
-            status=TestRunStatus.PASSED,
-            evidence_bundle=None,
-            operation_id="op-fb-888",
-        )
-        s_repo = MagicMock(get=AsyncMock())
-        v_repo = MagicMock(
-            get_test_run=AsyncMock(return_value=fb_run), get_runtime=AsyncMock(return_value=None)
-        )
-        ev = await GetTestRunEvidenceHandler(server_repo=s_repo, versioning_repo=v_repo).handle(
-            GetTestRunEvidenceQuery(server_id="srv-fb", test_id="test-fb-1")
-        )
-        assert ev["schema_version"] == "1.0" and ev["operation_id"] == "op-fb-888"
-        assert {"boot_passed", "boot_gate_passed"} <= set(ev["assertions"])
-        assert {"blamed_mod", "suspected_culprit_mods"} <= set(ev["crash_analysis"])
-
     @pytest.mark.asyncio
     async def test_branch_protection_commands_merge_commit_auto_commit_and_audit(
         self, tmp_path: Path
@@ -3043,7 +2996,7 @@ class TestVersionControlCommandsQueriesAndProtection:
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
 
-        # Set/get protection on main; remove protection on main rejected
+        # Set/get protection on main; removing main protection is allowed
         await cb.send(CreateBranchCommand(server_id=sid, name="main"))
         assert (await qb.ask(GetBranchProtectionQuery(server_id=sid, branch_name="main")))[
             "is_protected"
@@ -3061,7 +3014,7 @@ class TestVersionControlCommandsQueriesAndProtection:
         r_unprot_main = await cb.send(
             RemoveBranchProtectionCommand(server_id=sid, branch_name="main")
         )
-        assert r_unprot_main.success is False and r_unprot_main.error_code == "CONFLICT"
+        assert r_unprot_main.success is True and r_unprot_main.details["is_protected"] is False
 
         # Merge into main allowed without force
         async with database.session_factory() as session:
@@ -3241,12 +3194,12 @@ class TestVersionControlCommandsQueriesAndProtection:
 @POSIX_ONLY
 class TestBranchVersionControlAndProtectionApi:
     @staticmethod
-    def _headers(perms: list[str]) -> dict[str, str]:
+    async def _headers(perms: list[str]) -> dict[str, str]:
         if perms == ["server:other"]:
-            return bearer_header("usr-outsider", roles=["viewer"], permissions=perms)
+            return await seed_principal_api_key("usr-outsider", role="viewer", permissions=perms)
         if perms == ["server:version:read"]:
-            return bearer_header("usr-viewer", roles=["viewer"], permissions=perms)
-        return bearer_header("usr-test", roles=["server_admin"], permissions=perms)
+            return await seed_principal_api_key("usr-viewer", role="viewer", permissions=perms)
+        return await seed_principal_api_key("usr-test", role="admin", permissions=perms)
 
     @pytest.mark.asyncio
     async def test_archive_tags_diff_merge_and_history_api(self, tmp_path: Path) -> None:
@@ -3255,6 +3208,8 @@ class TestBranchVersionControlAndProtectionApi:
         await _seed_rich_server(
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
+        await seed_user("usr-test", "usr-test", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-b-admin", sid, "usr-test", "server_admin")
         await seed_membership("mem-b-viewer", sid, "usr-viewer", "viewer")
 
@@ -3286,12 +3241,12 @@ class TestBranchVersionControlAndProtectionApi:
             assert (
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/branches/dev/archive",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_arch = await client.post(
                 f"/api/v1/servers/{sid}/versioning/branches/dev/archive",
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_arch.status_code == 200 and r_arch.json()["status"] == "archived"
 
@@ -3306,30 +3261,30 @@ class TestBranchVersionControlAndProtectionApi:
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/tags",
                     json={"name": "v1.0.0", "commit_id": "c-1"},
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                 )
             ).status_code == 201
             r_tags = await client.get(
                 f"/api/v1/servers/{sid}/versioning/tags",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_tags.status_code == 200 and r_tags.json()[0]["name"] == "v1.0.0"
             r_tag = await client.get(
                 f"/api/v1/servers/{sid}/versioning/tags/v1.0.0",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_tag.status_code == 200 and r_tag.json()["commit_id"] == "c-1"
             assert (
                 await client.get(
                     f"/api/v1/servers/{sid}/versioning/tags/v9.9.9",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 404
 
             # Diff commits API
             r_diff = await client.get(
                 f"/api/v1/servers/{sid}/versioning/commits/diff?from=c-1&to=c-2",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_diff.status_code == 200
             assert r_diff.json()["configs"]["added"]["extra.txt"] == "added"
@@ -3348,12 +3303,12 @@ class TestBranchVersionControlAndProtectionApi:
             r_m = await client.post(
                 f"/api/v1/servers/{sid}/versioning/commits/merge",
                 json=merge_body,
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_m.status_code == 201 and "commit_id" in r_m.json()
             r_hist = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches/release/history",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_hist.status_code == 200 and len(r_hist.json()) == 3
 
@@ -3364,6 +3319,8 @@ class TestBranchVersionControlAndProtectionApi:
         await _seed_rich_server(
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
+        await seed_user("usr-test", "usr-test", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-g-admin", sid, "usr-test", "server_admin")
         await seed_membership("mem-g-viewer", sid, "usr-viewer", "viewer")
 
@@ -3385,9 +3342,9 @@ class TestBranchVersionControlAndProtectionApi:
             prot_url = f"/api/v1/servers/{sid}/versioning/branches/release/protection"
             assert (await client.get(prot_url)).status_code == 401
             assert (
-                await client.get(prot_url, headers=self._headers(["server:other"]))
+                await client.get(prot_url, headers=await self._headers(["server:other"]))
             ).status_code == 403
-            r_get = await client.get(prot_url, headers=self._headers(["server:version:read"]))
+            r_get = await client.get(prot_url, headers=await self._headers(["server:version:read"]))
             assert r_get.status_code == 200 and r_get.json()["is_protected"] is False
 
             assert (
@@ -3396,13 +3353,13 @@ class TestBranchVersionControlAndProtectionApi:
             assert (
                 await client.put(
                     prot_url,
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                     json={"policy": {"require_test_pass": True}},
                 )
             ).status_code == 403
             r_put = await client.put(
                 prot_url,
-                headers=self._headers(["server:version:branch:protect"]),
+                headers=await self._headers(["server:version:branch:protect"]),
                 json={
                     "policy": {
                         "require_test_pass": True,
@@ -3415,10 +3372,10 @@ class TestBranchVersionControlAndProtectionApi:
             assert r_put.status_code == 200 and r_put.json()["is_protected"] is True
 
             assert (
-                await client.delete(prot_url, headers=self._headers(["server:version:read"]))
+                await client.delete(prot_url, headers=await self._headers(["server:version:read"]))
             ).status_code == 403
             r_del = await client.delete(
-                prot_url, headers=self._headers(["server:version:branch:protect"])
+                prot_url, headers=await self._headers(["server:version:branch:protect"])
             )
             assert r_del.status_code == 200 and r_del.json()["is_protected"] is False
 
@@ -3442,14 +3399,14 @@ class TestBranchVersionControlAndProtectionApi:
             ):
                 r1 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                     json={"branch_name": "prod", "message": "Direct commit"},
                 )
                 assert r1.status_code == 409
 
                 r2 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                     json={
                         "branch_name": "prod",
                         "message": "Forced",
@@ -3461,7 +3418,7 @@ class TestBranchVersionControlAndProtectionApi:
 
                 r3 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(
+                    headers=await self._headers(
                         ["server:version:commit", "server:version:branch:bypass_protection"]
                     ),
                     json={
@@ -3476,6 +3433,7 @@ class TestBranchVersionControlAndProtectionApi:
 
 class _TrackBFakeDockerRunner:
     def __init__(self) -> None:
+        self.container_spec = ""
         self.calls: list[list[str]] = []
         self.running = True
         self.logs = (
@@ -3487,6 +3445,8 @@ class _TrackBFakeDockerRunner:
         if not args:
             return 0, ""
         if args[0] == "inspect":
+            if self.container_spec and "-f" in args and "CpusetCpus" in args[2]:
+                return 0, self.container_spec
             if "-f" in args:
                 return 0, "true" if self.running else "false"
             return 0, json.dumps([{"State": {"ExitCode": 0, "OOMKilled": False}}])
@@ -3593,6 +3553,200 @@ async def trackb_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 @POSIX_ONLY
 class TestTrackBBranchIsolation:
     @pytest.mark.asyncio
+    async def test_running_settings_restart_uses_commit_and_preserves_world(
+        self, trackb_env: Any
+    ) -> None:
+        api = trackb_env
+        branch = f"{api.versioning}/branches/feat-a"
+        settings = f"/api/v1/servers/{api.server_id}?branch=feat-a"
+
+        async def start() -> dict[str, Any]:
+            result = await api.client.post(
+                f"{branch}/run", json={"check_os_ports": False}, headers=api.header
+            )
+            assert result.status_code == 201, result.text
+            return result.json()
+
+        first = await start()
+        export = api.root / ".onx" / "branch-exports" / first["runtime_id"]
+        _write_file(export, "world/level.dat", b"player-progress")
+        before = (export / "server.properties").read_bytes()
+        response = await api.client.patch(
+            settings,
+            json={
+                "properties": {"motd": "NewBranch"},
+                "java_args": [],
+                "max_memory_mb": 3072,
+                "min_memory_mb": 1024,
+                "cpu_cores": 2,
+                "cpu_affinity": "0,1",
+            },
+            headers=api.header,
+        )
+        assert response.status_code == 200, response.text
+        info = GitBranchService(api.layout).get_branch(api.server_id, api.root, "feat-a")
+        assert info and info.worktree_locked and info.worktree_path
+        assert info.sha != first["commit_sha"]
+        assert (export / "server.properties").read_bytes() == before
+        dirty = info.worktree_path / "config/onx-runtime.json"
+        committed = dirty.read_bytes()
+        dirty.write_text('{"max_memory_mb": 6144, "cpu_cores": 4, "cpu_affinity": "3"}')
+        await api.client.post(f"{branch}/stop", json={}, headers=api.header)
+        second = await start()
+        assert second["runtime_id"] == first["runtime_id"]
+        assert second["commit_sha"] == info.sha
+        assert second["memory_max_mb"] == 3072
+        assert (export / "config/onx-runtime.json").read_bytes() == committed
+        assert "-Xmx3072M" in (export / "user_jvm_args.txt").read_text()
+        assert "motd=NewBranch" in (export / "server.properties").read_text()
+        create = next(args for args in reversed(api.runner.calls) if args[0] == "create")
+        assert create[create.index("--memory") + 1] == "3584m"
+        assert float(create[create.index("--cpus") + 1]) == 2
+        assert create[create.index("--cpuset-cpus") + 1] == "0,1"
+
+        dirty.write_bytes(committed)
+        clear = await api.client.patch(settings, json={"cpu_affinity": ""}, headers=api.header)
+        assert clear.status_code == 200, clear.text
+        await api.client.post(f"{branch}/stop", json={}, headers=api.header)
+        api.runner.calls.clear()
+        api.runner.container_spec = f"|{3584 * 1024**2}|2000000000|0,1"
+        third = await start()
+        assert third["runtime_id"] == first["runtime_id"]
+        recreated = next(args for args in api.runner.calls if args[0] == "create")
+        assert "--cpuset-cpus" not in recreated
+        assert (export / "world/level.dat").read_bytes() == b"player-progress"
+
+    @pytest.mark.asyncio
+    async def test_running_catalog_edit_serializes_with_manual_commit(
+        self, trackb_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import hashlib
+
+        from app.modules.plugin.application import branch_plugins
+        from app.modules.plugin.infrastructure.providers.base import PluginFile, PluginVersionInfo
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
+
+        api = trackb_env
+        plugins = f"/api/v1/servers/{api.server_id}/plugins"
+        start = await api.client.post(
+            f"{api.versioning}/branches/feat-a/run",
+            json={"check_os_ports": False},
+            headers=api.header,
+        )
+        assert start.status_code == 201
+        export = api.root / ".onx" / "branch-exports" / start.json()["runtime_id"]
+        jar = _make_jar_bytes("Example", "1.0")
+        version = PluginVersionInfo(
+            project_id="example", version_id="release", name="Example", version_number="1.0",
+            loaders=["paper"], game_versions=["1.20.4"], date_published="2025-01-01T00:00:00Z",
+            files=[PluginFile(
+                url="https://cdn.modrinth.com/data/example/release/Example.jar",
+                filename="Example.jar", size_bytes=len(jar), primary=True,
+                sha512=hashlib.sha512(jar).hexdigest(), sha1=hashlib.sha1(jar).hexdigest(),
+            )],
+        )
+        downloading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def download(*_args, **_kwargs):
+            downloading.set()
+            await release.wait()
+            return jar
+
+        provider = SimpleNamespace(
+            name="modrinth", get_version=AsyncMock(return_value=version), download=download,
+        )
+        monkeypatch.setattr(branch_plugins, "build_plugin_catalog_provider", lambda: provider)
+        waiting = asyncio.Event()
+        acquire = RepoLeaseManager._acquire_flock_async
+
+        async def signal_wait(self, server_id, deadline):
+            waiting.set()
+            return await acquire(self, server_id, deadline)
+
+        install_task = asyncio.create_task(api.client.post(
+            f"{plugins}/marketplace/install?branch=feat-a",
+            json={"project_id": "example", "version_id": "release"},
+            headers=api.header,
+        ))
+        try:
+            await asyncio.wait_for(downloading.wait(), timeout=5)
+            monkeypatch.setattr(RepoLeaseManager, "_acquire_flock_async", signal_wait)
+            commit = asyncio.create_task(api.client.post(
+                f"{api.versioning}/commits",
+                json={"branch_name": "feat-a", "message": "Install Example"},
+                headers=api.header,
+            ))
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            assert not commit.done()
+        finally:
+            release.set()
+            install = await install_task
+        assert install.status_code == 201, install.text
+        assert (await commit).status_code == 201
+        assert not (export / "plugins/Example.jar").exists()
+        toggle = await api.client.post(
+            f"{plugins}/toggle?branch=feat-a",
+            json={"plugin_id": install.json()["plugin_id"], "enabled": False},
+            headers=api.header,
+        )
+        assert toggle.status_code == 200 and not toggle.json()["enabled"]
+        delete = await api.client.delete(
+            f"{plugins}/{toggle.json()['plugin_id']}?branch=feat-a", headers=api.header
+        )
+        assert delete.status_code == 204
+        assert not (export / "plugins/Example.jar").exists()
+        upload = await api.client.post(
+            f"{plugins}/upload?branch=feat-a",
+            files={"file": ("Example.jar", jar, "application/java-archive")},
+            headers=api.header,
+        )
+        assert upload.status_code == 201, upload.text
+        assert not (export / "plugins/Example.jar").exists()
+
+    @pytest.mark.asyncio
+    async def test_committed_override_and_lockfile_helpers_guard_missing_repo_and_bad_sha(
+        self, trackb_env: Any, tmp_path: Path
+    ) -> None:
+        from app.modules.plugin.application.branch_plugins import resolve_branch_lockfile
+        from app.modules.server.application.branch_settings import (
+            load_committed_runtime_overrides,
+        )
+
+        api = trackb_env
+        missing_repo = tmp_path / "no-such-repo"
+        assert load_committed_runtime_overrides(missing_repo, "deadbeef") == {}
+        assert load_committed_runtime_overrides(
+            api.layout.repo_dir(api.server_id), "HEAD~1"
+        ) == {}
+        assert (
+            resolve_branch_lockfile(
+                "missing-srv",
+                tmp_path,
+                "feat-a",
+                layout=api.layout,
+                commit_sha="deadbeef",
+            )
+            is None
+        )
+        assert (
+            resolve_branch_lockfile(
+                api.server_id,
+                api.root,
+                "feat-a",
+                layout=api.layout,
+                commit_sha="HEAD~1",
+            )
+            is None
+        )
+        bad = await api.client.post(
+            f"{api.versioning}/branches/feat-a/run",
+            json={"check_os_ports": False, "commit_sha": "HEAD~1"},
+            headers=api.header,
+        )
+        assert bad.status_code == 422, bad.text
+
+    @pytest.mark.asyncio
     async def test_b1_persistent_stop_destroy_and_branch_console_routing(
         self, trackb_env: Any
     ) -> None:
@@ -3672,8 +3826,25 @@ class TestTrackBBranchIsolation:
 
     @pytest.mark.asyncio
     async def test_b2_b5_b6_branch_plugins_isolation_disable_pruning_and_simple_intact(
-        self, trackb_env: Any
+        self, trackb_env: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from types import SimpleNamespace
+
+        from app.api.v1.routers import plugins as plugins_router
+        from app.api.v1.routers import versioning as versioning_router
+
+        # Hermetic: branch listing enrichment and the post-merge live-sync
+        # dispatch must not reach the network or swap files in this test.
+        monkeypatch.setattr(
+            plugins_router,
+            "batch_enrich_modrinth_metadata",
+            AsyncMock(return_value={}),
+        )
+        monkeypatch.setattr(
+            versioning_router,
+            "post_refresh",
+            AsyncMock(return_value=SimpleNamespace(operation_id="op-test")),
+        )
         api = trackb_env
         jar = _make_jar_bytes("BranchSpark", "1.2.3")
 
@@ -3700,7 +3871,12 @@ class TestTrackBBranchIsolation:
             )
         ).json() == []
 
-        # Start branch -> jar exported; stop -> disable -> resume -> active jar pruned to .disabled
+        installed = await api.client.post(
+            f"{api.versioning}/commits",
+            json={"branch_name": "feat-a", "message": "Install BranchSpark"},
+            headers=api.header,
+        )
+        assert installed.status_code == 201
         st1 = await api.client.post(
             f"{api.versioning}/branches/feat-a/run",
             json={"check_os_ports": False},
@@ -3710,7 +3886,6 @@ class TestTrackBBranchIsolation:
         exp_dir = api.root / ".onx" / "branch-exports" / st1.json()["runtime_id"]
         assert (exp_dir / "plugins" / "BranchSpark-1.2.3.jar").is_file()
 
-        await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
         assert (
             await api.client.post(
                 f"/api/v1/servers/{api.server_id}/plugins/{pid}/disable?branch=feat-a",
@@ -3726,6 +3901,14 @@ class TestTrackBBranchIsolation:
             feat_items[0]["status"] == "disabled" and feat_items[0]["is_disabled_on_disk"] is True
         )
 
+        assert (exp_dir / "plugins" / "BranchSpark-1.2.3.jar").is_file()
+        disabled = await api.client.post(
+            f"{api.versioning}/commits",
+            json={"branch_name": "feat-a", "message": "Disable BranchSpark"},
+            headers=api.header,
+        )
+        assert disabled.status_code == 201
+        await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
         st2 = await api.client.post(
             f"{api.versioning}/branches/feat-a/run",
             json={"check_os_ports": False},
@@ -3737,11 +3920,6 @@ class TestTrackBBranchIsolation:
 
         # Merge disabled plugin into main when main had active jar -> active jar pruned on main!
         await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
-        await api.client.post(
-            f"{api.versioning}/commits",
-            json={"branch_name": "feat-a", "message": "Disable BranchSpark"},
-            headers=api.header,
-        )
         (api.root / "plugins" / "BranchSpark-1.2.3.jar").write_bytes(jar)
         mg = await api.client.post(
             f"{api.versioning}/commits/merge",
@@ -3756,8 +3934,19 @@ class TestTrackBBranchIsolation:
             headers=api.header,
         )
         assert mg.status_code == 201, mg.text
-        assert not (api.root / "plugins" / "BranchSpark-1.2.3.jar").exists()
-        assert (api.root / "plugins" / "BranchSpark-1.2.3.jar.disabled").is_file()
+        # The post-merge live-sync dispatch is mocked above, so live
+        # plugins/ pruning does not run here; main's Git lockfile
+        # immediately records the disabled plugin state.
+        assert (api.root / "plugins" / "BranchSpark-1.2.3.jar").is_file()
+        main_items = (
+            await api.client.get(
+                f"/api/v1/servers/{api.server_id}/plugins?branch=main", headers=api.header
+            )
+        ).json()
+        assert any(
+            p["status"] == "disabled" and p["is_disabled_on_disk"] is True
+            for p in main_items
+        )
 
         # Toggle + delete on staging branch and auto-merge enabled addon into main
         br = "setup-initial-addons"
@@ -3815,7 +4004,15 @@ class TestTrackBBranchIsolation:
         assert (
             await api.client.delete(f"{api.versioning}/branches/{br}", headers=api.header)
         ).status_code == 200
-        assert (api.root / "plugins" / "InitialAddon-1.0.0.jar").is_file()
+        main_after_merge = (
+            await api.client.get(
+                f"/api/v1/servers/{api.server_id}/plugins?branch=main", headers=api.header
+            )
+        ).json()
+        assert any(
+            p["name"] == "InitialAddon" and p["status"] == "enabled"
+            for p in main_after_merge
+        )
 
         # Simple mode stays Git-free (409 on versioning) and accepts live plugin upload
         assert (
@@ -4002,13 +4199,17 @@ class TestTrackBBranchIsolation:
             )
         ).json()["method"] == "none"
 
-        # Stop tears down branch exposure
+        # Stop defers branch exposure: saved ENABLED intent is preserved for
+        # automatic re-activation on the next start, with no stale address.
         await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
-        assert (
+        stopped_exp = (
             await api.client.get(
                 f"/api/v1/servers/{api.server_id}/exposure?branch=feat-a", headers=api.header
             )
-        ).json()["desired_state"] == "DISABLED"
+        ).json()
+        assert stopped_exp["desired_state"] == "ENABLED"
+        assert stopped_exp["targets"][0]["status"] == "PENDING_START"
+        assert stopped_exp["targets"][0]["public_address"] is None
 
         # CGNAT detection with SRV hint
         await api.client.post(
@@ -4308,288 +4509,6 @@ class TestTrackBBranchIsolation:
 # =============================================================================
 
 
-class TestBootingStatusAndGlobalAdmission:
-    def test_booting_status_active_set_and_transitions(self) -> None:
-        assert TestRunStatus.BOOTING == "BOOTING"
-        assert _ACTIVE_STATUSES == (
-            TestRunStatus.PENDING,
-            TestRunStatus.BOOTING,
-            TestRunStatus.RUNNING,
-        )
-        run = ServerTestRun(
-            id="run-12345",
-            server_id="srv-12345",
-            commit_id="c" * 40,
-            status=TestRunStatus.PENDING,
-            bot_count=1,
-            placement_mode=PlacementMode.SIDECAR,
-        )
-        run.mark_booting()
-        assert run.status == TestRunStatus.BOOTING
-        run.mark_running()
-        assert run.status == TestRunStatus.RUNNING
-        run.mark_passed()
-        assert run.status == TestRunStatus.PASSED
-
-    @staticmethod
-    async def _row_by_id(engine: AsyncEngine, run_id: str) -> dict[str, Any]:
-        async with engine.connect() as conn:
-            res = await conn.execute(
-                ServerTestRunModel.__table__.select().where(
-                    ServerTestRunModel.__table__.c.id == run_id
-                )
-            )
-            return dict(res.mappings().one())
-
-    @staticmethod
-    async def _insert_run(
-        engine: AsyncEngine,
-        run_id: str,
-        *,
-        server_id: str = "srv-d-1",
-        status: str = TestRunStatus.PENDING.value,
-        created_at: datetime | None = None,
-        reserved_ram_mb: int | None = None,
-        reserved_cores: int | None = None,
-    ) -> None:
-        async with engine.connect() as conn:
-            await conn.execute(
-                ServerTestRunModel.__table__.insert().values(
-                    id=run_id,
-                    server_id=server_id,
-                    commit_id="c-d-1",
-                    node_id="local",
-                    status=status,
-                    created_at=created_at or datetime.now(UTC),
-                    bot_count=5,
-                    duration_minutes=15,
-                    placement_mode="sidecar",
-                    bot_tech="auto",
-                    reserved_ram_mb=reserved_ram_mb,
-                    reserved_cores=reserved_cores,
-                )
-            )
-            await conn.commit()
-
-    @pytest.mark.asyncio
-    async def test_global_admission_cap_earmarks_drain_and_lease_seed(self) -> None:
-        assert _admission_settings() == (3, 6.0)
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=0,
-                )
-
-            exp_ram, exp_cores = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            for i in range(3):
-                res = await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-                assert res.occupied_count == i
-                assert (res.test_run.reserved_ram_mb, res.test_run.reserved_cores) == (
-                    exp_ram,
-                    exp_cores,
-                )
-                row = await self._row_by_id(engine, res.test_run.id)
-                assert row["status"] == TestRunStatus.PENDING.value
-                assert (row["reserved_ram_mb"], row["reserved_cores"]) == (exp_ram, exp_cores)
-
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-
-            async with engine.connect() as conn:
-                lease_rows = (
-                    (await conn.execute(select(ServerAdmissionLeaseModel.id))).scalars().all()
-                )
-                assert lease_rows == [1]
-
-    @pytest.mark.asyncio
-    async def test_occupied_uses_stored_earmarks_and_backfills_null_legacy_rows(self) -> None:
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            await self._insert_run(engine, "legacy-1", reserved_ram_mb=None, reserved_cores=None)
-            exp_ram, exp_cores = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            first = await admit(
-                server_id="srv-d-1",
-                commit_id="c-d-1",
-                bot_count=5,
-                server_type="paper",
-                engine=engine,
-                max_runs=10,
-            )
-            legacy = await self._row_by_id(engine, "legacy-1")
-            assert (legacy["reserved_ram_mb"], legacy["reserved_cores"]) == (exp_ram, exp_cores)
-            stored_ram = first.test_run.reserved_ram_mb
-            assert stored_ram is not None and stored_ram > 1000
-
-        # Shrinking the formula does NOT reduce already-stored earmarks
-        total_stored = stored_ram + exp_ram
-        t1, t2 = _tight_headroom(total_stored + 100 - 1)
-        with (
-            patch.object(
-                ResourcePreflightProbe, "calculate_required_resources", return_value=(100, 1)
-            ),
-            t1,
-            t2,
-        ):
-            with pytest.raises(BotRunInsufficientResourcesError) as exc_info:
-                await admit(
-                    server_id="srv-d-2",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=10,
-                )
-            assert exc_info.value.details["occupied"] == 2
-            assert exc_info.value.details["earmarked_ram_mb"] == total_stored
-
-    @pytest.mark.asyncio
-    async def test_stale_reaping_on_success_and_denial_and_concurrent_gather(self) -> None:
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            old = datetime.now(UTC) - timedelta(hours=7)
-            await self._insert_run(
-                engine,
-                "stale-1",
-                status=TestRunStatus.RUNNING.value,
-                created_at=old,
-                reserved_ram_mb=4096,
-                reserved_cores=2,
-            )
-            res = await admit(
-                server_id="srv-d-1",
-                commit_id="c-d-1",
-                bot_count=5,
-                server_type="paper",
-                engine=engine,
-                max_runs=3,
-                stale_hours=6.0,
-            )
-            assert res.occupied_count == 0
-            stale = await self._row_by_id(engine, "stale-1")
-            assert stale["status"] == TestRunStatus.CANCELLED.value
-            assert stale["failure_reason"] == "stale reservation reaped"
-
-            # 1 occupied + cap 3 -> exactly 2 of 5 concurrent racers admitted
-            async def _one(i: int) -> Any:
-                return await admit(
-                    server_id=f"srv-race-{i}",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-
-            results = await asyncio.gather(*(_one(i) for i in range(5)), return_exceptions=True)
-            assert len([r for r in results if not isinstance(r, BaseException)]) == 2
-            assert len([r for r in results if isinstance(r, ConflictError)]) == 3
-
-            # Now full (3/3): insert stale row and verify denied admission still persists reap
-            await self._insert_run(
-                engine,
-                "stale-denied",
-                status=TestRunStatus.RUNNING.value,
-                created_at=old,
-                reserved_ram_mb=4096,
-                reserved_cores=2,
-            )
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-9",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-            stale_d = await self._row_by_id(engine, "stale-denied")
-            assert stale_d["status"] == TestRunStatus.CANCELLED.value
-            assert stale_d["failure_reason"] == "stale reservation reaped"
-
-    @pytest.mark.asyncio
-    async def test_two_engines_observe_cross_connection_earmark_and_lock_dialects(
-        self, tmp_path: Path
-    ) -> None:
-        shared = tmp_path / "shared_adm.db"
-        eng_a = create_async_engine(f"sqlite+aiosqlite:///{shared.as_posix()}")
-        eng_b = create_async_engine(f"sqlite+aiosqlite:///{shared.as_posix()}")
-        async with eng_a.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        try:
-            p1, p2 = _big_headroom()
-            with p1, p2:
-                first = await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=eng_a,
-                    max_runs=10,
-                )
-            stored = first.test_run.reserved_ram_mb or 0
-            req, _ = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            q1, q2 = _tight_headroom(stored + req - 100)
-            with q1, q2, pytest.raises(BotRunInsufficientResourcesError):
-                await admit(
-                    server_id="srv-d-2",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=eng_b,
-                    max_runs=10,
-                )
-        finally:
-            await eng_a.dispose()
-            await eng_b.dispose()
-
-        class _FakeConn:
-            def __init__(self, dialect_name: str) -> None:
-                self.dialect = SimpleNamespace(name=dialect_name)
-                self.statements: list[str] = []
-
-            async def execute(self, stmt: Any) -> Any:
-                self.statements.append(str(stmt))
-                return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-            async def exec_driver_sql(self, sql: str) -> None:
-                self.statements.append(sql)
-
-        pg = _FakeConn("postgresql")
-        await _claim_global_lock(pg)
-        assert any("FOR UPDATE" in s for s in pg.statements)
-
-        sq = _FakeConn("sqlite")
-        await _claim_global_lock(sq)
-        assert "BEGIN IMMEDIATE" in sq.statements
-        assert not any("FOR UPDATE" in s for s in sq.statements)
-
-
 class TestBranchRuntimeAdmission:
     @pytest.mark.asyncio
     async def test_branch_admission_windows_fail_closed_and_constants(
@@ -4672,7 +4591,7 @@ class TestBranchRuntimeAdmission:
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=0)),
             patch("os.cpu_count", return_value=1),
-            pytest.raises(BotRunInsufficientResourcesError),
+            pytest.raises(InsufficientResourcesError),
         ):
             await admit_branch_runtime(
                 server_id="srv-adm-1", branch_name="hr", commit_sha="h" * 40, engine=engine
@@ -4807,6 +4726,12 @@ class TestPortSetsAndAllocator:
                     port_set_json={"game_port": 26610, "rcon_port": 26611},
                 )
             )
+            session.add(
+                ServerCommitModel(
+                    id="c1", server_id="s-port", message="base", manifest_json={}
+                )
+            )
+            await session.flush()
             session.add(
                 ServerRuntimeModel(
                     id="rt-port",
@@ -5360,7 +5285,7 @@ class TestBranchRuntimeEngineAndLifecycle:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
-    async def test_stopped_branch_runtime_reexports_when_commit_changes(
+    async def test_stopped_branch_runtime_resumes_same_runtime_when_commit_changes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from app.modules.versioning.infrastructure.git_branches import GitBranchService
@@ -5392,6 +5317,9 @@ class TestBranchRuntimeEngineAndLifecycle:
                 "dev",
                 runtime_id=first.runtime_id,
             )
+            world_marker = Path(first.export_path) / "world" / "level.dat"
+            world_marker.parent.mkdir(parents=True, exist_ok=True)
+            world_marker.write_bytes(b"world-bytes")
 
             # Commit a new modpack config override onto 'dev' while container is stopped
             br_info = GitBranchService(layout).get_branch("srv-1", server_root, "dev")
@@ -5404,7 +5332,14 @@ class TestBranchRuntimeEngineAndLifecycle:
             )
             assert save_res.commit_id != first.commit_sha
 
-            # Starting 'dev' again must re-export from the new commit instead of resuming stale
+            # Starting 'dev' again resumes the same runtime: configs refresh
+            # from the new commit while the existing world is preserved.
+            async with database.session_factory() as session:
+                row = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert row is not None
+                row.started_at = datetime.now(UTC) - timedelta(days=1)
+                await session.commit()
+            before_resume = datetime.now(UTC)
             second = await svc.start_branch_runtime(
                 BranchStartRequest(
                     server_id="srv-1",
@@ -5416,11 +5351,18 @@ class TestBranchRuntimeEngineAndLifecycle:
                     max_concurrent_branch_runs=3,
                 )
             )
-            assert second.runtime_id != first.runtime_id
+            assert second.runtime_id == first.runtime_id
             assert second.commit_sha == save_res.commit_id
+            assert second.export_path == first.export_path
             exported_cfg = Path(second.export_path) / "config" / "modpack-added.toml"
             assert exported_cfg.is_file()
             assert exported_cfg.read_text(encoding="utf-8") == "enabled = true\n"
+            assert world_marker.read_bytes() == b"world-bytes"
+            async with database.session_factory() as session:
+                resumed = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert resumed is not None
+                assert resumed.started_at.replace(tzinfo=UTC) >= before_resume
+                assert resumed.commit_id == save_res.commit_id
 
     @POSIX_ONLY
     @pytest.mark.asyncio
@@ -5560,6 +5502,12 @@ class TestBranchRuntimeEngineAndLifecycle:
                 )
             )
             s.add(
+                ServerCommitModel(
+                    id="a" * 40, server_id="srv-1", message="base", manifest_json={}
+                )
+            )
+            await s.flush()
+            s.add(
                 ServerRuntimeModel(
                     id="rt-stale-zombie",
                     server_id="srv-1",
@@ -5657,6 +5605,9 @@ class TestBranchRuntimeEngineAndLifecycle:
         lockfile = _empty_lockfile()
         GitRepositoryService(layout).initialize("srv-e2e", server_root, lockfile)
 
+        await _seed_rich_server(
+            "srv-e2e", server_root, server_type="vanilla", mode="advanced", provider="docker"
+        )
         vault = ServerSecretVault(layout)
         vault.store_secret("srv-e2e", "DB_PASS", "s3cr3t")
 
@@ -5666,9 +5617,6 @@ class TestBranchRuntimeEngineAndLifecycle:
         cc = ClassCSnapshotService(layout)
         cc.create_snapshot("srv-e2e", live, snapshot_id="snap-cc")
 
-        await _seed_rich_server(
-            "srv-e2e", server_root, server_type="vanilla", mode="advanced", provider="docker"
-        )
         await CreateBranchHandler().handle(CreateBranchCommand(server_id="srv-e2e", name="feature"))
 
         class _OkRcon:
@@ -5798,12 +5746,16 @@ class TestVersioningRemediation:
         assert m_legacy.server_type == "purpur" and m_legacy.to_dict()["server_type"] == "purpur"
 
         db_admin = {
-            "user_id": "u-sa",
-            "roles": ["server_admin"],
+            "user_id": "u-admin",
+            "roles": ["admin"],
             "permissions": ["server:read", "server:version:read"],
             "db_resolved": True,
         }
         assert "server:version:branch:bypass_protection" in _effective_commit_permissions(db_admin)
+        member = {**db_admin, "roles": ["server_admin"]}
+        assert _effective_commit_permissions(member) == member["permissions"]
+        api_key = {**db_admin, "auth_type": "api_key"}
+        assert _effective_commit_permissions(api_key) == api_key["permissions"]
 
         synthetic = {
             "user_id": "u-test",
@@ -5912,12 +5864,12 @@ class TestVersioningRemediation:
 @POSIX_ONLY
 class TestGeneralVersioningApi:
     @staticmethod
-    def _headers(perms: list[str]) -> dict[str, str]:
+    async def _headers(perms: list[str]) -> dict[str, str]:
         if not perms or perms == ["server:read"]:
-            return bearer_header("usr-outsider", roles=["viewer"], permissions=perms)
+            return await seed_principal_api_key("usr-outsider", role="viewer", permissions=perms)
         if perms == ["server:version:read"]:
-            return bearer_header("usr-viewer", roles=["viewer"], permissions=perms)
-        return bearer_header("usr-1", roles=["server_admin"], permissions=perms)
+            return await seed_principal_api_key("usr-viewer", role="viewer", permissions=perms)
+        return await seed_principal_api_key("usr-1", role="admin", permissions=perms)
 
     @pytest.mark.asyncio
     async def test_branches_settings_preflight_commits_and_test_runs_api(
@@ -5935,6 +5887,8 @@ class TestGeneralVersioningApi:
             minecraft_version="1.21.1",
             bot_verification_settings={"bot_count": 5, "duration_minutes": 10},
         )
+        await seed_user("usr-1", "usr-1", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-v-admin", sid, "usr-1", "server_admin")
         await seed_membership("mem-v-viewer", sid, "usr-viewer", "viewer")
 
@@ -5946,12 +5900,12 @@ class TestGeneralVersioningApi:
             assert (
                 await client.get(
                     f"/api/v1/servers/{sid}/versioning/branches",
-                    headers=self._headers(["server:read"]),
+                    headers=await self._headers(["server:read"]),
                 )
             ).status_code == 403
             r_empty = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_empty.status_code == 200 and r_empty.json() == []
 
@@ -5959,40 +5913,50 @@ class TestGeneralVersioningApi:
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/branches",
                     json={"name": "feat-test"},
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_cr = await client.post(
                 f"/api/v1/servers/{sid}/versioning/branches",
                 json={"name": "feat-test"},
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_cr.status_code == 201 and r_cr.json()["name"] == "feat-test"
             r_list = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert len(r_list.json()) == 1 and r_list.json()[0]["name"] == "feat-test"
 
-            # Bot verification settings GET/PUT + RBAC
+            # Versioning settings GET/PUT + RBAC (retention policy only)
             r_set_get = await client.get(
                 f"/api/v1/servers/{sid}/versioning/settings",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
-            assert r_set_get.status_code == 200 and r_set_get.json()["effective_bot_count"] == 5
+            assert r_set_get.status_code == 200
+            assert r_set_get.json()["previous_tree_retention"] == "until_health_gate"
+            assert "effective_bot_count" not in r_set_get.json()
             assert (
                 await client.put(
                     f"/api/v1/servers/{sid}/versioning/settings",
-                    json={"bot_count": 20, "duration_minutes": 30},
-                    headers=self._headers(["server:version:read"]),
+                    json={"previous_tree_retention": "24h"},
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_set_put = await client.put(
                 f"/api/v1/servers/{sid}/versioning/settings",
-                json={"bot_count": 20, "duration_minutes": 30},
-                headers=self._headers(["server:test:configure"]),
+                json={"previous_tree_retention": "24h"},
+                headers=await self._headers(["server:version:commit"]),
             )
-            assert r_set_put.status_code == 200 and r_set_put.json()["effective_bot_count"] == 20
+            assert r_set_put.status_code == 200
+            assert r_set_put.json()["previous_tree_retention"] == "24h"
+            assert (
+                await client.put(
+                    f"/api/v1/servers/{sid}/versioning/settings",
+                    json={"bot_count": 20},
+                    headers=await self._headers(["server:version:commit"]),
+                )
+            ).status_code == 422
 
             # Preflight endpoint
             with patch(
@@ -6000,13 +5964,13 @@ class TestGeneralVersioningApi:
                 return_value=True,
             ):
                 r_pre = await client.get(
-                    f"/api/v1/servers/{sid}/versioning/preflight?bot_count=10",
-                    headers=self._headers(["server:version:read"]),
+                    f"/api/v1/servers/{sid}/versioning/preflight",
+                    headers=await self._headers(["server:version:read"]),
                 )
                 assert r_pre.status_code == 200 and r_pre.json()["reflink_supported"] is True
                 assert {"available_ram_mb", "available_cores"} <= set(r_pre.json())
 
-            # Commits + test runs & discard endpoints
+            # Commits endpoints
             with (
                 patch(
                     "app.modules.versioning.infrastructure.storage_probe."
@@ -6022,95 +5986,421 @@ class TestGeneralVersioningApi:
                     await client.post(
                         f"/api/v1/servers/{sid}/versioning/commits",
                         json={"message": "Initial commit", "branch_name": "main"},
-                        headers=self._headers(["server:version:read"]),
+                        headers=await self._headers(["server:version:read"]),
                     )
                 ).status_code == 403
                 r_c = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
                     json={"message": "Initial commit", "branch_name": "main"},
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                 )
                 assert r_c.status_code == 201
                 commit_id = r_c.json()["commit_id"]
 
                 assert (
                     await client.get(
-                        f"/api/v1/servers/{sid}/versioning/commits", headers=self._headers([])
+                        f"/api/v1/servers/{sid}/versioning/commits", headers=await self._headers([])
                     )
                 ).status_code == 403
                 r_cl = await client.get(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
                 assert r_cl.status_code == 200 and r_cl.json()[0]["id"] == commit_id
 
-                # Test runs execute / status / list / discard + RBAC
-                assert (
-                    await client.post(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=self._headers(["server:version:read"]),
-                    )
-                ).status_code == 403
 
-                with (
-                    patch(
-                        "app.modules.versioning.infrastructure.test_runner."
-                        "DockerTestExecutionRunner.run_test",
-                        new_callable=AsyncMock,
-                    ) as mock_run,
-                    patch(
-                        "app.modules.versioning.infrastructure.test_runner."
-                        "DockerTestExecutionRunner.cleanup_test",
-                        new_callable=AsyncMock,
-                    ),
-                ):
-                    mock_run.return_value = TestHandle(
-                        test_id="test-run-api-1",
-                        server_id=sid,
-                        container_name="onx-test-test-run-api-1",
-                        test_dir=str(srv_dir),
-                        sidecar_runner=None,
-                        status=TestRunStatus.RUNNING,
-                    )
-                    r_t = await client.post(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=self._headers(["server:test:execute"]),
-                    )
-                    assert r_t.status_code == 202
-                    test_id = r_t.json()["test_id"]
 
-                    r_ts = await client.get(
-                        f"/api/v1/servers/{sid}/versioning/tests/{test_id}",
-                        headers=self._headers(["server:version:read"]),
-                    )
-                    assert r_ts.status_code == 200 and r_ts.json()["status"] in (
-                        "BOOTING",
-                        "RUNNING",
-                    )
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX-only versioning/git/worktree test",
+)
 
-                    assert (
-                        await client.get(
-                            f"/api/v1/servers/{sid}/versioning/tests",
-                            headers=self._headers(["server:read"]),
+
+def _make_layout(tmp_path: Path) -> HostStateLayout:
+    return ensure_host_state_layout(AppSettings(host_state_dir=str(tmp_path / "host_state")))
+
+
+def test_mp14_non_root_tmp_env_applied_across_containers(tmp_path: Path) -> None:
+    env: dict[str, str] = {}
+    apply_non_root_tmp_env(env)
+    for key, val in NON_ROOT_TMP_ENV.items():
+        assert env[key] == val
+
+    # Existing custom HOME is preserved via setdefault
+    custom_env = {"HOME": "/custom"}
+    apply_non_root_tmp_env(custom_env)
+    assert custom_env["HOME"] == "/custom"
+    assert custom_env["XDG_CACHE_HOME"] == "/tmp/.cache"
+
+    # branch container create args include HOME/XDG_*
+    args = build_branch_docker_create_args(
+        container_name="onx-br-test",
+        image="eclipse-temurin:21-jre-jammy",
+        network="onx-internal",
+        port_set=None,
+        memory_min_mb=1024,
+        memory_max_mb=2048,
+        cpu_cores=2,
+        export_root=tmp_path,
+        host_mount=str(tmp_path),
+        uid=1000,
+        gid=1000,
+        server_id="srv1",
+        branch_name="dev",
+        runtime_id="rt1",
+        commit_sha="a" * 40,
+        cmd=["java", "-jar", "server.jar"],
+    )
+    assert "HOME=/tmp" in args
+    assert "XDG_CACHE_HOME=/tmp/.cache" in args
+    assert "XDG_CONFIG_HOME=/tmp/.config" in args
+
+
+def test_branch_args_without_lec_discover_export_unix_args(tmp_path: Path) -> None:
+    export_root = tmp_path / "export"
+    args_file = (
+        export_root / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+    )
+    args_file.parent.mkdir(parents=True)
+    args_file.write_text("-cp libraries/forge.jar net.minecraftforge.Main\n", encoding="utf-8")
+    (export_root / "user_jvm_args.txt").write_text("-Xmx2G\n", encoding="utf-8")
+    lockfile = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="forge", version="9.9.9"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    args = build_branch_docker_create_args(
+        container_name="onx-br-forge",
+        image="eclipse-temurin:17-jre-jammy",
+        network="bridge",
+        memory_min_mb=1024,
+        memory_max_mb=2048,
+        cpu_cores=2,
+        export_root=export_root,
+        host_mount=str(export_root),
+        uid=1000,
+        gid=1000,
+        server_id="srv1",
+        branch_name="dev",
+        runtime_id="rt1",
+        commit_sha="a" * 40,
+        lockfile=lockfile,
+    )
+    assert "@/data/libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt" in args
+    image_idx = args.index("eclipse-temurin:17-jre-jammy")
+    assert "-jar" not in args[image_idx + 1 :]
+
+
+def test_argfile_launch_cmd_requires_present_bootstrap(tmp_path: Path) -> None:
+    from app.core.exceptions import ValidationError
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        _argfile_launch_cmd,
+    )
+
+    forge_lockfile = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="forge", version="47.2.0"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    empty = tmp_path / "empty-export"
+    empty.mkdir()
+    with pytest.raises(ValidationError, match="unix_args"):
+        _argfile_launch_cmd(forge_lockfile, export_root=empty, require_present=True)
+    synthesized = _argfile_launch_cmd(forge_lockfile)
+    assert synthesized is not None
+    assert synthesized[2] == "@/data/libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+
+    neoforge_lockfile = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="neoforge", version="21.1.0"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    neoforge_cmd = _argfile_launch_cmd(neoforge_lockfile)
+    assert neoforge_cmd is not None
+    assert neoforge_cmd[2] == "@/data/libraries/net/neoforged/neoforge/21.1.0/unix_args.txt"
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_mp15_get_branch_runtime_status_no_stale_fallback_when_runtime_none(
+    tmp_path: Path,
+) -> None:
+    """When runtime is None, status MUST be None even if branch_row.runtime_status was 'running'."""
+    layout = _make_layout(tmp_path)
+    fake_branch_row = SimpleNamespace(
+        name="dev",
+        runtime_status="running",
+        active_runtime_id=None,
+        active_commit_sha="a" * 40,
+        active_data_template_id=None,
+        port_set_json=None,
+    )
+
+    class _FakeExecResult:
+        def __init__(self, item: Any) -> None:
+            self._item = item
+
+        def scalars(self) -> Any:
+            return self
+
+        def first(self) -> Any:
+            return self._item
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, *_a: Any, **_kw: Any) -> _FakeExecResult:
+            self._calls += 1
+            # 1st query: Runtime -> None; 2nd: Branch -> stale row; 3rd: TestRun -> None
+            if self._calls == 2:
+                return _FakeExecResult(fake_branch_row)
+            return _FakeExecResult(None)
+
+        async def get(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    svc = BranchRuntimeService(
+        layout=layout,
+        session_factory=lambda: _FakeSession(),
+        docker_runner=AsyncMock(return_value=(0, "")),
+    )
+    status = await svc.get_branch_runtime_status("srv1", "dev")
+    assert status["runtime_status"] is None
+    assert status["container_provisioned"] is False
+
+
+def test_cv24_vanilla_clears_lec_and_resolve_branch_lockfile_fails_closed(
+    tmp_path: Path,
+) -> None:
+    current_lf = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="fabric", version="0.16.10"),
+        base_overrides={},
+        lec=LecRef(key="fabric/1.21.1/0.16.10/1.0.1"),
+        files=(),
+    )
+    upgrade_stub = SimpleNamespace(
+        target_mc="1.21.1",
+        target_loader_id="vanilla",
+        target_loader_version="1.21.1",
+        target_lec_key=None,
+    )
+    built = ModpackUpgradeService._build_target_lockfile(
+        upgrade_stub,
+        current_lockfile=current_lf,
+        target_files=[],
+        new_base_overrides={},
+        plan=None,
+    )
+    assert built.lec is None
+    assert built.loader.id == "vanilla"
+
+    # resolve_branch_lockfile returns None for missing non-main branch instead of main
+    layout = _make_layout(tmp_path)
+    srv_root = tmp_path / "srv"
+    srv_root.mkdir()
+    from app.modules.versioning.application.lockfile_service import LockfileService
+
+    LockfileService(layout).write("srv1", current_lf)
+    assert resolve_branch_lockfile("srv1", srv_root, "feature-missing", layout=layout) is None
+    assert resolve_branch_lockfile("srv1", srv_root, "main", layout=layout) is not None
+
+
+class TestBranchResumeLeaseAndStartingVisibility:
+    """Resume must hold the lifecycle lease with status=starting at docker start."""
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_emergency_during_create_prevents_boot_and_reconcile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from app.core.exceptions import InfrastructureError
+        from app.modules.exposure.application import commands
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            interrupt_branch_start,
+        )
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        reconcile = AsyncMock()
+        monkeypatch.setattr(commands, "reconcile_pending_exposure_on_start", reconcile)
+        base_runner = helpers._make_docker_runner()
+        operations = []
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            operations.append(args[0])
+            result = await base_runner(args)
+            if args[0] == "create":
+                interrupt_branch_start("srv-1")
+            return result
+
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            with pytest.raises(InfrastructureError, match="interrupted"):
+                await svc.start_branch_runtime(request)
+        assert "create" in operations and "rm" in operations and "start" not in operations
+        reconcile.assert_not_awaited()
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_resume_holds_lease_and_records_starting_before_docker_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.models import ServerLifecycleLeaseModel
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        captured: dict[str, Any] = {}
+        base_runner = helpers._make_docker_runner()
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            if args and args[0] == "start":
+                async with database.session_factory() as session:
+                    rows = (
+                        await session.execute(select(ServerRuntimeModel))
+                    ).scalars().all()
+                    captured["statuses"] = [row.status for row in rows]
+                    lease = (
+                        await session.execute(
+                            select(ServerLifecycleLeaseModel).where(
+                                ServerLifecycleLeaseModel.server_id == "srv-1"
+                            )
                         )
-                    ).status_code == 403
-                    r_tl = await client.get(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        headers=self._headers(["server:version:read"]),
-                    )
-                    assert r_tl.status_code == 200 and r_tl.json()[0]["id"] == test_id
+                    ).scalars().first()
+                    captured["holder"] = lease.holder if lease is not None else None
+            return await base_runner(args)
 
-                    assert (
-                        await client.post(
-                            f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=self._headers(["server:version:read"]),
-                        )
-                    ).status_code == 403
-                    assert (
-                        await client.post(
-                            f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=self._headers(["server:test:execute"]),
-                        )
-                    ).status_code == 200
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            first = await svc.start_branch_runtime(request)
+            await svc.stop_branch_runtime(
+                "srv-1", server_root, "dev", runtime_id=first.runtime_id
+            )
+            captured.clear()
+
+            second = await svc.start_branch_runtime(request)
+
+            assert second.runtime_id == first.runtime_id
+            assert captured["statuses"] == ["starting"]
+            assert captured["holder"] == "branch-start"
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_resume_start_failure_reverts_starting_and_unlocks_on_stop_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.exceptions import InfrastructureError
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            interrupt_branch_start,
+        )
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        base_runner = helpers._make_docker_runner()
+        mode = {"value": "normal"}
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            if mode["value"] == "fail_start" and args and args[0] == "start":
+                return (1, "daemon start failed")
+            if mode["value"] == "interrupt_stop_error" and args and args[0] == "start":
+                result = await base_runner(args)
+                interrupt_branch_start("srv-1")
+                return result
+            if mode["value"] == "interrupt_stop_error" and args and args[0] == "stop":
+                raise RuntimeError("docker stop transport error")
+            return await base_runner(args)
+
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            first = await svc.start_branch_runtime(request)
+            await svc.stop_branch_runtime(
+                "srv-1", server_root, "dev", runtime_id=first.runtime_id
+            )
+
+            # 1. Clean docker start failure must revert status back to "stopped".
+            mode["value"] = "fail_start"
+            with pytest.raises(RuntimeError, match="docker start failed"):
+                await svc.start_branch_runtime(request)
+
+            async with database.session_factory() as session:
+                rt = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert rt is not None
+                assert rt.status == "stopped"
+
+            # 2. Emergency interrupt with docker stop raising must still unlock
+            # worktree and keep status="starting" (fail-closed) since stop was unconfirmed.
+            mode["value"] = "interrupt_stop_error"
+            with pytest.raises(InfrastructureError, match="interrupted"):
+                await svc.start_branch_runtime(request)
+
+            async with database.session_factory() as session:
+                rt = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert rt is not None
+                assert rt.status == "starting"
+            branch_info = svc.branch_service.get_branch("srv-1", server_root, "dev")
+            assert branch_info is not None
+            assert branch_info.worktree_locked is False

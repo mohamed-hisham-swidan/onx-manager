@@ -1,4 +1,4 @@
-"""Pre-warm builders for the host Loader Environment Cache (P5.5).
+"""Pre-warm builders for the host Loader Environment Cache.
 
 Each builder runs the normative loader install/pre-warm flow in an isolated
 staging directory, validates the payload boundary, and publishes an immutable
@@ -44,7 +44,7 @@ from app.modules.versioning.infrastructure.download_allowlist import (
 from app.modules.versioning.infrastructure.java_floor import (
     resolve_java_floor_from_mc_version,
 )
-from app.modules.versioning.infrastructure.lec_store import LecStore
+from app.modules.versioning.infrastructure.lec_store import LecEntryMetadata, LecStore
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ MOJANG_LIBRARIES_MAVEN = "https://libraries.minecraft.net/"
 DownloadBytes = Callable[..., Awaitable[Any]]
 DownloadToCas = Callable[..., Awaitable[Any]]
 CommandRunner = Callable[[list[str], str], Awaitable[int]]
+BuildLog = Callable[[str], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class LecBuildResult:
     file_count: int
     total_bytes: int
     java_major: int
+    metadata: LecEntryMetadata
     unix_args_relpath: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
@@ -126,10 +128,20 @@ _PREWARM_TAIL_MAX_CHARS = 2000
 async def _drain_stream_tail(
     stream: asyncio.StreamReader | None,
     tail_lines: deque[str],
+    on_log: BuildLog | None = None,
 ) -> None:
     if stream is None:
         return
     partial = ""
+    clock = asyncio.get_running_loop().time
+    last_report = float("-inf")
+    last_line = ""
+
+    async def report() -> None:
+        if on_log is not None and tail_lines:
+            with contextlib.suppress(Exception):
+                await on_log(tail_lines[-1])
+
     while True:
         chunk = await stream.read(4096)
         if not chunk:
@@ -143,8 +155,14 @@ async def _drain_stream_tail(
             cleaned = line.rstrip("\r\n")
             if cleaned:
                 tail_lines.append(cleaned[-400:])
+        if on_log is not None and tail_lines and clock() - last_report >= 0.75:
+            last_report = clock()
+            last_line = tail_lines[-1]
+            await report()
     if partial.strip():
         tail_lines.append(partial.strip()[-400:])
+    if tail_lines and tail_lines[-1] != last_line:
+        await report()
 
 
 def _format_output_tail(tail_lines: deque[str]) -> str:
@@ -161,6 +179,7 @@ async def _default_runner(
     cwd: str,
     *,
     timeout: float = LEC_COMMAND_TIMEOUT_SECONDS,
+    on_log: BuildLog | None = None,
 ) -> int:
     process = await asyncio.create_subprocess_exec(
         *argv,
@@ -170,7 +189,7 @@ async def _default_runner(
         stderr=asyncio.subprocess.STDOUT,
     )
     tail_lines: deque[str] = deque(maxlen=_PREWARM_TAIL_MAX_LINES)
-    drain_task = asyncio.create_task(_drain_stream_tail(process.stdout, tail_lines))
+    drain_task = asyncio.create_task(_drain_stream_tail(process.stdout, tail_lines, on_log))
     try:
         exit_code = await asyncio.wait_for(process.wait(), timeout=timeout)
     except TimeoutError:
@@ -243,22 +262,8 @@ def _write_bytes(root: Path, relpath: str, data: bytes) -> None:
         os.close(fd)
 
 
-def _fsync_tree(entry: Path) -> None:
-    for current, _dirs, files in os.walk(entry, topdown=False, followlinks=False):
-        for name in files:
-            path = Path(current) / name
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-
-
-def _files_under(root: Path, tree: str) -> list[Path]:
-    base = root / tree
-    if not base.is_dir():
-        return []
-    return [path for path in base.rglob("*") if path.is_file()]
+def _count_payload_files(root: Path, *trees: str) -> int:
+    return sum(1 for tree in trees for path in (root / tree).rglob("*") if path.is_file())
 
 
 class LecBuilder:
@@ -280,7 +285,7 @@ class LecBuilder:
         self._layout = layout or ensure_host_state_layout(self._settings)
         self._cas = cas or ArtifactCas(self._layout.cas)
         self._store = store or LecStore(self._layout)
-        self._runner = command_runner or _default_runner
+        self._runner = command_runner
         self._download_bytes = download_bytes or download_verified_bytes
         self._download_to_cas = download_to_cas or download_verified_to_cas
         self._session_factory = session_factory
@@ -319,9 +324,7 @@ class LecBuilder:
         java_major: int,
         unix_args_relpath: str | None = None,
     ) -> LecBuildResult:
-        await asyncio.to_thread(_fsync_tree, staging)
         session = None
-        entry = None
         try:
             if self._session_factory is not None:
                 session = self._session_factory()
@@ -353,6 +356,7 @@ class LecBuilder:
             file_count=metadata.file_count,
             total_bytes=metadata.total_bytes,
             java_major=metadata.java_major,
+            metadata=metadata,
             unix_args_relpath=unix_args_relpath,
         )
 
@@ -361,8 +365,12 @@ class LecBuilder:
         if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
             raise ValidationError("LEC build has no non-empty unix_args.txt", field="lec")
 
-    async def _run(self, argv: list[str], staging: Path) -> None:
-        exit_code = await self._runner(argv, str(staging))
+    async def _run(self, argv: list[str], staging: Path, on_log: BuildLog | None = None) -> None:
+        exit_code = (
+            await self._runner(argv, str(staging))
+            if self._runner is not None
+            else await _default_runner(argv, str(staging), on_log=on_log)
+        )
         if exit_code != 0:
             raise InstallerExecutionError(
                 server_id=str(staging),
@@ -377,11 +385,14 @@ class LecBuilder:
         installer_name: str,
         argv: list[str],
         unix_args_relpath: str,
+        on_log: BuildLog | None,
     ) -> None:
         installer_bytes = await self._fetch_bytes(installer_url)
-        _write_bytes(staging, installer_name, installer_bytes)
-        await self._run(argv, staging)
-        self._check_unix_args(staging, unix_args_relpath)
+        await asyncio.to_thread(_write_bytes, staging, installer_name, installer_bytes)
+        if on_log is not None:
+            await on_log("Running the server loader installer...")
+        await self._run(argv, staging, on_log)
+        await asyncio.to_thread(self._check_unix_args, staging, unix_args_relpath)
 
     # ------------------------------------------------------------------
     # Quilt
@@ -471,7 +482,9 @@ class LecBuilder:
         rel = f"libraries/net/minecraft/server/{minecraft_version}/server-{minecraft_version}.jar"
         return rel, data
 
-    async def build_quilt_lec(self, minecraft_version: str, loader_version: str) -> LecBuildResult:
+    async def build_quilt_lec(
+        self, minecraft_version: str, loader_version: str, *, on_log: BuildLog | None = None
+    ) -> LecBuildResult:
         lec_key = f"quilt/{minecraft_version}/{loader_version}"
         staging = self._store.create_staging_dir(lec_key)
         try:
@@ -491,31 +504,33 @@ class LecBuilder:
             if not entries:
                 raise ValidationError("Quilt server JSON has no libraries", field="lec")
             classpath: list[str] = []
-            for entry in entries:
+            for index, entry in enumerate(entries, 1):
                 base = entry.url or (
                     MOJANG_LIBRARIES_MAVEN
                     if entry.relpath.startswith("libraries/net/minecraft/")
                     else QUILT_DEFAULT_MAVEN
                 )
                 data = await self._fetch_quilt_library(base, entry)
-                _write_bytes(staging, entry.relpath, data)
+                await asyncio.to_thread(_write_bytes, staging, entry.relpath, data)
                 classpath.append(entry.relpath)
+                if on_log is not None and (index % 10 == 0 or index == len(entries)):
+                    await on_log(f"Prepared {index}/{len(entries)} Quilt libraries.")
 
             server_rel, server_bytes = await self._mojang_server_jar(minecraft_version)
-            _write_bytes(staging, server_rel, server_bytes)
+            await asyncio.to_thread(_write_bytes, staging, server_rel, server_bytes)
             unix_rel = f"libraries/org/quiltmc/quilt-loader/{loader_version}/unix_args.txt"
             unix_content = (
                 f"-Dfabric.gameJarPath={server_rel} -cp "
                 f"{':'.join(classpath)} {main_class}\n"
             )
-            _write_bytes(staging, unix_rel, unix_content.encode("utf-8"))
+            await asyncio.to_thread(_write_bytes, staging, unix_rel, unix_content.encode("utf-8"))
             self._check_unix_args(staging, unix_rel)
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(
                 staging, lec_key, java_major=java_major, unix_args_relpath=unix_rel
             )
         except BaseException:
-            self._cleanup(staging)
+            await asyncio.to_thread(self._cleanup, staging)
             raise
 
     # ------------------------------------------------------------------
@@ -523,7 +538,7 @@ class LecBuilder:
     # ------------------------------------------------------------------
 
     async def build_forge_lec(
-        self, minecraft_version: str, forge_version: str
+        self, minecraft_version: str, forge_version: str, *, on_log: BuildLog | None = None
     ) -> LecBuildResult:
         validate_forge_supported_version(minecraft_version)
         lec_key = f"forge/{minecraft_version}/{forge_version}"
@@ -538,17 +553,18 @@ class LecBuilder:
                 "installer.jar",
                 ["java", "-jar", "installer.jar", "--installServer"],
                 unix_rel,
+                on_log,
             )
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(
                 staging, lec_key, java_major=java_major, unix_args_relpath=unix_rel
             )
         except BaseException:
-            self._cleanup(staging)
+            await asyncio.to_thread(self._cleanup, staging)
             raise
 
     async def build_neoforge_lec(
-        self, minecraft_version: str, neoforge_version: str
+        self, minecraft_version: str, neoforge_version: str, *, on_log: BuildLog | None = None
     ) -> LecBuildResult:
         lec_key = f"neoforge/{minecraft_version}/{neoforge_version}"
         staging = self._store.create_staging_dir(lec_key)
@@ -564,13 +580,14 @@ class LecBuilder:
                 "installer.jar",
                 ["java", "-jar", "installer.jar", "--installServer"],
                 unix_rel,
+                on_log,
             )
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(
                 staging, lec_key, java_major=java_major, unix_args_relpath=unix_rel
             )
         except BaseException:
-            self._cleanup(staging)
+            await asyncio.to_thread(self._cleanup, staging)
             raise
 
     # ------------------------------------------------------------------
@@ -578,7 +595,12 @@ class LecBuilder:
     # ------------------------------------------------------------------
 
     async def build_fabric_lec(
-        self, minecraft_version: str, loader_version: str, installer_version: str
+        self,
+        minecraft_version: str,
+        loader_version: str,
+        installer_version: str,
+        *,
+        on_log: BuildLog | None = None,
     ) -> LecBuildResult:
         effective_installer = (installer_version or "").strip()
         if is_invalid_fabric_installer_version(effective_installer, loader_version):
@@ -616,31 +638,31 @@ class LecBuilder:
                         raise
             if digest is None:
                 raise ValidationError("Failed to fetch Fabric server launcher", field="lec")
-            launcher_bytes = self._cas.blob_path(digest).read_bytes()
+            launcher_bytes = await asyncio.to_thread(self._cas.blob_path(digest).read_bytes)
             launcher_name = (
                 f"fabric-server-mc.{minecraft_version}-loader.{loader_version}"
                 f"-launcher.{effective_installer}.jar"
             )
-            _write_bytes(staging, launcher_name, launcher_bytes)
+            await asyncio.to_thread(_write_bytes, staging, launcher_name, launcher_bytes)
             # Keep eula=false so Fabric downloads/remaps vanilla + libraries into
             # .fabric/server and libraries/, then exits cleanly at the EULA gate
             # instead of booting the full interactive Minecraft server indefinitely.
-            _write_bytes(staging, "eula.txt", b"eula=false\n")
-            _write_bytes(
+            await asyncio.to_thread(_write_bytes, staging, "eula.txt", b"eula=false\n")
+            await asyncio.to_thread(
+                _write_bytes,
                 staging,
                 f".fabric/server/{launcher_name}",
                 launcher_bytes,
             )
-            await self._run(["java", "-jar", launcher_name, "nogui"], staging)
-            if not _files_under(staging, "libraries"):
+            await self._run(["java", "-jar", launcher_name, "nogui"], staging, on_log)
+            if not await asyncio.to_thread(_count_payload_files, staging, "libraries"):
                 raise ValidationError(
                     "Fabric pre-warm produced no libraries files", field="lec"
                 )
-            _fsync_tree(staging)
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(staging, lec_key, java_major=java_major)
         except BaseException:
-            self._cleanup(staging)
+            await asyncio.to_thread(self._cleanup, staging)
             raise
 
     # ------------------------------------------------------------------
@@ -680,10 +702,8 @@ class LecBuilder:
                 ["java", "-Dpaperclip.patchonly=true", "-jar", launcher_name],
                 staging,
             )
-            payload_files = (
-                _files_under(staging, "cache")
-                + _files_under(staging, "versions")
-                + _files_under(staging, "libraries")
+            payload_files = await asyncio.to_thread(
+                _count_payload_files, staging, "cache", "versions", "libraries"
             )
             if not payload_files:
                 raise ValidationError(
@@ -692,7 +712,7 @@ class LecBuilder:
             if on_log is not None:
                 await on_log(
                     f"Publishing Paper {minecraft_version} Loader Environment Cache "
-                    f"({len(payload_files)} files)..."
+                    f"({payload_files} files)..."
                 )
             java_major = resolution.java_min_major or resolve_java_floor_from_mc_version(
                 resolution.mc_version
@@ -736,10 +756,8 @@ class LecBuilder:
                 ["java", "-Dpaperclip.patchonly=true", "-jar", launcher_name],
                 staging,
             )
-            payload_files = (
-                _files_under(staging, "cache")
-                + _files_under(staging, "versions")
-                + _files_under(staging, "libraries")
+            payload_files = await asyncio.to_thread(
+                _count_payload_files, staging, "cache", "versions", "libraries"
             )
             if not payload_files:
                 raise ValidationError(
@@ -749,7 +767,7 @@ class LecBuilder:
             if on_log is not None:
                 await on_log(
                     f"Publishing Purpur {minecraft_version} Loader Environment Cache "
-                    f"({len(payload_files)} files)..."
+                    f"({payload_files} files)..."
                 )
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(staging, lec_key, java_major=java_major)
@@ -773,20 +791,20 @@ class LecBuilder:
             if on_log is not None:
                 await on_log(f"Pre-warming Fabric {parts.mc} ({parts.version}) runtime...")
             return await self.build_fabric_lec(
-                parts.mc, parts.version, parts.installer or ""
+                parts.mc, parts.version, parts.installer or "", on_log=on_log
             )
         if parts.loader == "forge":
             if on_log is not None:
                 await on_log(f"Pre-warming Forge {parts.mc} ({parts.version}) runtime...")
-            return await self.build_forge_lec(parts.mc, parts.version)
+            return await self.build_forge_lec(parts.mc, parts.version, on_log=on_log)
         if parts.loader == "neoforge":
             if on_log is not None:
                 await on_log(f"Pre-warming NeoForge {parts.mc} ({parts.version}) runtime...")
-            return await self.build_neoforge_lec(parts.mc, parts.version)
+            return await self.build_neoforge_lec(parts.mc, parts.version, on_log=on_log)
         if parts.loader == "quilt":
             if on_log is not None:
                 await on_log(f"Pre-warming Quilt {parts.mc} ({parts.version}) runtime...")
-            return await self.build_quilt_lec(parts.mc, parts.version)
+            return await self.build_quilt_lec(parts.mc, parts.version, on_log=on_log)
         if parts.loader == "paper":
             return await self.build_paper_lec(parts.mc, parts.version, on_log=on_log)
         if parts.loader == "purpur":

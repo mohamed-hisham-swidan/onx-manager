@@ -14,6 +14,8 @@ class AgentStatusResponse(BaseResponse):
     desired_agent_running: bool
     last_health_at: datetime | None = None
     claim_active: bool
+    claim_code: str | None = None
+    claim_url: str | None = None
     claim_expires_at: datetime | None = None
 
 
@@ -88,7 +90,11 @@ class TargetResponse(BaseResponse):
 
 
 class ReachabilityProbeResult(BaseModel):
-    reachable: bool
+    reachable: bool | None
+    vantage: Literal["panel_host"] = "panel_host"
+    protocol: Literal["java_status_tcp"] = "java_status_tcp"
+    observed_at: datetime | None = None
+    resolved_ip: str | None = None
     target_address: str
     latency_ms: int | None = None
     version_name: str | None = None
@@ -97,6 +103,23 @@ class ReachabilityProbeResult(BaseModel):
     players_max: int | None = None
     motd: str | None = None
     error: str | None = None
+    state: (
+        Literal[
+            "tunnel_starting",
+            "pending_start",
+            "server_offline",
+            "not_configured",
+            "unsupported_method",
+            "reachable",
+            "unreachable",
+            "claim_required",
+            "error",
+        ]
+        | None
+    ) = None
+    probe_reason: str | None = None
+    summary: str | None = None
+    detail: str | None = None
 
 
 class ServerExposureResponse(BaseResponse):
@@ -108,6 +131,8 @@ class ServerExposureResponse(BaseResponse):
     method: str
     desired_state: str
     aggregate_status: str
+    pending_start: bool = False
+    last_error: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     cloudflare_tunnel_id: str | None = None
@@ -122,6 +147,8 @@ class ServerExposureResponse(BaseResponse):
     detected_wan_ip: str | None = None
     targets: list[TargetResponse] = []
     reachability: ReachabilityProbeResult | None = None
+    network_observation: dict[str, Any] | None = None
+    game_security_warnings: list[str] = Field(default_factory=list)
 
 
 class ServerExposureUpdateRequest(BaseModel):
@@ -179,3 +206,5 @@ class ReconcileRequest(BaseModel):
 
 class StopAllResponse(BaseResponse):
     disabled_count: int
+    pending: list[dict[str, str]] = Field(default_factory=list)
+    panel_disabled: bool = False

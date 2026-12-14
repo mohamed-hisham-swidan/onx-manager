@@ -1,4 +1,4 @@
-"""Master KEK loading for the Advanced Class-C and secret vaults (P3-3).
+"""Master KEK loading for the Advanced Class-C and secret vaults.
 
 The Class-C snapshot vault and the ``server_secrets`` table are encrypted with
 AES-256-GCM. A single operator-supplied 256-bit master key (KEK) wraps the

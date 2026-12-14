@@ -38,8 +38,6 @@ frontend/
 desktop/
 build/
 .npm/
-uv.lock
-backend/uv.lock
 
 # Database and runtime server data
 *.db

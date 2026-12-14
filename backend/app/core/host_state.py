@@ -1,7 +1,4 @@
-"""Authoritative host-state layout, resolution, and validation.
-
-P2-1 Core Substrate — B4a
-"""
+"""Authoritative host-state layout, resolution, and validation."""
 
 from __future__ import annotations
 

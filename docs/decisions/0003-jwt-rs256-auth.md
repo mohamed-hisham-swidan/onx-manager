@@ -21,3 +21,5 @@ The panel needs credentials it can revoke and an audit history that reveals tamp
 ## Related
 
 [ADR-0012: Role-Based HTTP and WebSocket Authorization](0012-rbac-v2-and-http-ws-authorization.md).
+
+Browser RS256 access credentials are carried only in session cookies, not in bearer headers. [ADR-0022](0022-cookie-sessions-csrf-and-ws-tickets.md) governs session families, refresh, revocation and ticket admission. The audit retention anchor does not make the database an independent integrity authority; see [ADR-0012](0012-rbac-v2-and-http-ws-authorization.md).

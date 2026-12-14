@@ -1,4 +1,4 @@
-"""Pure-Python gzipped big-endian NBT reader for ``level.dat`` verification (P5.5).
+"""Pure-Python gzipped big-endian NBT reader for ``level.dat`` verification.
 
 Uses only the Python standard library (``gzip``, ``io``, ``os``, ``struct``) with
 strict bounds on uncompressed size, nesting depth, and collection lengths so

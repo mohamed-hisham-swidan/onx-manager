@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PluginDetailPage } from "./PluginDetailPage";
+import { useAuthStore } from "@/stores/authStore";
 
 const mockNavigate = vi.fn();
 
@@ -108,7 +109,7 @@ const {
           date_published: "2026-01-01T00:00:00Z",
         },
       ],
-      selected: null,
+      selected: null as unknown,
       notice: "",
       notice_kind: "",
       total: 1,
@@ -176,6 +177,24 @@ function renderDetailPage(
 describe("PluginDetailPage", () => {
   beforeEach(() => {
     mockNavigate.mockReset();
+    useAuthStore.setState({
+      isAuthenticated: true,
+      authStatus: "authenticated",
+      user: {
+        user_id: "u-owner",
+        username: "admin",
+        display_name: "Admin",
+        email: null,
+        global_role: "OWNER",
+        roles: ["OWNER"],
+        is_active: true,
+        all_servers_access: true,
+        assigned_server_ids: [],
+        denied_permissions: [],
+        created_at: "2026-01-01T00:00:00Z",
+        last_login_at: null,
+      },
+    });
     useMarketplaceProject.mockReturnValue({
       data: mockProject,
       isLoading: false,
@@ -183,6 +202,18 @@ describe("PluginDetailPage", () => {
       error: null,
       refetch: vi.fn(),
     });
+  });
+
+  it("omits executable and malformed project links", () => {
+    useMarketplaceProject.mockReturnValue({
+      data: { ...mockProject, wiki_url: "JavaScript:alert(1)", source_url: "https://[" },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderDetailPage();
+    expect(screen.queryByText("Wiki")).not.toBeInTheDocument();
+    expect(screen.queryByText("Source Code")).not.toBeInTheDocument();
   });
 
   it("renders project details, tabs, and compatibility card", () => {
@@ -195,9 +226,9 @@ describe("PluginDetailPage", () => {
 
     // Detail tabs present (Description, enabled Changelog, Versions)
     expect(screen.getByTestId("detail-tabs")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Description" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Changelog" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Versions" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Description" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Changelog" })).toBeEnabled();
+    expect(screen.getByRole("tab", { name: "Versions" })).toBeInTheDocument();
 
     // Real followers stat rendered (1.2k)
     expect(screen.getByText("1.2k")).toBeInTheDocument();
@@ -239,11 +270,11 @@ describe("PluginDetailPage", () => {
   it("switches to Changelog and Versions tabs when clicked", () => {
     renderDetailPage();
 
-    fireEvent.click(screen.getByRole("button", { name: "Changelog" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Changelog" }));
     expect(screen.getByTestId("project-changelog-list")).toBeInTheDocument();
     expect(screen.getByText("Performance fix")).toBeInTheDocument();
 
-    const versionsTab = screen.getByRole("button", { name: "Versions" });
+    const versionsTab = screen.getByRole("tab", { name: "Versions" });
     fireEvent.click(versionsTab);
 
     expect(screen.queryByTestId("description-section")).not.toBeInTheDocument();
@@ -270,6 +301,29 @@ describe("PluginDetailPage", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Paper 1")).toBeInTheDocument();
+  });
+
+  it("keeps Install button disabled while user permissions are still loading to prevent read-only viewer flash", () => {
+    useAuthStore.setState({
+      isAuthenticated: true,
+      authStatus: "authenticated",
+      user: null,
+    });
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper&branch=dev");
+    const installBtn = screen.getByRole("button", { name: /Install/i });
+    expect(installBtn).toBeDisabled();
   });
 
   it("renders dedicated 404 not-found state without retry and retryable ErrorState for transient errors", async () => {
@@ -484,5 +538,164 @@ describe("PluginDetailPage", () => {
 
     fireEvent.error(img);
     expect(screen.getByTestId("markdown-image-fallback")).toHaveTextContent("Emote Wheel");
+  });
+
+  it("derives server compatibility from the selected server version and hides long compatibility lists behind disclosures", () => {
+    const selectedVersion = {
+      version_id: "v-selected-paper-1-21-1",
+      project_id: "essentialsx",
+      name: "EssentialsX 2.21.0",
+      version_number: "2.21.0",
+      game_versions: ["1.21.1"],
+      loaders: ["paper"],
+      files: [
+        {
+          url: "https://example.com/p.jar",
+          filename: "p.jar",
+          size_bytes: 1024,
+          sha1: "",
+          sha512: "",
+          primary: true,
+        },
+      ],
+      dependencies: [],
+      required_dependencies: [],
+      date_published: "2026-01-01T00:00:00Z",
+    };
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21.1",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useProjectVersions.mockReturnValue({
+      data: {
+        project_id: "essentialsx",
+        versions: [selectedVersion],
+        selected: selectedVersion,
+        notice: "",
+        notice_kind: "",
+        total: 1,
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    useMarketplaceProject.mockReturnValue({
+      data: {
+        ...mockProject,
+        game_versions: [
+          "1.21.1",
+          "1.20.4",
+          "1.20.1",
+          "1.19.4",
+          "1.18.2",
+          "1.17.1",
+          "1.16.5",
+          "1.12.2",
+          "1.8.9",
+          "24w14potato",
+          "25w03a",
+        ],
+        loaders: ["paper", "purpur", "spigot", "bukkit", "folia", "fabric", "forge", "quilt"],
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper");
+
+    expect(useProjectVersions).toHaveBeenCalledWith("srv-paper", "essentialsx", {
+      branch: undefined,
+    });
+    const compatibilityStatus = screen.getByText("Compatible with Paper 1.21.1");
+    expect(compatibilityStatus.tagName.toLowerCase()).toBe("p");
+    expect(compatibilityStatus).toHaveAttribute("role", "status");
+    expect(compatibilityStatus).toHaveClass("text-status-success");
+    expect(compatibilityStatus).not.toHaveClass("text-text-secondary");
+
+    const card = screen.getByTestId("compatibility-card");
+    // Long version list starts collapsed behind a disclosure button.
+    expect(within(card).queryByText("1.8.9")).not.toBeInTheDocument();
+    expect(within(card).queryByText("24w14potato")).not.toBeInTheDocument();
+    const showVersions = within(card).getByRole("button", { name: "Show all versions" });
+    expect(showVersions).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(showVersions);
+    expect(within(card).getByText("1.8.9")).toBeInTheDocument();
+    expect(within(card).getByText("1.12.2")).toBeInTheDocument();
+    const hideVersions = within(card).getByRole("button", { name: "Show fewer versions" });
+    expect(hideVersions).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(hideVersions);
+    expect(within(card).queryByText("1.8.9")).not.toBeInTheDocument();
+
+    // Snapshot versions stay behind their own toggle.
+    const snapshotsButton = within(card).getByRole("button", { name: "+2 snapshots" });
+    fireEvent.click(snapshotsButton);
+    expect(within(card).getByText("24w14potato")).toBeInTheDocument();
+    expect(within(card).getByText("25w03a")).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: "Hide snapshots" }));
+    expect(within(card).queryByText("24w14potato")).not.toBeInTheDocument();
+
+    // Long platform list likewise starts with only the first six platforms.
+    expect(within(card).queryByRole("link", { name: "Forge" })).not.toBeInTheDocument();
+    expect(within(card).queryByRole("link", { name: "Quilt" })).not.toBeInTheDocument();
+    const showPlatforms = within(card).getByRole("button", { name: "Show all platforms" });
+    expect(showPlatforms).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(showPlatforms);
+    expect(within(card).getByRole("link", { name: "Forge" })).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "Quilt" })).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "Show fewer platforms" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("does not claim compatibility when the server-matched hook returns no selected version", () => {
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21.1",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useProjectVersions.mockReturnValue({
+      data: {
+        project_id: "essentialsx",
+        versions: [],
+        selected: null,
+        notice: "No matching build for branch dev.",
+        notice_kind: "incompatible",
+        total: 0,
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper&branch=dev");
+
+    expect(useProjectVersions).toHaveBeenCalledWith("srv-paper", "essentialsx", {
+      branch: "dev",
+    });
+    const compatibilityStatus = screen.getByText("No matching build for branch dev.");
+    expect(compatibilityStatus).toHaveAttribute("role", "status");
+    expect(compatibilityStatus).toHaveClass("text-text-secondary");
+    expect(compatibilityStatus).not.toHaveClass("text-status-success");
+    expect(screen.queryByText(/Compatible with/)).not.toBeInTheDocument();
+
+    // The project's broad platform list alone must not override the hook result.
+    const card = screen.getByTestId("compatibility-card");
+    const paperLink = within(card).getByRole("link", { name: "Paper" });
+    expect(paperLink.getAttribute("href")).toContain("loader=paper");
   });
 });

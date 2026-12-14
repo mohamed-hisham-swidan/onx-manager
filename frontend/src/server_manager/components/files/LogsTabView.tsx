@@ -5,6 +5,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState } from "@/components/ui/States";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import type { FileItem, LogCategory } from "@/server_manager/types";
+import { hasUploadFilePayload } from "@/utils/fileDrag";
 
 export type LogsCategoryFilter = "all" | LogCategory;
 
@@ -21,6 +22,7 @@ export interface LogsTabViewProps {
   onRefresh: () => void;
   onOpenLog: (item: FileItem) => void;
   onDownload: (item: FileItem) => void;
+  onDownloadDragStart?: (dataTransfer: DataTransfer, item: FileItem) => void;
 }
 
 const CATEGORY_META: Record<
@@ -60,6 +62,7 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
   onRefresh,
   onOpenLog,
   onDownload,
+  onDownloadDragStart,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<LogsCategoryFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -102,7 +105,7 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
   }, [entries, categoryFilter, deferredSearchQuery]);
 
   const handleBlockedDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current += 1;
@@ -110,13 +113,14 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
   };
 
   const handleBlockedDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = "none";
   };
 
   const handleBlockedDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragCounterRef.current === 0) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
@@ -126,7 +130,7 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
   };
 
   const handleBlockedDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
@@ -207,11 +211,8 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
       {isBlockedDragOver && (
         <div
           data-testid="logs-drop-blocked-notice"
-          className={`flex items-center gap-2 shrink-0 bg-status-warning-bg text-xs font-medium text-status-warning ${
-            embedded
-              ? "border-b border-status-warning-border px-3 py-2"
-              : "rounded-xl border border-status-warning-border px-4 py-2"
-          }`}
+          role="status"
+          className="notice-warning flex items-center gap-2 shrink-0"
         >
           <Icon name="lock" size={14} />
           <span>Logs &amp; Crashes is read-only — file upload is disabled here.</span>
@@ -323,6 +324,7 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
                   const relativeMod = formatRelativeTime(item.modified_at);
                   const exactMod = item.modified_at ? formatDateTime(item.modified_at) : undefined;
                   const isSelected = selectedPath === item.path;
+                  const canDragDownload = !item.is_dir && onDownloadDragStart !== undefined;
 
                   return (
                     <tr
@@ -366,7 +368,9 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
                         <IconButton
                           icon="download"
                           aria-label={`Download ${item.name}`}
-                          title={`Download ${item.name}`}
+                          title={canDragDownload ? `Download or drag out ${item.name}` : `Download ${item.name}`}
+                          draggable={canDragDownload}
+                          onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, item) : undefined}
                           size="sm"
                           variant="ghost"
                           className="text-text-muted hover:bg-surface-muted hover:text-text-primary"

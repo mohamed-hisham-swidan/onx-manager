@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 
 class MCSError(Exception):
@@ -256,7 +257,7 @@ class BranchConcurrencyLimitError(ConflictError):
 
 
 class RefreshRecoveryRequiredError(ConflictError):
-    """A non-terminal refresh journal must be reconciled before boot."""
+    """A non-terminal refresh/restore journal or fence must be reconciled before use."""
 
     def __init__(
         self,
@@ -264,18 +265,22 @@ class RefreshRecoveryRequiredError(ConflictError):
         *,
         journal_id: str = "",
         phase: str = "",
+        reason: str = "",
     ) -> None:
         details: dict[str, Any] = {"server_id": server_id}
         if journal_id:
             details["journal_id"] = journal_id
         if phase:
             details["phase"] = phase
+        if reason:
+            details["reason"] = reason
+        detail_suffix = f": {reason}" if reason else ""
         MCSError.__init__(
             self,
             (
-                f"Server '{server_id}' has an unresolved refresh journal"
-                f"{f' ({phase})' if phase else ''}; run refresh recovery/rollback "
-                "before starting the server"
+                f"Server '{server_id}' requires recovery"
+                f"{f' ({phase})' if phase else ''}{detail_suffix}; "
+                "run recovery/rollback before starting or mutating the server"
             ),
             code="REFRESH_RECOVERY_REQUIRED",
             http_status=409,
@@ -445,6 +450,8 @@ class ProviderError(InfrastructureError):
         operation: str,
         detail: str = "",
         details: dict[str, Any] | None = None,
+        *,
+        operator_message: str | None = None,
     ) -> None:
         msg = f"{provider} {operation} failed"
         if detail:
@@ -454,7 +461,7 @@ class ProviderError(InfrastructureError):
             d["detail"] = detail
         if details:
             d.update(details)
-        super().__init__(msg, retryable=True, details=d)
+        super().__init__(operator_message or msg, retryable=True, details=d)
         self.provider = provider
         self.operation = operation
         self.detail = detail
@@ -514,11 +521,31 @@ class VersionNotFoundError(ProvisioningError):
         self.server_type = server_type
 
 
+def _download_name(url: str) -> str:
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return "the requested file"
+    return unquote(path.rsplit("/", 1)[-1]).replace("\n", " ").replace("\r", " ") or (
+        "the requested file"
+    )
+
+
 class DownloadError(ProvisioningError):
     def __init__(self, url: str, status: int, detail: str = "") -> None:
-        msg = f"Download failed: HTTP {status} for {url}"
-        if detail:
-            msg += f" — {detail}"
+        if "not a valid" in detail.lower() and "domain" in detail.lower():
+            cause = "the host is not a valid Modrinth domain"
+        elif "timed out" in detail.lower():
+            cause = "the connection timed out or stalled"
+        elif status in (401, 403):
+            cause = "the download provider denied access"
+        elif status in (404, 410):
+            cause = "the file is no longer available from the download provider"
+        elif status == 429:
+            cause = "the download provider is limiting requests"
+        else:
+            cause = "the download provider could not deliver the file"
+        msg = f"Could not finish downloading {_download_name(url)} — {cause}. Try again."
         d: dict[str, Any] = {"url": url, "status": status}
         if detail:
             d["detail"] = detail
@@ -541,7 +568,7 @@ class DownloadTimeoutError(ProvisioningError):
 class CorruptedDownloadError(ProvisioningError):
     def __init__(self, path: str, reason: str) -> None:
         super().__init__(
-            message=f"Downloaded file is corrupted: {path} — {reason}",
+            message=f"Could not verify {_download_name(path)} — {reason}.",
             retryable=False,
             details={"path": path, "reason": reason},
         )
@@ -595,67 +622,16 @@ class StorageCowUnavailableError(MCSError):
         )
 
 
-class BotRunInsufficientResourcesError(MCSError):
+class InsufficientResourcesError(MCSError):
     def __init__(
         self,
         message: str = "",
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
-            message or "Insufficient system headroom to execute isolated bot verification",
-            code="BOT_RUN_INSUFFICIENT_RESOURCES",
+            message or "Insufficient system headroom",
+            code="INSUFFICIENT_RESOURCES",
             http_status=422,
-            details=details or {},
-        )
-
-
-class TestIsolationViolationError(MCSError):
-    __test__ = False
-
-    def __init__(
-        self,
-        message: str = "",
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(
-            message or "Test execution violated offline-mode or directory isolation invariant",
-            code="TEST_ISOLATION_VIOLATION",
-            http_status=500,
-            details=details or {},
-        )
-
-
-class UnsupportedBotTechError(ValidationError):
-    def __init__(
-        self,
-        bot_tech: str,
-        server_type: str,
-        message: str = "",
-    ) -> None:
-        msg = (
-            message
-            or f"Bot technology '{bot_tech}' is unsupported for server type '{server_type}'."
-        )
-        super().__init__(
-            msg,
-            field="bot_tech",
-            details={"bot_tech": bot_tech, "server_type": server_type},
-        )
-        self.code = "UNSUPPORTED_BOT_TECH_FOR_SERVER_TYPE"
-        self.http_status = 400
-
-
-class BotRunnerUnavailableError(MCSError):
-    def __init__(
-        self,
-        message: str = "",
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(
-            message or "No healthy bot runner could be acquired from the pool",
-            code="BOT_RUNNER_UNAVAILABLE",
-            http_status=503,
-            retryable=True,
             details=details or {},
         )
 
@@ -910,7 +886,7 @@ class CasUnsupportedPlatformError(CasError):
         )
 
 
-# --- P2-2 Native Git repository engine exceptions ---
+# --- Native Git repository engine exceptions ---
 
 
 class GitError(MCSError):
@@ -1191,7 +1167,7 @@ class MergeConflictError(ConflictError):
         )
 
 
-# --- P5 GitHub sync exceptions ---
+# --- GitHub sync exceptions ---
 
 
 class NonFastForwardMainError(ConflictError):
@@ -1348,7 +1324,7 @@ class GitHubPushRejectedError(ConflictError):
         self.branch = branch
 
 
-# --- P5.5 Modpack, LEC & 1-Click Safe Upgrade exceptions ---
+# --- Modpack, LEC & 1-Click Safe Upgrade exceptions ---
 
 
 class UnsupportedForgeVersionError(ValidationError):
@@ -1576,7 +1552,7 @@ class LecMissingError(ConflictError):
 
 
 class HealthGateFailedError(MCSError):
-    """The 4-step upgrade Health Gate failed."""
+    """The 4-step upgrade Test Boot failed."""
 
     code = "HEALTH_GATE_FAILED"
     http_status = 502
@@ -1677,12 +1653,23 @@ class InsufficientHostResourcesError(MCSError):
             "available_cpus": float(available_cpus),
             **(details or {}),
         }
+        shortages: list[str] = []
+        limits: list[str] = []
+        if requested_ram_mb > available_ram_mb:
+            shortages.append(
+                f"Not enough free memory for this server — needs {requested_ram_mb / 1024:.1f} GB, "
+                f"but {available_ram_mb / 1024:.1f} GB is available."
+            )
+            limits.append("memory")
+        if requested_cpu_cores > available_cpus:
+            shortages.append(
+                f"Not enough CPU capacity for this server — needs {requested_cpu_cores:g} cores, "
+                f"but {available_cpus:g} are available."
+            )
+            limits.append("CPU")
         default_msg = (
-            f"Insufficient host resources: requested {requested_ram_mb} MB RAM"
-            + (f", {requested_cpu_cores:g} CPU cores" if requested_cpu_cores > 0 else "")
-            + f", but only {available_ram_mb} MB RAM"
-            + (f" and {available_cpus:g} CPU cores are" if requested_cpu_cores > 0 else " is")
-            + " available after OS reserve."
+            f"{' '.join(shortages)} Lower the server’s {' and '.join(limits)} "
+            "limit or adjust Host Reserve in Settings."
         )
         super().__init__(
             message or default_msg,

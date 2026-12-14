@@ -7,6 +7,7 @@ import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgr
 import { ServerP55SettingsCard } from "@/server_manager/components/p55/ServerP55SettingsCard";
 import { ServerModeConversionCard } from "@/server_manager/components/ServerModeConversionCard";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
@@ -17,17 +18,19 @@ export interface UpgradesModeTabProps {
   server: ServerDetailResponse;
   canWrite: boolean;
   canManageVersioning: boolean;
+  isWorktreeLocked?: boolean;
   initialChangeVersionOpen?: boolean;
   onChangeVersionConsumed?: () => void;
 }
 
-const TERMINAL_STATUSES = new Set(["confirmed", "rolled_back", "failed"]);
+const TERMINAL_STATUSES = new Set(["confirmed", "rolled_back", "failed", "cancelled"]);
 
 export function UpgradesModeTab({
   serverId,
   server,
   canWrite,
   canManageVersioning,
+  isWorktreeLocked = false,
   initialChangeVersionOpen = false,
   onChangeVersionConsumed,
 }: UpgradesModeTabProps) {
@@ -35,23 +38,45 @@ export function UpgradesModeTab({
   const branchCtx = useServerBranchContext();
   const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
   const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
-  const [isDrawerOpen, setIsDrawerOpen] = useState(
-    Boolean(initialChangeVersionOpen && canWrite),
-  );
-  const [prevTrigger, setPrevTrigger] = useState(
-    Boolean(initialChangeVersionOpen && canWrite),
-  );
-  if (initialChangeVersionOpen && canWrite && !prevTrigger) {
-    setPrevTrigger(true);
-    setIsDrawerOpen(true);
-  } else if (!initialChangeVersionOpen && prevTrigger) {
-    setPrevTrigger(false);
+  const { isServerLocked } = useServerActiveOperation(serverId);
+  const canLaunchChangeVersion = canWrite && !isWorktreeLocked && !isServerLocked;
+  const [isChangeVersionOpen, setIsChangeVersionOpen] = useState(false);
+  const [changeVersionNotice, setChangeVersionNotice] = useState<string | null>(null);
+  const [handledArrival, setHandledArrival] = useState(false);
+
+  // Decide the deep-link arrival exactly once, whatever the launch state is
+  // at that moment. A handled arrival is never re-triggered later when a lock
+  // clears or the tab remounts with a stale URL.
+  if (initialChangeVersionOpen && !handledArrival) {
+    setHandledArrival(true);
+    if (canLaunchChangeVersion) {
+      setIsChangeVersionOpen(true);
+    } else if (!canWrite) {
+      setChangeVersionNotice(
+        "Change Version is unavailable because this server is read-only for your account.",
+      );
+    } else if (isWorktreeLocked) {
+      setChangeVersionNotice(
+        "Change Version cannot open right now because a branch container is running. Stop the running branch container before changing versions.",
+      );
+    } else if (isServerLocked) {
+      setChangeVersionNotice(
+        "Change Version cannot open right now because another lifecycle operation is running on this server. Try again once it finishes.",
+      );
+    } else {
+      setChangeVersionNotice(
+        "Change Version cannot open right now. Please try again in a moment.",
+      );
+    }
+  } else if (!initialChangeVersionOpen && handledArrival) {
+    setHandledArrival(false);
   }
 
   useEffect(() => {
-    if (!initialChangeVersionOpen || !canWrite) return;
-    onChangeVersionConsumed?.();
-  }, [initialChangeVersionOpen, canWrite, onChangeVersionConsumed]);
+    if (initialChangeVersionOpen && handledArrival) {
+      onChangeVersionConsumed?.();
+    }
+  }, [initialChangeVersionOpen, handledArrival, onChangeVersionConsumed]);
 
   const upgradesQuery = useQuery({
     queryKey: queryKeys.p55.upgrades(serverId),
@@ -60,7 +85,11 @@ export function UpgradesModeTab({
     staleTime: 30_000,
   });
 
-  const activeUpgrade = upgradesQuery.data?.active_upgrade ?? null;
+  const rawActiveUpgrade = upgradesQuery.data?.active_upgrade ?? null;
+  const activeUpgrade =
+    rawActiveUpgrade && rawActiveUpgrade.kind !== "modpack_install"
+      ? rawActiveUpgrade
+      : null;
   const hasResumableUpgrade = Boolean(
     activeUpgrade && !TERMINAL_STATUSES.has(activeUpgrade.status),
   );
@@ -75,6 +104,28 @@ export function UpgradesModeTab({
           Version changes, safe upgrade gates, download hosts, and server mode.
         </p>
       </header>
+
+      {changeVersionNotice && (
+        <div
+          data-testid="change-version-blocked-notice"
+          role="status"
+          className="notice-warning flex items-start gap-3"
+        >
+          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-card text-status-warning border border-status-warning-border">
+            <Icon name="alert" size={18} />
+          </span>
+          <p className="text-sm text-text-secondary">{changeVersionNotice}</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="ml-auto shrink-0"
+            onClick={() => setChangeVersionNotice(null)}
+          >
+            Dismiss
+          </Button>
+        </div>
+      )}
 
       <section
         data-testid="server-version-loader-card"
@@ -108,10 +159,20 @@ export function UpgradesModeTab({
               variant="primary"
               size="sm"
               icon="restart"
-              disabled={isDrawerOpen}
-              onClick={() => setIsDrawerOpen(true)}
+              disabled={isChangeVersionOpen || isWorktreeLocked || isServerLocked}
+              title={
+                isWorktreeLocked
+                  ? "Stop the running branch container before changing versions."
+                  : isServerLocked
+                    ? "Another lifecycle operation is currently running on this server."
+                    : undefined
+              }
+              onClick={() => {
+                setChangeVersionNotice(null);
+                setIsChangeVersionOpen(true);
+              }}
             >
-              {isDrawerOpen
+              {isChangeVersionOpen
                 ? "Change Version Open"
                 : hasResumableUpgrade
                   ? "Resume Change Version"
@@ -151,24 +212,24 @@ export function UpgradesModeTab({
       </section>
 
       <ServerP55SettingsCard
-        key={serverId}
+        key={`${serverId}-p55-settings`}
         serverId={serverId}
         serverType={server.server_type}
         readOnly={!canWrite}
       />
 
       <ServerModeConversionCard
-        key={serverId}
+        key={`${serverId}-mode-conversion`}
         serverId={serverId}
         server={server}
         readOnly={!canManageVersioning}
       />
 
       <SafeUpgradeWizardModal
-        key={`${serverId}:${activeBranch}`}
+        key={`${serverId}-change-version-wizard`}
         serverId={serverId}
-        isOpen={isDrawerOpen}
-        onClose={() => setIsDrawerOpen(false)}
+        isOpen={isChangeVersionOpen}
+        onClose={() => setIsChangeVersionOpen(false)}
         serverMode={server.mode}
         serverType={server.server_type}
         currentMc={server.minecraft_version}

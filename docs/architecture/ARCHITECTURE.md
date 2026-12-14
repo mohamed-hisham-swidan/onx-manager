@@ -1,10 +1,12 @@
 # Architecture Overview
 
-**Version:** `0.1.0` · **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
+**Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
+
+This page describes the current development checkout, not the historical `v0.1.0` tag or completed release acceptance.
 
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-`v0.1.0` is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
+ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **231 routes**: **230 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
 
 ---
 
@@ -13,7 +15,7 @@ Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Fronten
 ```mermaid
 flowchart TB
     B["Browser SPA<br/>React + Vite"]
-    E["Electron Desktop App<br/>local backend or remote mode"]
+    E["Electron Desktop App<br/>Local Panel or Remote VPS"]
 
     subgraph FastAPI["FastAPI Backend (single async worker · uvicorn --loop asyncio)"]
         API["FastAPI app<br/>HTTP REST + /ws"]
@@ -36,7 +38,7 @@ flowchart TB
     BUS -.-> EXT
 ```
 
-Clients use HTTP for the REST API and WebSocket for `/ws`. Direct local access uses `http://` and `ws://`; deployments behind a TLS-terminating reverse proxy or tunnel expose the same endpoints as `https://` and `wss://`. The backend binds `127.0.0.1:8000` by default. The Compose frontend Nginx listens on port 80 and forwards `/api/`, `/ws`, and `/health`; TLS is terminated externally.
+Local access can use loopback HTTP. Remote panels use a canonical HTTPS/WSS origin. Compose Nginx serves the SPA and proxies `/api/`, `/ws` and `/health` to `backend:8000`; neither base nor DooD publishes that port. See the [ingress guide](../DEPLOYMENT.md#remote-panel-ingress).
 
 SQLite is the deployment database (`sqlite+aiosqlite`); see [Database Architecture](DATABASE.md) for configuration and PostgreSQL limitations. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
 
@@ -53,7 +55,7 @@ backend/app/
 │   ├── errors.py               # Global exception mapping
 │   └── v1/
 │       ├── middleware/         # auth, audit, rate-limit, request-id, SPA static
-│       ├── routers/            # 20 router modules
+│       ├── routers/            # Versioned HTTP routes
 │       └── schemas/            # Pydantic request/response models
 ├── core/
 │   ├── authorization.py        # RBAC v2 live authorization and scope mapping
@@ -83,7 +85,7 @@ backend/app/
 │   ├── logging.py              # Structured logging
 │   ├── timeutil.py             # UTC ISO-8601 normalization
 │   └── version.py              # Single-source application version
-├── modules/                    # 13 modules: 10 layered + 3 flat support
+├── modules/                    # 10 layered contexts + 2 flat support packages
 │   ├── server/                 # Server domain, Docker provider, reconciliation
 │   ├── versioning/             # Git engine, CAS/LEC, refresh, branches, modpacks
 │   ├── operations/             # Tracked multi-step operations
@@ -94,7 +96,6 @@ backend/app/
 │   ├── plugin/                 # Minecraft plugin/mod marketplace domain
 │   ├── monitoring/             # Docker stats, psutil fallback, persistent RCON
 │   ├── exposure/               # playit.gg, Cloudflare, UPnP exposure
-│   ├── event_store/            # Flat support: hash-chained event persistence
 │   ├── shared/                 # Flat support: shared domain primitives
 │   └── storage/                # Flat support: local/S3 storage adapters
 ├── services/
@@ -103,11 +104,9 @@ backend/app/
 └── websocket/                  # Endpoint, manager, dispatcher, auth, serializers
 ```
 
-The count covers `backend/app/modules/`: 10 layered modules and three flat support modules. Other packages such as `api`, `core`, `services`, `tasks`, and `websocket` are separate namespaces, not additional domain modules.
+`backend/app/modules/` has 10 layered contexts and two flat support packages. `api`, `core`, `services`, `tasks`, and `websocket` are separate namespaces.
 
-The 20 router modules are `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, and `versioning`.
-
-`main.py` registers **23 routers**: 22 from those 20 modules plus `/ws` from `websocket/endpoint.py`. Versioning has separate routers for its main API and GitHub webhooks; modpack installation and Change Version share a router, with a separate Loader Environment Cache router. The app also declares `/health`, `/metrics`, and `/.well-known/jwks.json` directly.
+`main.py` registers HTTP routers (including runtime drain and native update preview) and `/ws`. It also declares `/health`, `/metrics` and `/.well-known/jwks.json`.
 
 ### Layering and boundary rules
 
@@ -196,9 +195,11 @@ Traversal uses `open_safe_path_fd` with descriptor-relative, no-follow semantics
 - non-root container UID/GID
 - a single `/data` bind mount
 
-`ResourceBudgetService` performs profile-aware host RAM/CPU admission (local desktop vs VPS server), preventing overcommit before a container starts.
+Runtime admission checks host CPU/RAM and effective cgroup limits with headroom. Managed workflows reserve peak disk space per device; this does not replace a host capacity audit.
 
 `FilesystemReconciliationService` treats the filesystem as the source of truth and runs the pipeline methods `_scan_filesystem`, `_build_plan`, and `_execute_plan`. It supports dry-run planning, identity repair, write-ahead identity writes, and startup/refresh reconciliation.
+
+Live and branch readiness use Docker’s `.State.StartedAt` as the boot boundary and read `docker logs --since <StartedAt>`. A previous boot’s `Done` line cannot make the current boot look ready. Docker liveness and Minecraft readiness are separate: the panel can report `starting` while container CPU and RAM metrics are already streaming.
 
 Runtime reconciliation covers server state, orphan safety checks, and stale branch runtimes. `reconcile_stale_branch_runtimes` checks Docker liveness before clearing or repairing branch-runtime rows, so dead containers do not leave ghost runtimes behind. Legacy `tmux`/`/proc` orphan checks remain as fail-safe cleanup paths even though host process providers were removed.
 
@@ -210,9 +211,9 @@ Runtime reconciliation covers server state, orphan safety checks, and stale bran
 |---|---|---|
 | Create a server | Vanilla, Paper, Purpur, Spigot, Fabric, Forge, NeoForge, Quilt | Installer-based Forge and NeoForge must be created in Simple Mode. Forge creation accepts Minecraft 1.17.1–1.20.1. |
 | Change Version | Paper, Purpur, Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. These are target choices, not a list of accepted source types. The wizard defaults Spigot, Bukkit, and Folia sources to Paper. |
-| Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Accepts ZIP-based Modrinth `.mrpack` and CurseForge `.zip` archives. |
+| Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Select a Modrinth catalog version or upload a Modrinth `.mrpack` or CurseForge `.zip`. |
 
-Start with Simple Mode for modpacks. Advanced Mode already has branch-aware install paths; fuller Advanced workflows are tentative for [v0.1.1](../roadmap/v0.1.1.md).
+**Modpack** is a dedicated path in Create Server. Existing servers support Simple Mode installs and branch-aware installs in Advanced Mode; `main` remains protected.
 
 ---
 
@@ -220,14 +221,14 @@ Start with Simple Mode for modpacks. Advanced Mode already has branch-aware inst
 
 ### Simple vs. Advanced Modes & Git Versioning
 
-Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend in `v0.1.0`; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
+Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
 
 Key capabilities:
 
 - Native Git repositories and worktrees under host-state.
 - Clean Export builds a deterministic staged `/data` tree with `.onx-complete.json`.
-- Journaled atomic swap (`renameat2(RENAME_EXCHANGE)` or journaled `live → live.prev` / `staging → live`) with startup recovery.
-- Triad rollback across Class A+B files, Class-C snapshots, and Class-E paths, using the pinned pre-upgrade backup when Class-E restoration is required; the health gate can trigger rollback automatically.
+- Refresh uses a directory exchange when available or two journaled renames (`live → live.prev`, then `staging → live`); startup recovery does not cover every manual-restore journal.
+- Triad rollback spans Class A+B files, Class-C snapshots, and Class-E paths using the relevant pre-upgrade backup for Class E. A health-gate failure can trigger rollback; a job ID or recorded phase alone does not prove that the previous generation is recoverable.
 - Isolated branch runtimes via `BranchRuntimeService`, with atomic port-set allocation, ephemeral Class-C overlays, and stale-runtime reconciliation.
 - Quiescent `DataTemplates` with a 60-second cap on RCON `save-off` and startup `save-on` recovery.
 - Structured 3-way merge for YAML/TOML/JSON/Properties plus `diff3` (`merge_engine.py`).
@@ -251,22 +252,23 @@ Versioning test runs exercise a selected commit in an isolated branch runtime ra
 
 ### Modpacks, Marketplace & Change Version
 
-Marketplace capabilities enforce a strict Plugins vs. Mods separation:
+The global Marketplace separates **Plugins**, **Mods**, and **Modpacks**. Plugin and mod installs target compatible servers; Marketplace modpacks start a new server through the Modpack creation path. Server-scoped catalog views stay constrained to the applicable add-on type.
 
 - Modrinth and CurseForge archive parsers with quarantine, and a Loader Environment Cache that supports Change Version. See [Software Support](#software-support) for supported formats and loaders.
 - CAS secondary hash index and concurrent download support.
 - **16 direct** HTTPS download hosts and **20 effective** hosts when the four GitHub-specific hosts are included; every redirect hop is validated.
 - Embedded JAR mod icons with a persistent disk cache and no database migration.
 - Hash-only Modrinth compatibility matrix with transitive dependency BFS.
-- NBT `level.dat` `DataVersion` verification.
 
-The upgrade health gate is a **5-check** evaluator:
+The upgrade health gate is a **5-check** evaluator ([ADR-0015](../decisions/0015-upgrade-health-gate-and-portable-sandboxes.md)):
 
-1. Startup-log readiness.
-2. Pure-Python local Server List Ping (SLP).
-3. RCON `save-all flush`.
-4. World `level.dat` NBT `DataVersion` plus optional dimension smoke.
+1. Startup-log readiness, including chunk, region, and `WorldUpdater` error scanning (`startup_log`).
+2. Pure-Python local Server List Ping (SLP), asserting the expected Minecraft version (`target_mc`) when supplied.
+3. RCON `save-all flush` when enabled.
+4. **World Metadata (`level.dat`)** (`world_nbt`): NBT `DataVersion` integrity and bounded dimension checks, not region conversion.
 5. Optional external network reachability (warning-only when checks 1–4 pass).
+
+[ADR-0020](../decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md) defines an opt-in, forward-only `--forceUpgrade` pre-pass for Advanced Mode test sandboxes. It uses a disposable container and checks the full conversion log. Rehearsed world files never merge into `main`.
 
 ### Unified Tracked Operations
 
@@ -274,9 +276,11 @@ The `operations` module provides the shared long-running task model:
 
 - Tables: `operations` and `operation_steps`.
 - Services: `OperationService`, `OperationExecutor`, and a startup recovery reconciler.
-- WebSocket projection streams step/log state into the frontend `OperationDrawer` and `OperationStepper`.
+- WebSocket projection streams step/log state into the frontend the centered `OperationDetailsModal` and `OperationStepper`.
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
-- Cancellation, retry, idempotency, and terminal-state recovery are handled by the operations subsystem.
+- Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
+- The subsystem tracks cancellation requests, retry, idempotency, and startup reconciliation. A `202` or WebSocket progress message is not a terminal outcome; query operation details over REST.
+- The operation inbox can dismiss individual finished items or clear all finished items for the current panel session. This does not delete their records or affect active operations. A modpack retry replaces the previous attempt in the inbox and reuses verified downloads.
 
 ### Monitoring & Persistent RCON
 
@@ -311,7 +315,7 @@ The panel uses RS256 access tokens, opaque refresh tokens, and four-tier RBAC (`
 - **Realtime:** `websocket/client.ts`, `websocket/channels.ts`, and `websocket/handler.ts`. `WebSocketManager` derives `ws:` or `wss:` from `window.location.protocol`; the client connects to `/ws`.
 - **Shells:** `layouts/AppShell.tsx` and `layouts/ServerShell.tsx`.
 - **Feature area:** `server_manager/` contains dashboard, console, files, backups, versioning, settings, wizard, and upgrade components.
-- **Operations UI:** `operations/` contains `OperationDrawer`, `OperationStepper`, `OperationLogs`, and failure presentation.
+- **Operations UI:** `operations/` contains the centered `OperationDetailsModal`, `OperationStepper`, `OperationLogs`, and failure presentation.
 - **UI primitives:** `components/ui/` contains shared button, modal, side-panel, search, toast, loading, and pagination primitives; data tables are feature-local (`FilesTable`, `ServerListTable`).
 
 The semantic token system supports **six skins** (Graphite, Azure, Emerald, Amethyst, Amber, Crimson) in light and dark modes, plus rounded/sharp radius modes. Token correctness is guarded by contrast, skin-neutrality, palette-ratchet, overlay-ratchet, and token-class-existence tests under `src/tokens/`.
@@ -327,10 +331,10 @@ See [Frontend Architecture](FRONTEND.md) for component-level detail.
 - `main.js` — window lifecycle, navigation guards, and launcher-scoped IPC origin lock.
 - `preload.js` — narrow, validated IPC bridge.
 - `backendManager.js` — local Python backend supervision, health checks, crash recovery, and process-group teardown.
-- `connectionsStore.js` — local/remote connection switching and last-mode persistence.
-- `launcher.html` / `launcher.js` — local/remote chooser and recovery surface.
+- `connectionsStore.js` — saved remote connections, last connection mode, and Local Panel auto-start preference.
+- `launcher.html` / `launcher.js` — Local Panel and Remote VPS chooser, startup/stop controls, and crash recovery.
 
-The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md) for desktop supervision and crash recovery.
+Electron **45.6.1** uses separate sandboxed launcher and panel windows, separate preloads and isolated panel storage per connection profile. Only the launcher gets privileged IPC; the panel uses browser sessions. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md).
 
 ---
 
@@ -341,7 +345,7 @@ The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=
 - Default: SQLite via `sqlite+aiosqlite` (`data/onx.db`; Compose uses `/app/data/onx.db`).
 - The engine accepts `postgresql+asyncpg` URLs, but PostgreSQL is not an end-to-end deployment option in `v0.1.0`; see [Database Architecture](DATABASE.md).
 - ORM: SQLAlchemy 2.0 async with repository adapters.
-- Alembic: **55 revisions**; head and fail-closed startup floor are `b1e2100000035` (`backend/app/core/persistence/db_revision.py`).
+- Alembic: **59 revisions**; current head and startup floor are `b1e2100000039`.
 
 Python application startup never auto-runs migrations and fails closed below the floor. The shipped `backend/Dockerfile` entrypoint runs `alembic upgrade head` before starting `uvicorn`; this is a deployment-wrapper behavior, not application startup behavior.
 
@@ -359,13 +363,15 @@ Docker assets live at `backend/Dockerfile`, `frontend/Dockerfile`, and root `doc
 
 ## Testing & CI Quality Gates
 
-See the [Testing Guide](../testing.md#quality-gates) for the six repository gates and CI jobs, and [Development](../DEVELOPMENT.md) for the local workflow.
+See the [Testing Guide](../testing.md#quality-gates) for repository invariants, platform jobs and the standalone docs-only PR gate.
 
 ---
 
 ## Architectural Decision Records
 
 See the [ADR index](../decisions/README.md) for decisions, their status, and links to the full records.
+
+Recovery, sessions and ingress are implemented under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md), [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md) and [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). See the [roadmap](../roadmap/v0.1.1.md#release-gate) for acceptance required before release.
 
 ---
 
@@ -375,4 +381,3 @@ See the [ADR index](../decisions/README.md) for decisions, their status, and lin
 - **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue ([ADR-0004](../decisions/0004-in-process-task-queue.md)).
 - **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain ([ADR-0011](../decisions/0011-host-state-isolation-and-journaled-swap.md)).
 - **Residual safety code:** `reconcile_orphans` retains legacy `tmux`/`/proc` ownership checks as fail-safe cleanup paths.
-- **Standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK. ONX Manager does not ship a host-side subprocess supervisor or Unix-socket bridge for it.

@@ -2,10 +2,11 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
+import { EditPreviewReview, useEditPreview } from "./EditPreviewReview";
+import type { EditSelection } from "@/server_manager/types/editPreview";
 import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
 import {
   formatServerTypeLabel,
-  RETENTION_POLICY_OPTIONS,
   validateBranchName,
 } from "@/server_manager/utils/versioningFormat";
 import type {
@@ -194,11 +195,10 @@ export function CreateCommitModal({
   onClose,
   isPending = false,
 }: CreateCommitModalProps) {
-  const isMainBranch = selectedBranch === "main";
+  const isBranchProtected = currentBranchObj?.is_protected === true;
   const isArchived = currentBranchObj?.status === "archived";
   const submitDisabled =
     isPending ||
-    isMainBranch ||
     isArchived ||
     !message.trim() ||
     (isDirectCommitBlocked &&
@@ -208,7 +208,7 @@ export function CreateCommitModal({
     <Modal
       open={isOpen}
       onClose={onClose}
-      title="Create Snapshot Commit"
+      title="Commit unsaved changes"
       description={`Captures configs and addon lockfile changes into branch '${selectedBranch}'.`}
       size="md"
       showCloseButton={false}
@@ -233,20 +233,20 @@ export function CreateCommitModal({
             {isPending
               ? "Saving..."
               : forceBypass
-                ? "Force Save Snapshot"
-                : "Commit Snapshot"}
+                ? "Force commit changes"
+                : "Commit changes"}
           </button>
         </div>
       }
     >
       <div className="space-y-4">
-        {isMainBranch && (
-          <div className="flex items-start gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning">
+        {isBranchProtected && isDirectCommitBlocked && (
+          <div role="status" className="notice-warning flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
             <span>
-              Direct commits to <code className="font-mono font-semibold">main</code>{" "}
-              are blocked to protect production. Save snapshots on a working branch and merge into{" "}
-              <code className="font-mono font-semibold">main</code> instead.
+              Direct commits to{" "}
+              <code className="font-mono font-semibold">{selectedBranch}</code> are blocked by
+              its protection policy. Commit on a working branch and merge instead.
             </span>
           </div>
         )}
@@ -260,8 +260,8 @@ export function CreateCommitModal({
           </div>
         )}
 
-        {!isMainBranch && isDirectCommitBlocked && (
-          <div className="p-3 bg-status-warning-bg border border-status-warning/40 rounded-lg text-xs space-y-2">
+        {isDirectCommitBlocked && (
+          <div role="status" className="notice-warning space-y-2">
             <div className="flex items-center gap-1.5 font-semibold text-status-warning">
               <Icon name="alert" size={14} />
               <span>Direct Commits Blocked by Protection Policy</span>
@@ -321,7 +321,7 @@ export function CreateCommitModal({
             value={message}
             onChange={(e) => onMessageChange(e.target.value)}
             placeholder="e.g. Pre-WorldEdit update snapshot"
-            disabled={isPending || isArchived || isMainBranch}
+            disabled={isPending || isArchived}
             className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary disabled:opacity-50"
           />
         </div>
@@ -331,209 +331,241 @@ export function CreateCommitModal({
 }
 
 // ==========================================
-// 3. Manifest Inspect Modal (retained for compatibility)
-// ==========================================
-interface InspectCommitModalProps {
-  commit: ServerCommit | null;
-  onClose: () => void;
-}
-
-export function InspectCommitModal({ commit, onClose }: InspectCommitModalProps) {
-  return (
-    <Modal
-      open={!!commit}
-      onClose={onClose}
-      title="Manifest Snapshot Inspector"
-      description={commit ? `Commit ${commit.id.slice(0, 8)} • ${commit.message}` : undefined}
-      size="xl"
-      showCloseButton={true}
-      closeButtonAriaLabel="Close"
-      closeOnBackdrop={false}
-      footer={
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg bg-surface-page border border-border-default px-4 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-      }
-    >
-      {commit && (
-        <div className="space-y-4">
-          <div>
-            <span className="text-xs font-semibold uppercase tracking-wider text-text-muted block mb-1">
-              Captured Configurations ({Object.keys(commit.manifest?.configs || {}).length} files)
-            </span>
-            <div className="rounded-lg bg-surface-page p-2.5 border border-border-subtle text-xs font-mono max-h-40 overflow-y-auto">
-              {Object.keys(commit.manifest?.configs || {}).map((f) => (
-                <div key={f} className="flex items-center gap-1.5 text-text-primary py-0.5">
-                  <Icon name="file" size={13} className="shrink-0 text-text-muted" />
-                  <span>{f}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <span className="text-xs font-semibold uppercase tracking-wider text-text-muted block mb-1">
-              Captured Mods / Plugins ({(commit.manifest?.mods || []).length} items)
-            </span>
-            <div className="rounded-lg bg-surface-page p-2.5 border border-border-subtle text-xs font-mono max-h-40 overflow-y-auto">
-              {(commit.manifest?.mods || []).map((m) => (
-                <div key={m.filename} className="flex items-center gap-1.5 text-text-primary py-0.5">
-                  <Icon name="mod" size={13} className="shrink-0 text-accent-primary" />
-                  <span>
-                    {m.filename}{" "}
-                    <span className="text-text-muted">({m.sha256.slice(0, 10)}...)</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-    </Modal>
-  );
-}
-
-// ==========================================
 // 4. Deploy / Restore to Live Confirmation Modal
 // ==========================================
+export interface DeployLiveOptions {
+  applyToLive: boolean;
+  startAfterApply: boolean;
+}
+
 export interface DeployLiveModalProps {
+  serverId: string;
   isOpen: boolean;
   targetCommit?: ServerCommit | null;
   mainHeadSha?: string | null;
-  defaultRetention?: string;
   isPending?: boolean;
+  serverRunning?: boolean;
+  initialBootCheck?: boolean;
+  conflictMode?: boolean;
+  operationError?: string;
+  trackingOperation?: boolean;
+  onRestoreConfirm?: (
+    targetCommitSha: string,
+    options: { restart: boolean; start: boolean },
+  ) => Promise<void> | void;
   onConfirm: (
-    retentionPolicy: string,
-    targetCommitSha?: string | null,
-    runHealthGate?: boolean,
+    selection: EditSelection,
+    targetCommitSha: string,
+    runHealthGate: boolean,
+    options: DeployLiveOptions,
   ) => Promise<void> | void;
   onClose: () => void;
 }
 
 export function DeployLiveModal({
+  serverId,
   isOpen,
   targetCommit,
   mainHeadSha,
-  defaultRetention,
   isPending = false,
+  serverRunning = false,
+  initialBootCheck = false,
+  conflictMode = false,
+  operationError,
+  trackingOperation = false,
+  onRestoreConfirm,
   onConfirm,
   onClose,
 }: DeployLiveModalProps) {
-  const preferredDefault =
-    defaultRetention && defaultRetention !== "until_health_gate"
-      ? defaultRetention
-      : "until_confirm";
-  const [retention, setRetention] = useState(preferredDefault);
-  const [runHealthGate, setRunHealthGate] = useState(false);
+  const isRestore = Boolean(targetCommit) && !conflictMode;
+  const cleanRestore = isRestore && Boolean(onRestoreConfirm);
+  const showPreview = conflictMode || !cleanRestore;
+  const review = useEditPreview(serverId, "deploy", isOpen && showPreview, targetCommit?.id);
+  const [runHealthGate, setRunHealthGate] = useState(initialBootCheck);
+  const [restartChecked, setRestartChecked] = useState(
+    () => !isRestore && serverRunning,
+  );
+  const [startChecked, setStartChecked] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Reset every time the modal opens or the restore target changes. Without
-  // the target SHA in the key, re-opening on another commit while the modal is
-  // already mounted could keep a previously checked Health Gate value.
-  const openKey = `${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
+  const openKey = `${serverId}:${isOpen ? "open" : "closed"}:${conflictMode ? "conflict" : targetCommit?.id ?? "main"}`;
   const [prevOpenKey, setPrevOpenKey] = useState(openKey);
   if (openKey !== prevOpenKey) {
     setPrevOpenKey(openKey);
     if (isOpen) {
+      review.reset();
       setError(null);
-      setRetention(preferredDefault);
-      setRunHealthGate(false);
+      setRunHealthGate(initialBootCheck);
+      setRestartChecked(!isRestore && serverRunning);
+      setStartChecked(false);
     }
   }
 
-  const isRestore = Boolean(targetCommit);
   const displaySha = targetCommit?.id ?? mainHeadSha ?? null;
+  const confirmDisabled = cleanRestore
+    ? isPending
+    : isPending || !review.selection || !review.preview?.saved_sha;
 
   const handleConfirm = async () => {
     setError(null);
+    if (cleanRestore && targetCommit) {
+      try {
+        await onRestoreConfirm?.(targetCommit.id, {
+          restart: serverRunning ? restartChecked : false,
+          start: !serverRunning ? startChecked : false,
+        });
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Restore failed.");
+      }
+      return;
+    }
+    if (!review.selection || !review.preview?.saved_sha) return;
+    let applyToLive = true;
+    let startAfterApply = false;
+    if (conflictMode) {
+      startAfterApply = serverRunning || runHealthGate;
+    } else if (serverRunning) {
+      if (isRestore) {
+        applyToLive = restartChecked;
+        startAfterApply = restartChecked;
+      } else {
+        applyToLive = true;
+        startAfterApply = restartChecked;
+      }
+    } else {
+      applyToLive = true;
+      startAfterApply = startChecked;
+    }
     try {
-      await onConfirm(retention, targetCommit?.id ?? null, runHealthGate);
+      await onConfirm(review.selection, review.preview.saved_sha, runHealthGate, {
+        applyToLive,
+        startAfterApply,
+      });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Deployment failed.");
     }
   };
 
+  const confirmLabel = conflictMode
+    ? serverRunning
+      ? "Apply & Restart"
+      : runHealthGate ? "Apply & Start" : "Apply Resolution"
+    : isRestore
+      ? "Restore"
+      : "Sync";
+  const submitting = isPending && !trackingOperation;
+  const pendingLabel = conflictMode
+    ? "Resolving..."
+    : isRestore
+      ? "Restoring..."
+      : "Syncing...";
+
   return (
     <Modal
       open={isOpen}
-      onClose={isPending ? () => undefined : onClose}
-      title={isRestore ? "Restore Snapshot to Live Server" : "Deploy main to Live Server"}
-      description={
-        displaySha
-          ? `Target snapshot: ${displaySha.slice(0, 8)}${targetCommit?.message ? ` — ${targetCommit.message}` : ""}`
-          : "Exports main branch files safely onto your live server."
+      onClose={onClose}
+      disableClose={submitting}
+      title={
+        conflictMode
+          ? "Resolve conflicts"
+          : isRestore
+            ? "Restore Snapshot to Live Server"
+            : "Sync main to Live Server"
       }
-      size="lg"
-      closeOnBackdrop={!isPending}
-      closeOnEscape={!isPending}
+      description={
+        conflictMode
+          ? "Some live files differ from main. Choose which version to keep for each file."
+          : displaySha
+            ? `Target snapshot: ${displaySha.slice(0, 8)}${targetCommit?.message ? ` — ${targetCommit.message}` : ""}`
+            : "Exports main branch files safely onto your live server."
+      }
+      size={conflictMode ? "xl" : "lg"}
+      ariaBusy={isPending}
       footer={
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={isPending}
-            className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer disabled:opacity-50"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={handleConfirm}
-            disabled={isPending}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 shadow-xs"
-          >
-            <Icon name={isRestore ? "restart" : "upload"} size={13} />
-            {isPending
-              ? isRestore
-                ? "Restoring..."
-                : "Deploying..."
-              : isRestore
-                ? "Restore to Live"
-                : "Deploy to Live"}
-          </button>
+        <div className="space-y-2">
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer disabled:opacity-50"
+            >
+              {trackingOperation ? "Continue in background" : "Cancel"}
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirm}
+              disabled={confirmDisabled}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 shadow-xs"
+            >
+              <Icon name={isRestore || conflictMode ? "restart" : "upload"} size={13} />
+              {isPending ? pendingLabel : confirmLabel}
+            </button>
+          </div>
         </div>
       }
     >
       <div className="space-y-4">
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
-          >
-            {error}
+        {(error || operationError) && (
+          <div role="alert" className="notice-danger flex flex-wrap items-center justify-between gap-2">
+            {error || operationError}
+            {showPreview && !isPending && (
+              <button type="button" className="text-text-accent underline" onClick={review.reload}>Reload preview</button>
+            )}
           </div>
         )}
-
-        <div className="rounded-lg border border-status-info-border bg-status-info-bg p-3.5 text-xs text-text-primary space-y-1.5">
-          <div className="font-semibold text-status-info flex items-center gap-1.5">
-            <Icon name="info" size={14} />
-            <span>Safe Live Update Guarantees</span>
-          </div>
-          <ul className="list-disc pl-5 space-y-1 text-text-secondary">
-            <li>Stops the live server cleanly before swapping files.</li>
-            <li>Creates a pinned full backup and live world/plugin data snapshot.</li>
-            <li>Preserves your worlds, player data, and runtime exclusions intact.</li>
-            <li>
-              {runHealthGate
-                ? "Boots the container and automatically rolls back on startup failure."
-                : "Skips booting; swaps cached files and finalizes immediately."}
-            </li>
-          </ul>
-          <p className="pt-1 text-text-secondary">
-            Restores files from local cache (no re-download) with live step
-            progress and automatic rollback protection.
+        {!conflictMode && (
+          <p className="text-xs text-text-secondary">
+            {isRestore
+              ? "Restores the selected snapshot to main. Worlds and player data are preserved."
+              : "Syncs merged changes from main to the live server with automatic backup protection. Worlds and player data are preserved."}
           </p>
-        </div>
+        )}
 
+        {!conflictMode &&
+          (serverRunning ? (
+          <label
+            htmlFor="deploy-restart"
+            data-testid="deploy-restart-row"
+            className="flex items-center gap-2.5 rounded-lg border border-border-default bg-surface-page px-3 py-2 cursor-pointer"
+          >
+            <input
+              id="deploy-restart"
+              data-testid="deploy-restart"
+              type="checkbox"
+              checked={restartChecked}
+              onChange={(e) => setRestartChecked(e.target.checked)}
+              disabled={isPending}
+              className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+            />
+            <span className="text-xs font-medium text-text-primary">Restart</span>
+          </label>
+        ) : (
+          <label
+            htmlFor="deploy-start"
+            data-testid="deploy-start-row"
+            className="flex items-center gap-2.5 rounded-lg border border-border-default bg-surface-page px-3 py-2 cursor-pointer"
+          >
+            <input
+              id="deploy-start"
+              data-testid="deploy-start"
+              type="checkbox"
+              checked={startChecked}
+              onChange={(e) => setStartChecked(e.target.checked)}
+              disabled={isPending}
+              className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+            />
+            <span className="text-xs font-medium text-text-primary">Start</span>
+          </label>
+        ))}
+
+        {showPreview && (
+          <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
+        )}
+        {!cleanRestore && (
         <label
           htmlFor="deploy-run-health-gate"
           data-testid="deploy-run-health-gate-row"
-          className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-page p-3 cursor-pointer"
+          className="flex items-center gap-2.5 rounded-lg border border-border-default bg-surface-page px-3 py-2 cursor-pointer"
         >
           <input
             id="deploy-run-health-gate"
@@ -542,51 +574,19 @@ export function DeployLiveModal({
             checked={runHealthGate}
             onChange={(e) => setRunHealthGate(e.target.checked)}
             disabled={isPending}
-            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+            className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
           />
-          <span className="space-y-0.5 text-xs">
-            <span className="block font-semibold text-text-primary">
-              Run Health Gate boot verification
-            </span>
-            <span className="block text-[11px] text-text-muted">
-              Off: swaps cached files immediately without booting. On: boots
-              container and auto-rolls back if startup fails.
-            </span>
+          <span className="text-xs font-medium text-text-primary">
+            {conflictMode ? (serverRunning ? "Verify startup after restarting" : "Start the server and verify startup") : "Boot check"}
+            <span className="mt-0.5 block font-normal text-text-secondary">Boot check starts the server and restores the previous files if startup fails.</span>
           </span>
         </label>
-
-        <div className="space-y-2">
-          <label
-            htmlFor="deploy-retention-select"
-            className="block text-xs font-semibold text-text-secondary"
-          >
-            Undo Backup Retention
-          </label>
-          <select
-            id="deploy-retention-select"
-            value={retention}
-            onChange={(e) => setRetention(e.target.value)}
-            disabled={isPending}
-            className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
-          >
-            {RETENTION_POLICY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <p className="text-[11px] text-text-muted">
-            {RETENTION_POLICY_OPTIONS.find((o) => o.value === retention)?.description}
-          </p>
-        </div>
+        )}
       </div>
     </Modal>
   );
 }
 
-// ==========================================
-// 5. Merge Branch Modal (Redesigned)
-// ==========================================
 interface MergeConflictItem {
   path?: string;
   key_path?: string;
@@ -609,8 +609,13 @@ interface MergeBranchModalProps {
   branches: ServerBranch[];
   selectedBranch?: string;
   initialSourceBranch?: string | null;
+  serverRunning?: boolean;
   onMerged?: () => void;
+  onSourceBranchDeleted?: (branchName: string) => void;
   onDeployMain?: () => void;
+  onApplyAndRestart?: () => void;
+  onRestartMain?: () => void;
+  onBootCheckBranch?: (branch: string) => void;
   onClose: () => void;
 }
 
@@ -620,8 +625,12 @@ export function MergeBranchModal({
   branches,
   selectedBranch,
   initialSourceBranch,
+  serverRunning = false,
   onMerged,
-  onDeployMain,
+  onSourceBranchDeleted,
+  onApplyAndRestart,
+  onRestartMain,
+  onBootCheckBranch,
   onClose,
 }: MergeBranchModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -646,6 +655,10 @@ export function MergeBranchModal({
   const [forceReason, setForceReason] = useState("");
   const [pending, setPending] = useState(false);
   const [mergeCompleted, setMergeCompleted] = useState(false);
+  const [deleteAfterMerge, setDeleteAfterMerge] = useState(true);
+  const [liveSync, setLiveSync] = useState<"applied" | "pending" | null>(null);
+  const [liveSyncReason, setLiveSyncReason] = useState<string | null>(null);
+  const [branchDeleteNotice, setBranchDeleteNotice] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [conflicts, setConflicts] = useState<MergeConflictItem[]>([]);
   const [findings, setFindings] = useState<SecretFindingItem[]>([]);
@@ -657,8 +670,19 @@ export function MergeBranchModal({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [completedSnapshot, setCompletedSnapshot] = useState<{
+    sourceBranch: string;
+    targetBranch: string;
+    liveSync: "applied" | "pending" | null;
+    liveSyncReason: string | null;
+    deleted: boolean;
+  } | null>(null);
+  const [sourceSelectionTouched, setSourceSelectionTouched] = useState(false);
+
   const [rawPreviewDiff, setRawPreviewDiff] = useState<DiffResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (isOpen !== prevIsOpen) {
@@ -677,6 +701,10 @@ export function MergeBranchModal({
       setForceBypass(false);
       setForceReason("");
       setMergeCompleted(false);
+      setDeleteAfterMerge(true);
+      setLiveSync(null);
+      setLiveSyncReason(null);
+      setBranchDeleteNotice(null);
       setWarnings([]);
       setConflicts([]);
       setFindings([]);
@@ -684,6 +712,24 @@ export function MergeBranchModal({
       setConfirmDiscardOpen(false);
       setError(null);
       setRawPreviewDiff(null);
+      setPreviewError(null);
+      setCompletedSnapshot(null);
+      setSourceSelectionTouched(false);
+    }
+  }
+
+  // Wait for the branch list before settling on a default source branch so
+  // an initially empty list cannot latch an empty selection.
+  if (
+    isOpen &&
+    !mergeCompleted &&
+    !sourceSelectionTouched &&
+    !sourceBranch &&
+    nonArchived.length > 0
+  ) {
+    const preferredSource = resolvePreferredSource(targetBranch);
+    if (preferredSource) {
+      setSourceBranch(preferredSource);
     }
   }
 
@@ -702,15 +748,24 @@ export function MergeBranchModal({
     }
     let alive = true;
     void Promise.resolve().then(() => {
-      if (alive) setPreviewLoading(true);
+      if (alive) {
+        setPreviewLoading(true);
+        setPreviewError(null);
+      }
     });
     api
       .diffCommits(serverId, targetBranch, sourceBranch)
       .then((res) => {
-        if (alive) setRawPreviewDiff(res);
+        if (alive) {
+          setRawPreviewDiff(res);
+          setPreviewError(null);
+        }
       })
       .catch(() => {
-        if (alive) setRawPreviewDiff(null);
+        if (alive) {
+          setRawPreviewDiff(null);
+          setPreviewError("Could not load the change preview.");
+        }
       })
       .finally(() => {
         if (alive) setPreviewLoading(false);
@@ -718,46 +773,73 @@ export function MergeBranchModal({
     return () => {
       alive = false;
     };
-  }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api]);
+  }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api, previewNonce]);
 
-  // Proactive non-blocking check for uncommitted changes on the selected source branch
+  // Proactive non-blocking check for uncommitted changes on the selected
+  // source or target branch worktrees, so recovery actions can be offered
+  // before a merge attempt fails.
   useEffect(() => {
-    if (!isOpen || !serverId || !sourceBranch || sourceBranch === "main") {
+    if (!isOpen || !serverId) {
       return;
     }
     if (typeof api.getLiveChanges !== "function") {
       return;
     }
+    const branchesToScan = [sourceBranch, targetBranch].filter(
+      (branch, index, all): branch is string =>
+        Boolean(branch) && all.indexOf(branch) === index,
+    );
+    if (branchesToScan.length === 0) {
+      return;
+    }
     let alive = true;
-    api
-      .getLiveChanges(serverId, sourceBranch)
-      .then((res) => {
+    void (async () => {
+      for (const branch of branchesToScan) {
         if (!alive) return;
-        const paths = Array.isArray(res?.changes)
-          ? res.changes
-              .map((c) => (typeof c?.path === "string" ? c.path : ""))
-              .filter(Boolean)
-          : [];
-        if (paths.length > 0) {
-          setDirtyState({ branch: sourceBranch, paths, fromError: false });
-        } else {
-          setDirtyState((prev) =>
-            prev && !prev.fromError ? null : prev,
-          );
+        try {
+          const res = await api.getLiveChanges(serverId, branch);
+          if (!alive) return;
+          const paths = Array.isArray(res?.changes)
+            ? res.changes
+                .map((c) => (typeof c?.path === "string" ? c.path : ""))
+                .filter(Boolean)
+            : [];
+          if (paths.length > 0) {
+            setDirtyState({ branch, paths, fromError: false });
+            return;
+          }
+        } catch {
+          // Non-blocking best-effort scan
         }
-      })
-      .catch(() => {
-        // Non-blocking best-effort scan
-      });
+      }
+      if (alive) {
+        setDirtyState((prev) => (prev && !prev.fromError ? null : prev));
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, [isOpen, serverId, sourceBranch, api]);
+  }, [isOpen, serverId, sourceBranch, targetBranch, api]);
 
   if (!isOpen) return null;
 
+  const completedSourceBranch = completedSnapshot?.sourceBranch ?? sourceBranch;
+  const completedTargetBranch = completedSnapshot?.targetBranch ?? targetBranch;
+  const completedLiveSync = completedSnapshot ? completedSnapshot.liveSync : liveSync;
+  const completedLiveSyncReason = completedSnapshot
+    ? completedSnapshot.liveSyncReason
+    : liveSyncReason;
+
   const sources = nonArchived.filter((b) => b.name !== targetBranch);
   const targetBranchObj = nonArchived.find((b) => b.name === targetBranch) ?? null;
+  const sourceBranchObj = nonArchived.find((b) => b.name === sourceBranch) ?? null;
+  const branchVersionLabel = (branch: ServerBranch | null) =>
+    [
+      branch?.server_type ? formatServerTypeLabel(branch.server_type) : "",
+      branch?.minecraft_version ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ") || null;
   const requiresForceForCustomProtected = Boolean(
     targetBranch !== "main" &&
       targetBranchObj?.is_protected &&
@@ -765,7 +847,7 @@ export function MergeBranchModal({
       !targetBranchObj.protection_policy.allow_direct_commit,
   );
 
-  const configChangeCount = previewDiff
+  const legacyConfigChangeCount = previewDiff
     ? (Array.isArray(previewDiff.configs?.added)
         ? previewDiff.configs.added.length
         : Object.keys(previewDiff.configs?.added ?? {}).length) +
@@ -776,21 +858,115 @@ export function MergeBranchModal({
         ? previewDiff.configs.removed.length
         : Object.keys(previewDiff.configs?.removed ?? {}).length)
     : 0;
-  const modChangeCount = previewDiff
+  const legacyModChangeCount = previewDiff
     ? (previewDiff.mods?.added?.length ?? 0) +
       (previewDiff.mods?.modified?.length ?? 0) +
       (previewDiff.mods?.removed?.length ?? 0)
     : 0;
+  const configChangeCount =
+    typeof previewDiff?.config_files_changed === "number"
+      ? previewDiff.config_files_changed
+      : legacyConfigChangeCount;
+  const modChangeCount =
+    typeof previewDiff?.plugins_mods_changed === "number"
+      ? previewDiff.plugins_mods_changed
+      : legacyModChangeCount;
+  const versionChanged = Boolean(
+    previewDiff &&
+      (previewDiff.version_changed ||
+        previewDiff.core_jar_changed ||
+        previewDiff.loader_changed ||
+        previewDiff.minecraft_version ||
+        previewDiff.server_type),
+  );
+  const settingsChanged = Boolean(
+    previewDiff &&
+      (previewDiff.settings_changed || (previewDiff.settings_changed_count ?? 0) > 0),
+  );
+  const commitsAhead = previewDiff?.commits_ahead ?? 0;
+  const hasAnyChanges = Boolean(
+    previewDiff &&
+      (previewDiff.has_changes ||
+        configChangeCount > 0 ||
+        modChangeCount > 0 ||
+        versionChanged ||
+        settingsChanged ||
+        commitsAhead > 0),
+  );
+
+  const isUpToDate = Boolean(previewDiff && !previewLoading && !hasAnyChanges);
+
+  // The source can already be merged into main's history while the live
+  // main server still runs an older version (for example when the
+  // automatic live sync after the merge could not complete). The branch
+  // list reports main's live version and the source branch's version, so
+  // a mismatch here means deploying main — not merging again — is the
+  // action that applies the source version to the live server.
+  const liveMainLabel =
+    targetBranch === "main" ? branchVersionLabel(targetBranchObj) : null;
+  const sourceVersionLabel = branchVersionLabel(sourceBranchObj);
+  const liveMainBehindSource = Boolean(
+    isUpToDate &&
+      targetBranch === "main" &&
+      sourceBranch &&
+      sourceBranch !== "main" &&
+      liveMainLabel &&
+      sourceVersionLabel &&
+      (targetBranchObj?.minecraft_version !== sourceBranchObj?.minecraft_version ||
+        (targetBranchObj?.server_type &&
+          sourceBranchObj?.server_type &&
+          targetBranchObj.server_type !== sourceBranchObj.server_type)),
+  );
 
   const canSubmit =
     !pending &&
+    !isUpToDate &&
+    !previewLoading &&
+    !previewError &&
     Boolean(sourceBranch) &&
     Boolean(targetBranch) &&
     sourceBranch !== targetBranch;
 
-  const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
-    if (!canSubmit) return;
+  const handleDeleteSourceBranchNow = async () => {
+    if (!sourceBranch || sourceBranch === "main") return;
+    if (typeof api.deleteServerBranch !== "function") return;
     setPending(true);
+    setError(null);
+    setBranchDeleteNotice(null);
+    try {
+      await api.deleteServerBranch(serverId, sourceBranch);
+      onSourceBranchDeleted?.(sourceBranch);
+      onMerged?.();
+      onClose();
+    } catch {
+      setBranchDeleteNotice(
+        `Branch '${sourceBranch}' could not be deleted. You can delete it from Manage Branches.`,
+      );
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
+    if (pending) return;
+    if (onDirty === "reject") {
+      if (!canSubmit) return;
+    } else if (
+      // Dirty-panel actions must run even when the committed preview looks
+      // up to date: the pending changes are not in either branch head yet,
+      // so the preview alone would block (and silently swallow) the save.
+      // They apply whether the dirty worktree is the source or the target.
+      !sourceBranch ||
+      !targetBranch ||
+      sourceBranch === targetBranch ||
+      !dirtyState ||
+      (dirtyState.branch !== sourceBranch && dirtyState.branch !== targetBranch)
+    ) {
+      return;
+    }
+    setPending(true);
+    setLiveSyncReason(null);
+    setBranchDeleteNotice(null);
     setWarnings([]);
     setConflicts([]);
     setFindings([]);
@@ -807,13 +983,58 @@ export function MergeBranchModal({
         ...(onDirty !== "reject" ? { on_dirty: onDirty } : {}),
       });
       setDirtyState(null);
+      if (onDirty !== "reject") {
+        // The save/discard just landed on the source branch; re-run the
+        // compare preview against the new heads before continuing.
+        setPreviewNonce((n) => n + 1);
+      }
       const nextWarnings = Array.isArray(res?.warnings)
         ? res.warnings.map((w) => String(w))
         : [];
+      const nextLiveSync =
+        res?.live_sync === "applied" || res?.live_sync === "pending"
+          ? res.live_sync
+          : null;
+      setLiveSync(nextLiveSync);
+      setLiveSyncReason(
+        typeof res?.live_sync_reason === "string" && res.live_sync_reason.trim()
+          ? res.live_sync_reason
+          : null,
+      );
       setWarnings(nextWarnings);
+
+      let deleteFailed = false;
+      if (
+        deleteAfterMerge &&
+        sourceBranch &&
+        sourceBranch !== "main" &&
+        typeof api.deleteServerBranch === "function"
+      ) {
+        try {
+          await api.deleteServerBranch(serverId, sourceBranch);
+          onSourceBranchDeleted?.(sourceBranch);
+        } catch {
+          deleteFailed = true;
+          setBranchDeleteNotice(
+            `Merged successfully, but branch '${sourceBranch}' could not be deleted automatically. You can delete it from Manage Branches.`,
+          );
+        }
+      }
+      setCompletedSnapshot({
+        sourceBranch,
+        targetBranch,
+        liveSync: nextLiveSync,
+        liveSyncReason:
+          typeof res?.live_sync_reason === "string" && res.live_sync_reason.trim()
+            ? res.live_sync_reason
+            : null,
+        deleted: Boolean(
+          deleteAfterMerge && sourceBranch && sourceBranch !== "main" && !deleteFailed,
+        ),
+      });
       onMerged?.();
 
-      if (targetBranch === "main" || nextWarnings.length > 0) {
+      if (targetBranch === "main" || nextWarnings.length > 0 || deleteFailed) {
         setMergeCompleted(true);
       } else {
         onClose();
@@ -852,6 +1073,8 @@ export function MergeBranchModal({
       }
       if (!handledDirty) {
         setError(errObj?.message ?? "Merge failed.");
+      } else if (onDirty !== "reject") {
+        setPreviewNonce((n) => n + 1);
       }
     } finally {
       setPending(false);
@@ -870,24 +1093,36 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-            >
-              Done
-            </button>
-            {targetBranch === "main" && onDeployMain && (
+            {completedTargetBranch === "main" && completedLiveSync !== "applied" && serverRunning ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+                >
+                  Later
+                </button>
+                {(onRestartMain || onApplyAndRestart) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      (onRestartMain ?? onApplyAndRestart)?.();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
+                  >
+                    <Icon name="restart" size={13} />
+                    Restart
+                  </button>
+                )}
+              </>
+            ) : (
               <button
                 type="button"
-                onClick={() => {
-                  onClose();
-                  onDeployMain();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
+                onClick={onClose}
+                className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
               >
-                <Icon name="upload" size={13} />
-                Deploy main to Live Now
+                Done
               </button>
             )}
           </div>
@@ -920,20 +1155,52 @@ export function MergeBranchModal({
             <div className="font-semibold flex items-center gap-1.5">
               <Icon name="check" size={14} />
               <span>
-                Merged <code className="font-mono">{sourceBranch}</code> into{" "}
-                <code className="font-mono">{targetBranch}</code>
+                Merged <code className="font-mono">{completedSourceBranch}</code> into{" "}
+                <code className="font-mono">{completedTargetBranch}</code>
               </span>
             </div>
-            {targetBranch === "main" && (
+            {completedTargetBranch === "main" && completedLiveSync === "applied" && (
               <p className="text-text-secondary">
-                Your changes are now committed on <code className="font-mono">main</code>. Deploy{" "}
-                <code className="font-mono">main</code> to apply them to the running live server.
+                These changes are now live on your server. The next time you press Start, the
+                merged plugins, mods and settings will be used — no extra steps needed.
+              </p>
+            )}
+            {completedTargetBranch === "main" && completedLiveSync === "pending" && serverRunning && (
+              <p className="text-text-secondary">
+                Changes merged to main. Restart to sync them now.
+              </p>
+            )}
+            {completedTargetBranch === "main" && completedLiveSync === "pending" && !serverRunning && (
+              <p className="text-text-secondary">
+                Your changes are merged into <code className="font-mono">main</code>. They sync on
+                Start.
+              </p>
+            )}
+            {completedTargetBranch === "main" && completedLiveSync === null && (
+              <p className="text-text-secondary">
+                Your changes are now committed on <code className="font-mono">main</code>. Restart
+                to sync them to the live server.
               </p>
             )}
           </div>
 
+          {completedLiveSyncReason && completedLiveSync === "pending" && (
+            <p role="status" className="notice-warning">
+              {completedLiveSyncReason}
+            </p>
+          )}
+
+          {branchDeleteNotice && (
+            <div
+              role="status"
+              className="notice-warning"
+            >
+              {branchDeleteNotice}
+            </div>
+          )}
+
           {warnings.length > 0 && (
-            <div className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning space-y-1">
+            <div role="status" className="notice-warning space-y-1">
               <div className="font-semibold">Merge Warnings</div>
               <ul className="list-disc pl-4 space-y-0.5 text-text-primary">
                 {warnings.map((w, i) => (
@@ -957,9 +1224,13 @@ export function MergeBranchModal({
                 id="merge-source-select"
                 value={sourceBranch}
                 onChange={(e) => {
+                  setSourceSelectionTouched(true);
                   setSourceBranch(e.target.value);
                   setDirtyState(null);
                   setConfirmDiscardOpen(false);
+                  if (e.target.value === "main") {
+                    setDeleteAfterMerge(false);
+                  }
                 }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
@@ -983,7 +1254,9 @@ export function MergeBranchModal({
               <select
                 id="merge-target-select"
                 value={targetBranch}
-                onChange={(e) => setTargetBranch(e.target.value)}
+                onChange={(e) => {
+                  setTargetBranch(e.target.value);
+                }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
               >
@@ -996,9 +1269,36 @@ export function MergeBranchModal({
             </div>
           </div>
 
+          {targetBranch === "main" && sourceBranch && !isUpToDate && onBootCheckBranch && (
+            <div
+              data-testid="merge-boot-check-row"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-3 text-xs"
+            >
+              <div className="min-w-0">
+                <p className="font-semibold text-text-primary">
+                  Want to check this branch boots cleanly first?
+                </p>
+                <p className="text-text-muted">
+                  Starts an isolated test copy of{" "}
+                  <code className="font-mono">{sourceBranch}</code>. Nothing on your live server
+                  changes.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={pending}
+                onClick={() => onBootCheckBranch(sourceBranch)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <Icon name="play" size={12} />
+                Boot check
+              </button>
+            </div>
+          )}
+
           {/* Pre-merge Diff Preview */}
           {sourceBranch && targetBranch && sourceBranch !== targetBranch && (
-            <div className="rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
+            <div className="min-h-[72px] rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
               <div className="font-semibold text-text-secondary flex items-center justify-between">
                 <span>
                   Preview: <code className="font-mono">{targetBranch}</code> ←{" "}
@@ -1010,6 +1310,31 @@ export function MergeBranchModal({
                   </span>
                 )}
               </div>
+              {!previewLoading && previewError && (
+                <div
+                  role="alert"
+                  data-testid="merge-preview-error"
+                  className="flex flex-wrap items-center justify-between gap-2 text-status-danger"
+                >
+                  <span>{previewError}</span>
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => {
+                      setPreviewError(null);
+                      setPreviewNonce((n) => n + 1);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-[11px] font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    Retry Preview
+                  </button>
+                </div>
+              )}
+              {previewLoading && (
+                <p data-testid="merge-preview-loading" className="text-[11px] text-text-muted">
+                  Loading changes…
+                </p>
+              )}
               {!previewLoading && previewDiff && (
                 <div className="flex flex-wrap items-center gap-3 text-[11px] text-text-muted">
                   <span>
@@ -1021,7 +1346,55 @@ export function MergeBranchModal({
                     <strong className="text-text-primary">{modChangeCount}</strong> plugin/mod
                     {modChangeCount === 1 ? "" : "s"} changed
                   </span>
-                  {previewDiff.server_type && (
+                  {settingsChanged && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        <strong className="text-text-primary">
+                          {previewDiff.settings_changed_count ?? 0}
+                        </strong>{" "}
+                        settings changed
+                      </span>
+                    </>
+                  )}
+                  {versionChanged &&
+                    previewDiff.source_version &&
+                    previewDiff.target_version && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          Version: {previewDiff.source_version} → {previewDiff.target_version}
+                        </span>
+                      </>
+                    )}
+                  {versionChanged &&
+                    !(previewDiff.source_version && previewDiff.target_version) && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          Version:{" "}
+                          {previewDiff.runtime_changes ??
+                            [
+                              previewDiff.server_type
+                                ? formatServerTypeLabel(previewDiff.server_type.from)
+                                : "",
+                              previewDiff.minecraft_version?.from ?? "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                          {" → "}
+                          {[
+                            previewDiff.server_type
+                              ? formatServerTypeLabel(previewDiff.server_type.to)
+                              : "",
+                            previewDiff.minecraft_version?.to ?? "",
+                          ]
+                            .filter(Boolean)
+                            .join(" ") || "core server changed"}
+                        </span>
+                      </>
+                    )}
+                  {!versionChanged && previewDiff.server_type && (
                     <>
                       <span>·</span>
                       <span>
@@ -1030,7 +1403,7 @@ export function MergeBranchModal({
                       </span>
                     </>
                   )}
-                  {previewDiff.minecraft_version && (
+                  {!versionChanged && previewDiff.minecraft_version && (
                     <>
                       <span>·</span>
                       <span>
@@ -1042,6 +1415,81 @@ export function MergeBranchModal({
                 </div>
               )}
             </div>
+          )}
+
+          {isUpToDate && (
+            <div
+              data-testid="merge-up-to-date-note"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-3 text-xs text-text-secondary"
+            >
+              {liveMainBehindSource ? (
+                <div>
+                  <p>
+                    {sourceBranch} is already merged into {targetBranch}.
+                  </p>
+                  <p>
+                    The live main server is still on {liveMainLabel} — Restart
+                    to sync {sourceVersionLabel}.
+                  </p>
+                </div>
+              ) : (
+                <p>
+                  This branch has no unmerged changes relative to {targetBranch}.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {liveMainBehindSource && serverRunning && (onRestartMain || onApplyAndRestart) && (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => {
+                      onClose();
+                      (onRestartMain ?? onApplyAndRestart)?.();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <Icon name="restart" size={12} />
+                    Restart
+                  </button>
+                )}
+                {sourceBranch && sourceBranch !== "main" && (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => void handleDeleteSourceBranchNow()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <Icon name="trash" size={12} />
+                    Delete branch '{sourceBranch}'
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {branchDeleteNotice && (
+            <div
+              role="status"
+              className="notice-warning"
+            >
+              {branchDeleteNotice}
+            </div>
+          )}
+
+          {sourceBranch && sourceBranch !== "main" && (
+            <label className="flex items-center gap-2 text-xs text-text-primary cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="merge-delete-branch-after-merge"
+                checked={deleteAfterMerge}
+                onChange={(e) => setDeleteAfterMerge(e.target.checked)}
+                disabled={pending}
+                className="rounded border-border-default accent-accent-primary cursor-pointer disabled:opacity-50"
+              />
+              <span>
+                Delete branch '{sourceBranch}' after merging
+              </span>
+            </label>
           )}
 
           <div>
@@ -1066,7 +1514,7 @@ export function MergeBranchModal({
           </div>
 
           {requiresForceForCustomProtected && (
-            <div className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs space-y-2">
+            <div role="status" className="notice-warning space-y-2">
               <label className="flex items-center gap-2 font-semibold text-status-warning cursor-pointer">
                 <input
                   type="checkbox"
@@ -1089,7 +1537,7 @@ export function MergeBranchModal({
           {conflicts.length > 0 && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs space-y-2"
+              className="notice-danger space-y-2"
             >
               <div className="font-semibold text-status-danger">
                 Merge Conflicts Detected ({conflicts.length})
@@ -1131,7 +1579,7 @@ export function MergeBranchModal({
           {findings.length > 0 && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs space-y-2"
+              className="notice-danger space-y-2"
             >
               <div className="font-semibold text-status-danger">
                 Secret Scan Blocked Merge ({findings.length} finding
@@ -1160,7 +1608,7 @@ export function MergeBranchModal({
             <div
               role="alert"
               data-testid="merge-dirty-worktree-panel"
-              className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3.5 text-xs space-y-2.5"
+              className="notice-warning space-y-2.5"
             >
               <div className="flex items-start gap-2 font-semibold text-status-warning">
                 <Icon name="alert" size={15} className="mt-0.5 shrink-0" />
@@ -1195,12 +1643,26 @@ export function MergeBranchModal({
               )}
 
               {dirtyState.branch === "main" ? (
-                <p className="text-text-secondary">
-                  Production branch <code className="font-mono">main</code> has uncommitted
-                  changes in its worktree that must be resolved before merging. Automatic discard
-                  is disabled for <code className="font-mono">main</code>.
-                </p>
-              ) : dirtyState.branch === sourceBranch ? (
+                <div className="space-y-2 pt-1">
+                  <p className="text-text-secondary">
+                    Production branch <code className="font-mono">main</code> has uncommitted
+                    changes in its worktree that must be resolved before merging. Automatic
+                    discard is disabled for <code className="font-mono">main</code>.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="merge-save-target-btn"
+                      disabled={pending}
+                      onClick={() => void submit("commit")}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
+                    >
+                      <Icon name="check" size={12} />
+                      {pending ? "Saving & Merging..." : "Save Changes & Retry Merge"}
+                    </button>
+                  </div>
+                </div>
+              ) : dirtyState.branch === sourceBranch || dirtyState.branch === targetBranch ? (
                 <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -1211,7 +1673,7 @@ export function MergeBranchModal({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
                     >
                       <Icon name="check" size={12} />
-                      Save Changes &amp; Merge
+                      {pending ? "Saving & Merging..." : "Save Changes & Merge"}
                     </button>
                     <button
                       type="button"
@@ -1228,7 +1690,8 @@ export function MergeBranchModal({
                   {confirmDiscardOpen && (
                     <div
                       data-testid="merge-discard-confirm-box"
-                      className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 space-y-2"
+                      role="alert"
+                      className="notice-danger space-y-2"
                     >
                       <p className="text-text-primary">
                         This permanently discards the uncommitted edits listed above on{" "}
@@ -1269,7 +1732,7 @@ export function MergeBranchModal({
           {error && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 text-xs text-status-danger"
+              className="notice-danger"
             >
               {error}
             </div>
@@ -1306,46 +1769,63 @@ export function ClassCVaultModal({
   const [keyName, setKeyName] = useState("");
   const [secretValue, setSecretValue] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const fetchVaultData = useCallback(async () => {
+    const api = (await import("@/services/api")).createAuthenticatedApi();
+    const [s, d, sec] = await Promise.all([
+      api.listClassCSnapshots(serverId),
+      api.listDynamicClassC(serverId),
+      api.listSecrets(serverId),
+    ]);
+    return { snapshots: s, dynamic: d, secrets: sec };
+  }, [serverId]);
+
+  const applyVaultData = useCallback(
+    (data: {
+      snapshots: ClassCSnapshot[];
+      dynamic: DynamicClassCEntry[];
+      secrets: SecretMetadata[];
+    }) => {
+      setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
+      setDynamic(Array.isArray(data.dynamic) ? data.dynamic : []);
+      setSecrets(Array.isArray(data.secrets) ? data.secrets : []);
+      setLoadError(null);
+    },
+    [],
+  );
 
   const reloadVault = useCallback(async () => {
     try {
-      const api = (await import("@/services/api")).createAuthenticatedApi();
-      const [s, d, sec] = await Promise.all([
-        api.listClassCSnapshots(serverId).catch(() => []),
-        api.listDynamicClassC(serverId).catch(() => []),
-        api.listSecrets(serverId).catch(() => []),
-      ]);
-      setSnapshots(Array.isArray(s) ? s : []);
-      setDynamic(Array.isArray(d) ? d : []);
-      setSecrets(Array.isArray(sec) ? sec : []);
-    } catch {
-      setMessage("Failed to load vault data.");
+      const data = await fetchVaultData();
+      applyVaultData(data);
+    } catch (e: unknown) {
+      setLoadError(
+        e instanceof Error ? e.message : "Failed to load vault data.",
+      );
     }
-  }, [serverId]);
+  }, [fetchVaultData, applyVaultData]);
 
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
     void (async () => {
       try {
-        const api = (await import("@/services/api")).createAuthenticatedApi();
-        const [s, d, sec] = await Promise.all([
-          api.listClassCSnapshots(serverId).catch(() => []),
-          api.listDynamicClassC(serverId).catch(() => []),
-          api.listSecrets(serverId).catch(() => []),
-        ]);
+        const data = await fetchVaultData();
         if (!active) return;
-        setSnapshots(Array.isArray(s) ? s : []);
-        setDynamic(Array.isArray(d) ? d : []);
-        setSecrets(Array.isArray(sec) ? sec : []);
-      } catch {
-        if (active) setMessage("Failed to load vault data.");
+        applyVaultData(data);
+      } catch (e: unknown) {
+        if (active) {
+          setLoadError(
+            e instanceof Error ? e.message : "Failed to load vault data.",
+          );
+        }
       }
     })();
     return () => {
       active = false;
     };
-  }, [isOpen, serverId]);
+  }, [isOpen, fetchVaultData, applyVaultData]);
 
   if (!isOpen) return null;
 
@@ -1373,6 +1853,24 @@ export function ClassCVaultModal({
       }
     >
       <div className="space-y-3">
+        {loadError && (
+          <div
+            role="alert"
+            data-testid="vault-load-error"
+            className="notice-danger flex items-center justify-between gap-3"
+          >
+            <span>
+              Could not load vault data: {loadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void reloadVault()}
+              className="shrink-0 rounded-lg border border-status-danger-border bg-surface-card px-2.5 py-1 font-medium text-status-danger hover:bg-surface-hover cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <div className="flex gap-2 border-b border-border-subtle pb-2">
           <button
             type="button"

@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CreateServerPage } from "./CreateServerPage";
 import { ApiError } from "@/services/api";
+import * as localModpackPreview from "@/server_manager/utils/parseLocalModpackPreview";
+import type { HostResourceBudget } from "@/types";
+import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
 
 const listSoftwareMock = vi.fn();
 const listSoftwareVersionsMock = vi.fn();
@@ -25,6 +28,51 @@ const installFromMarketplaceMock = vi.fn().mockResolvedValue({
   notice: "",
   notice_kind: "",
 });
+const getMarketplaceProjectVersionsMock = vi.fn().mockResolvedValue({
+  project_id: "",
+  versions: [],
+  selected: null,
+  notice: "",
+  notice_kind: "",
+  total: 0,
+});
+const inspectModpackMock = vi.fn().mockResolvedValue({
+  server_id: "srv-modpack-1",
+  staged_pack_id: "staged-1",
+  source: "modrinth",
+  mc_version: "1.21.1",
+  loader_id: "fabric",
+  loader_version: "0.16.5",
+  has_unresolved_blockers: false,
+  plan: {
+    source: "modrinth",
+    mc_version: "1.21.1",
+    loader_id: "fabric",
+    loader_version: "0.16.5",
+    version_label: "FO 5.11.0",
+    files: [],
+    overrides: [],
+    manual_blockers: [],
+    skipped_client_files: [],
+    skipped_client_override_jars: [],
+    skipped_optional_files: [],
+    warnings: [],
+    has_unresolved_blockers: false,
+  },
+});
+const installModpackMock = vi.fn().mockResolvedValue({
+  server_id: "srv-modpack-1",
+  upgrade_id: "staged-1",
+  status: "confirmed",
+  mc_version: "1.21.1",
+  loader_id: "fabric",
+  loader_version: "0.16.5",
+  lec_key: null,
+  files_installed: 0,
+  base_overrides_count: 0,
+  commit_sha: null,
+  operation_id: null,
+});
 const healthMock = vi.fn().mockResolvedValue({ docker: true });
 const getSetupStatusMock = vi.fn().mockResolvedValue({ advanced_mode_enabled: false });
 const mutateAsyncMock = vi.fn().mockResolvedValue({ server_id: "new-srv" });
@@ -43,6 +91,9 @@ vi.mock("@/services/api", async () => {
       getAvailablePort: getAvailablePortMock,
       listServers: listServersMock,
       searchMarketplaceGlobal: searchMarketplaceGlobalMock,
+      getMarketplaceProjectVersions: getMarketplaceProjectVersionsMock,
+      inspectModpack: inspectModpackMock,
+      installModpack: installModpackMock,
       installFromMarketplace: installFromMarketplaceMock,
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
@@ -62,8 +113,7 @@ vi.mock("@/server_manager/hooks/useServers", () => ({
   useCreateServer: vi.fn(() => ({ mutateAsync: mutateAsyncMock, isPending: false })),
 }));
 
-function renderPage() {
-  const qc = new QueryClient();
+function renderPage(qc = new QueryClient()) {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
@@ -146,83 +196,58 @@ describe("CreateServerPage version step", () => {
   });
 });
 
-describe("CreateServerPage Forge modern/legacy chooser", () => {
+describe("CreateServerPage Forge version picker", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listSoftwareMock.mockResolvedValue([
       { type: "forge", name: "Forge", description: "Mod loader" },
     ]);
     listSoftwareVersionsMock.mockResolvedValue([
-      "1.21.1",
-      "1.20.4",
+      "1.20.1",
+      "1.20",
+      "1.19.4",
+      "1.19.2",
+      "1.18.2",
       "1.17.1",
-      "1.16.5",
-      "1.12.2",
-      "1.8.9",
     ]);
     getAvailablePortMock.mockResolvedValue({ port: 25565 });
   });
 
-  it("offers a modern/legacy toggle when Forge is selected (defaults to modern)", async () => {
+  it("renders standard Main Versions / All Versions grid for Forge with no Legacy Forge toggle", async () => {
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
+    await user.click(await screen.findByRole("button", { name: /^Forge/i }));
 
-    expect(await screen.findByRole("button", { name: /Modern Forge \(1\.17\+\)/i })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: /Legacy Forge \(< 1\.17\)/i })).toHaveAttribute("aria-pressed", "false");
-  });
-
-  it("filters the version grid by the selected edition", async () => {
-    const user = userEvent.setup();
-    renderPage();
-
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
-
-    // default modern: shows 1.17+ versions only
-    expect(await screen.findByText("1.21.1")).toBeInTheDocument();
+    expect(await screen.findByText("1.20.1")).toBeInTheDocument();
+    expect(screen.getByText("1.19.4")).toBeInTheDocument();
+    expect(screen.getByText("1.18.2")).toBeInTheDocument();
     expect(screen.getByText("1.17.1")).toBeInTheDocument();
-    expect(screen.queryByText("1.16.5")).not.toBeInTheDocument();
-    expect(screen.queryByText("1.12.2")).not.toBeInTheDocument();
-
-    // switch to legacy: shows < 1.17 versions only
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    expect(screen.queryByText("1.21.1")).not.toBeInTheDocument();
-    expect(screen.queryByText("1.17.1")).not.toBeInTheDocument();
-    expect(screen.getByText("1.16.5")).toBeInTheDocument();
-    expect(screen.getByText("1.8.9")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Main Versions/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /All Versions/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Modern Forge/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Legacy Forge/i })).not.toBeInTheDocument();
   });
 
-  it("shows the flow description for the active edition", async () => {
+  it("does not render a Forge Edition row on the review step", async () => {
+    listSoftwareVersionsMock.mockResolvedValue(["1.20.1", "1.19.4", "1.17.1"]);
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
-
-    expect(await screen.findByText(/forge-installer\.jar and configures run\.sh/i)).toBeInTheDocument();
-
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    expect(screen.getByText(/forge-\{version\}-universal\.jar directly/i)).toBeInTheDocument();
-  });
-
-  it("shows the Forge Edition row on the review step when a legacy version is chosen", async () => {
-    listSoftwareVersionsMock.mockResolvedValue(["1.21.1", "1.16.5"]);
-    const user = userEvent.setup();
-    renderPage();
-
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    await user.click(await screen.findByRole("button", { name: "1.16.5" }));
+    await user.click(await screen.findByRole("button", { name: /^Forge/i }));
+    await user.click(await screen.findByRole("button", { name: "1.20.1" }));
 
     const nameInput = await screen.findByPlaceholderText("Server");
     await user.clear(nameInput);
-    await user.type(nameInput, "Legacy Forge Server");
+    await user.type(nameInput, "Forge Server");
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
 
-    expect(await screen.findByText("Forge Edition")).toBeInTheDocument();
-    expect(screen.getByText("Legacy Forge (< 1.17)")).toBeInTheDocument();
+    expect(await screen.findByText("Review & Create")).toBeInTheDocument();
+    expect(screen.queryByText("Forge Edition")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Modern Forge/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Legacy Forge/i)).not.toBeInTheDocument();
   });
 });
 
@@ -318,7 +343,7 @@ describe("CreateServerPage Configuration step", () => {
     expect(portInput.value).toBe("25570");
   });
 
-  it("disables Docker option when docker daemon is not available", async () => {
+  it("shows a Docker warning instead of a runtime selector when docker is not available", async () => {
     healthMock.mockResolvedValue({ docker: false });
     const user = userEvent.setup();
     renderPage();
@@ -326,15 +351,16 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
-    expect(dockerBtn).toBeDisabled();
-    expect(screen.getByText("Docker not running")).toBeInTheDocument();
-    expect(screen.getByTestId("docker-provider-card")).toBeDisabled();
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Docker Container/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
+    const warning = await screen.findByTestId("docker-unavailable-warning");
+    expect(warning).toHaveTextContent(/Docker must be running/i);
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
   });
 
-  it("allows selecting Docker Container when available and forwards provider on create", async () => {
+  it("creates with the docker provider without a runtime selector when docker is ready", async () => {
     healthMock.mockResolvedValue({ docker: true });
     const user = userEvent.setup();
     renderPage();
@@ -342,10 +368,11 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
-    expect(dockerBtn).not.toBeDisabled();
-    await user.click(dockerBtn);
+    await screen.findByPlaceholderText("Server");
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Docker Container/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-unavailable-warning")).not.toBeInTheDocument();
 
     const nameInput = screen.getByPlaceholderText("Server");
     await user.clear(nameInput);
@@ -358,9 +385,10 @@ describe("CreateServerPage Configuration step", () => {
     // Next to Review
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    // Review step shows Server Runtime as Docker Container
+    // Review step carries no runtime selector summary
     expect(await screen.findByText("Review & Create")).toBeInTheDocument();
-    expect(screen.getByText("Docker Container")).toBeInTheDocument();
+    expect(screen.queryByText("Docker Container")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
     expect(screen.getByText("Mode")).toBeInTheDocument();
     expect(screen.getByText("Simple")).toBeInTheDocument();
 
@@ -384,9 +412,9 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerCard = screen.getByTestId("docker-provider-card");
-    expect(dockerCard).not.toBeDisabled();
+    await screen.findByPlaceholderText("Server");
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
 
     const nameInput = screen.getByPlaceholderText("Server");
@@ -401,7 +429,7 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(screen.getByRole("button", { name: "Next" }));
 
     expect(await screen.findByText("Review & Create")).toBeInTheDocument();
-    expect(screen.getByText("Docker Container")).toBeInTheDocument();
+    expect(screen.queryByText("Docker Container")).not.toBeInTheDocument();
     expect(screen.queryByText("Host Process")).not.toBeInTheDocument();
     expect(screen.getByText("Mode")).toBeInTheDocument();
     expect(screen.getByText("Simple")).toBeInTheDocument();
@@ -570,7 +598,7 @@ describe("CreateServerPage advanced mode flag gating", () => {
   });
 });
 
-describe("CreateServerPage Install Modpack creation mode", () => {
+describe("CreateServerPage mandatory Modpack creation flow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listSoftwareMock.mockResolvedValue([
@@ -584,35 +612,311 @@ describe("CreateServerPage Install Modpack creation mode", () => {
     healthMock.mockResolvedValue({ docker: true });
     getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: false });
     mutateAsyncMock.mockResolvedValue({ server_id: "srv-modpack-1" });
+    searchMarketplaceGlobalMock.mockResolvedValue({
+      items: [
+        {
+          project_id: "pack-fo",
+          slug: "fabulously-optimized",
+          title: "Fabulously Optimized",
+          description: "Fast Fabric modpack",
+          author: "robotkoer",
+          project_types: ["modpack"],
+          downloads: 500000,
+          follows: 12000,
+          icon_url: "",
+          latest_version_id: "ver-fo-21",
+          categories: ["fabric"],
+          loaders: ["fabric"],
+        },
+      ],
+      total_hits: 1,
+      offset: 0,
+      limit: 12,
+    });
+    getMarketplaceProjectVersionsMock.mockResolvedValue({
+      project_id: "pack-fo",
+      versions: [
+        {
+          version_id: "ver-fo-21",
+          project_id: "pack-fo",
+          name: "FO 5.11.0",
+          version_number: "5.11.0",
+          game_versions: ["1.21.1"],
+          loaders: ["fabric"],
+          files: [
+            {
+              url: "https://cdn.modrinth.com/fo.mrpack",
+              filename: "fo-5.11.0.mrpack",
+              size_bytes: 204800,
+              sha1: "a",
+              sha512: "b",
+              primary: true,
+            },
+          ],
+          dependencies: [],
+          version_type: "release",
+        },
+      ],
+      selected: null,
+      notice: "",
+      notice_kind: "",
+      total: 1,
+    });
   });
 
-  it("filters loaders to modded servers and opens the modpack installer upon creation", async () => {
+  it("standard Fabric Step 5 (AddonsStep) has no Include Modpack toggle card", async () => {
     const user = userEvent.setup();
     renderPage();
 
-    expect(await screen.findByRole("button", { name: /Paper/i })).toBeInTheDocument();
-    await user.click(screen.getByTestId("creation-mode-modpack"));
-
-    expect(screen.queryByRole("button", { name: /^Vanilla/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Paper/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Fabric/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /NeoForge/i })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /Fabric/i }));
+    await user.click(await screen.findByRole("button", { name: /Fabric/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
-    const modpackNameInput = await screen.findByPlaceholderText("Server");
-    await user.clear(modpackNameInput);
-    await user.type(modpackNameInput, "Modpack Server");
-    await user.click(screen.getByRole("button", { name: "Next" }));
-    await user.click(screen.getByRole("button", { name: "Next" }));
-    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1024);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("A Minecraft Server");
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByText("Browse Mods (Optional)")).toBeInTheDocument();
+    expect(screen.queryByTestId("addons-modpack-toggle")).not.toBeInTheDocument();
+  });
+
+  it("enforces mandatory Modpack selection, auto-fills loader + MC, and auto-inspects post-create", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    expect(await screen.findByText("Choose Modpack")).toBeInTheDocument();
+    expect(screen.getByTestId("modpack-step-continue-btn")).toBeDisabled();
+
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+
+    expect(await screen.findByTestId("selected-modpack-summary")).toBeInTheDocument();
+    expect(screen.getByTestId("modpack-step-continue-btn")).toBeEnabled();
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    // Configuration step -> Properties -> Review
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Server");
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(4096);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(6144);
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    const motd = screen.getByRole("textbox", { name: "MOTD" });
+    expect(motd).toHaveValue("Fabulously Optimized");
+    await user.clear(motd);
+    await user.type(motd, "Welcome to our modded world!");
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByTestId("review-selected-modpack")).toHaveTextContent(
+      "Fabulously Optimized",
+    );
     await user.click(screen.getByRole("button", { name: "Create Server" }));
+    expect(mutateAsyncMock).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Server",
+      min_memory_mb: 4096,
+      max_memory_mb: 6144,
+      motd: "Welcome to our modded world!",
+    }));
 
     expect(await screen.findByTestId("open-modpack-installer-btn")).toBeInTheDocument();
     expect(
-      await screen.findByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      await screen.findByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(inspectModpackMock).toHaveBeenCalledWith(
+        "srv-modpack-1",
+        { modrinthVersionId: "ver-fo-21", modrinthProjectId: "pack-fo" },
+        expect.any(Object),
+      ),
+    );
   });
+
+  it("uses standard auto-numbering and modpack defaults for a Marketplace preselection", async () => {
+    listServersMock.mockResolvedValueOnce([{ name: "Server" }, { name: "Server 2" }]);
+    const user = userEvent.setup();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter
+          initialEntries={[
+            {
+              pathname: "/servers/create",
+              state: {
+                preselectedModpack: {
+                  source: "modrinth",
+                  projectId: "pack-fo",
+                  versionId: "ver-fo-21",
+                  title: "Fabulously Optimized",
+                  versionNumber: "5.11.0",
+                  iconUrl: null,
+                  loader: "fabric",
+                  minecraftVersion: "1.21.1",
+                },
+              },
+            },
+          ]}
+        >
+          <CreateServerPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Server 3"),
+    );
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(4096);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(6144);
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("Fabulously Optimized");
+  });
+
+  it("uses a local archive's preview title without replacing the edited server name", async () => {
+    const preview = vi.spyOn(localModpackPreview, "parseLocalModpackPreview").mockResolvedValueOnce({
+      name: "My Local Pack",
+      format: "mrpack",
+      loader: "fabric",
+      minecraftVersion: "1.21.1",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /Vanilla/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    const name = screen.getByRole("textbox", { name: "Server Name" });
+    await user.clear(name);
+    await user.type(name, "Friends' Server");
+    await user.click(screen.getByRole("button", { name: "4 GB" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByTestId("software-card-modpack"));
+    await user.click(screen.getByRole("tab", { name: /Local File/ }));
+    await user.upload(screen.getByTestId("modpack-file-input"), new File(["archive"], "local.mrpack"));
+    await screen.findByText("My Local Pack");
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    preview.mockRestore();
+
+    expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Friends' Server");
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(2048);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(4096);
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("My Local Pack");
+  });
+
+  it("clamps automatic RAM to the host ceiling but preserves a custom range across modes", async () => {
+    const budget: HostResourceBudget = {
+      total_ram_mb: 6144,
+      os_reserve_ram_mb: 3072,
+      allocatable_ram_mb: 3072,
+      allocated_ram_mb: 1024,
+      available_ram_mb: 2048,
+      total_cpus: 4,
+      reserved_cpus: 1,
+      allocatable_cpus: 3,
+      allocated_cpus: 1,
+      available_cpus: 2,
+      profile: "local",
+      ram_reserve_override_mb: 0,
+      cpu_reserve_override: 0,
+      allocations: [],
+    };
+    const qc = new QueryClient();
+    const user = userEvent.setup();
+    renderPage(qc);
+
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    qc.setQueryData(["hostResources"], budget);
+
+    await waitFor(() => expect(screen.getByPlaceholderText("1024")).toHaveValue(2048));
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+    // The host budget widget is not rendered on the configuration step
+    // (its ceiling still clamps automatic RAM above).
+    expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Host Resource Budget|Desktop Safe Reserve/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Decrease Min RAM by 512 MB" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1536);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: /Vanilla/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1536);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+  });
+  async function driveAdvancedModpackToInstall(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByText("Review & Create")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+
+    await waitFor(() =>
+      expect(createServerBranchMock).toHaveBeenCalledWith("srv-modpack-1", {
+        name: "modpack-setup",
+      }),
+    );
+    await waitFor(() => expect(inspectModpackMock).toHaveBeenCalled());
+    await user.click(await screen.findByTestId("confirm-install-modpack-btn"));
+  }
+
+  it("auto-merges modpack-setup into main and deletes the temp branch after advanced install", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedModpackToInstall(user);
+
+    await waitFor(() => {
+      expect(installModpackMock).toHaveBeenCalled();
+      expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+        "srv-modpack-1",
+        expect.objectContaining({
+          target_branch_name: "main",
+          source_branch_name: "modpack-setup",
+          force: true,
+          force_bypass_protection: true,
+        }),
+      );
+      expect(deleteServerBranchMock).toHaveBeenCalledWith("srv-modpack-1", "modpack-setup");
+    });
+    expect(await screen.findByText("Server & Modpack Ready")).toBeInTheDocument();
+  });
+
+  it("shows a recoverable finalize error with retry when the advanced auto-merge fails", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockRejectedValueOnce(new Error("merge exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedModpackToInstall(user);
+
+    expect(await screen.findByTestId("modpack-finalize-error")).toHaveTextContent(
+      /merge exploded/i,
+    );
+    await user.click(screen.getByTestId("retry-modpack-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("modpack-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText("Server & Modpack Ready")).toBeInTheDocument();
+  });
+
 });
 
 describe("CreateServerPage sequential naming, stepper, and optional add-ons step", () => {
@@ -695,7 +999,7 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     await user.click(await screen.findByRole("button", { name: "Back" }));
     await user.click(await screen.findByRole("button", { name: /Fabric/i }));
     expect(screen.getByRole("navigation", { name: "Server creation steps" })).toHaveTextContent(
-      "Mods & Modpack",
+      "Mods",
     );
   });
 
@@ -790,6 +1094,259 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     });
     expect(await screen.findByText("Server Created")).toBeInTheDocument();
     expect(screen.queryByText(/Some optional add-ons could not be installed/i)).not.toBeInTheDocument();
+  });
+
+  async function driveAdvancedPurpurWithEssentials(
+    user: ReturnType<typeof userEvent.setup>,
+  ) {
+    await user.click(await screen.findByRole("button", { name: /Purpur/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Browse Plugins (Optional)")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("addon-card-pl-essentials"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+  }
+
+  it("advanced Purpur creation saves, merges, live-syncs and deletes the initial plugins branch in order", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const user = userEvent.setup();
+    renderPage(qc);
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+    });
+    const order = [
+      createServerBranchMock,
+      installFromMarketplaceMock,
+      createServerCommitMock,
+      mergeServerCommitsMock,
+      deleteServerBranchMock,
+    ].map((m) => m.mock.invocationCallOrder[0]);
+    expect(order.every((n) => typeof n === "number")).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(createServerCommitMock).toHaveBeenCalledWith(
+      "srv-addons-1",
+      expect.objectContaining({
+        branch_name: "setup-initial-addons",
+        message: expect.stringMatching(/install initial add-ons/i),
+      }),
+    );
+    expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+      "srv-addons-1",
+      expect.objectContaining({
+        target_branch_name: "main",
+        source_branch_name: "setup-initial-addons",
+        force: true,
+        force_bypass_protection: true,
+      }),
+    );
+    expect(invalidateSpy).toHaveBeenCalled();
+    expect(await screen.findByText("Server Created")).toBeInTheDocument();
+    expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Some optional add-ons could not be installed/i)).not.toBeInTheDocument();
+  });
+
+  it("shows a recoverable Retry finalize when saving initial plugins to main fails", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockRejectedValueOnce(new Error("merge exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /merge exploded/i,
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    // Retry resumes at the merge stage: the branch is not committed twice.
+    expect(createServerCommitMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/ready with 1 installed \(EssentialsX\)/i)).toBeInTheDocument();
+  });
+
+  it("surfaces setup-branch delete failures instead of swallowing them and retries only the delete", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    deleteServerBranchMock.mockRejectedValueOnce(new Error("delete exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /delete exploded/i,
+    );
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(mergeServerCommitsMock).toHaveBeenCalledTimes(1);
+    expect(createServerCommitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks console navigation until async add-ons finish merging and deploying live", async () => {
+    useProvisionProgressStore.getState().clear();
+    listServersMock.mockResolvedValue([]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mutateAsyncMock.mockResolvedValue({
+      server_id: "srv-async-addons",
+      provisioning_progress: {
+        status: "provisioning",
+        percent: 20,
+        current_step_id: "download_core",
+        message: "Downloading server core...",
+        steps: [],
+        activity: [],
+        artifacts: [],
+      },
+    });
+    let resolveMerge: ((value: unknown) => void) | null = null;
+    mergeServerCommitsMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveMerge = resolve as (value: unknown) => void;
+        }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /Paper/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Browse Plugins (Optional)")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("addon-card-pl-essentials"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+
+    expect(await screen.findByTestId("creation-progress-checklist")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Creating server")).toHaveAttribute(
+      "data-status",
+      "active",
+    );
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+
+    act(() => {
+      useProvisionProgressStore.getState().setProgress("srv-async-addons", {
+        stage: "success",
+        percent: 100,
+        message: "Server ready",
+        timestamp: Date.now(),
+        snapshot: {
+          server_id: "srv-async-addons",
+          status: "completed",
+          percent: 100,
+          current_step_id: "finalize",
+          message: "Server ready",
+          started_at: "2026-12-07T10:00:00Z",
+          elapsed_ms: 4200,
+          steps: [],
+          activity: [],
+          artifacts: [],
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+        "srv-async-addons",
+        expect.objectContaining({ source_branch_name: "setup-initial-addons" }),
+      );
+    });
+    // Merge still in flight: console stays blocked and branch is not deleted.
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Applying changes to main")).toHaveAttribute(
+      "data-status",
+      "active",
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMerge?.({ commit_id: "m1", live_sync: "applied" });
+    });
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-async-addons",
+        "setup-initial-addons",
+      );
+    });
+    expect(await screen.findByRole("button", { name: /Open Server Console/i })).toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Ready")).toHaveAttribute("data-status", "done");
+  });
+
+  it("keeps console blocked with Retry finalize when merge reports live_sync pending", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockResolvedValueOnce({
+      commit_id: "m1",
+      live_sync: "pending",
+      live_sync_reason: "Server is running; stop it before applying merged changes.",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /not live yet/i,
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Applying changes to main")).toHaveAttribute(
+      "data-status",
+      "failed",
+    );
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole("button", { name: /Open Server Console/i })).toBeInTheDocument();
   });
 
   it("defaults VersionStep to Main Versions and separates 26.x / snapshots into their own tab", async () => {
@@ -901,4 +1458,168 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
 
     expect(screen.queryAllByRole("button", { name: /^Edit$/i })).toHaveLength(0);
   });
+
+  it("auto-opens ModpackInstallWizardModal after async Forge provisioning finishes and never double-opens", async () => {
+    useProvisionProgressStore.getState().clear();
+    listSoftwareMock.mockResolvedValue([
+      { type: "forge", name: "Forge", description: "Classic mod loader" },
+    ]);
+    listSoftwareVersionsMock.mockResolvedValue(["1.20.1"]);
+    searchMarketplaceGlobalMock.mockResolvedValue({
+      items: [
+        {
+          project_id: "pack-zombie",
+          slug: "zombie-invade",
+          title: "Zombie Invade 100 Days",
+          description: "Hardcore zombie survival modpack",
+          author: "tester",
+          project_types: ["modpack"],
+          downloads: 50000,
+          follows: 1200,
+          icon_url: "",
+          latest_version_id: "ver-zombie-1",
+          categories: ["forge"],
+          loaders: ["forge"],
+        },
+      ],
+      total_hits: 1,
+      offset: 0,
+      limit: 12,
+    });
+    getMarketplaceProjectVersionsMock.mockResolvedValue({
+      project_id: "pack-zombie",
+      versions: [
+        {
+          version_id: "ver-zombie-1",
+          project_id: "pack-zombie",
+          version_number: "1.0.0",
+          name: "Zombie Invade 1.0.0",
+          game_versions: ["1.20.1"],
+          loaders: ["forge"],
+          files: [
+            {
+              url: "https://cdn.modrinth.com/zombie-1.0.0.mrpack",
+              filename: "zombie-1.0.0.mrpack",
+              size_bytes: 204800,
+              sha1: "a",
+              sha512: "b",
+              primary: true,
+            },
+          ],
+          dependencies: [],
+          version_type: "release",
+        },
+      ],
+      selected: null,
+      notice: "",
+      notice_kind: "",
+      total: 1,
+    });
+    mutateAsyncMock.mockResolvedValue({
+      server_id: "srv-forge-async-1",
+      provisioning_progress: {
+        status: "provisioning",
+        percent: 20,
+        current_step_id: "download_core",
+        message: "Downloading Forge installer...",
+        steps: [],
+        activity: [],
+        artifacts: [],
+      },
+    });
+    inspectModpackMock.mockResolvedValue({
+      server_id: "srv-forge-async-1",
+      staged_pack_id: "staged-zombie-1",
+      source: "modrinth",
+      mc_version: "1.20.1",
+      loader_id: "forge",
+      loader_version: "47.3.0",
+      has_unresolved_blockers: false,
+      plan: {
+        source: "modrinth",
+        mc_version: "1.20.1",
+        loader_id: "forge",
+        loader_version: "47.3.0",
+        version_label: "1.0.0",
+        files: [],
+        overrides: [],
+        manual_blockers: [],
+        skipped_client_files: [],
+        skipped_client_override_jars: [],
+        skipped_optional_files: [],
+        warnings: [],
+        has_unresolved_blockers: false,
+      },
+    });
+
+    const user = userEvent.setup();
+    renderPage();
+
+    // Switch to Modpack creation mode and select the Forge modpack
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-zombie"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-zombie-1"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    // Proceed through Config -> Properties -> Review -> Create Server
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: "Create Server" }));
+
+    // While provisioning is still running: waiting banner is visible, modal is NOT open,
+    // and Open Server Console is NOT shown as a primary CTA.
+    expect(
+      await screen.findByTestId("modpack-waiting-provisioning-banner"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(inspectModpackMock).not.toHaveBeenCalled();
+
+    // Live provisioning transitions to "completed" via store update
+    act(() => {
+      useProvisionProgressStore.getState().setProgress("srv-forge-async-1", {
+        stage: "success",
+        percent: 100,
+        message: "Server ready",
+        timestamp: Date.now(),
+        snapshot: {
+          server_id: "srv-forge-async-1",
+          status: "completed",
+          percent: 100,
+          current_step_id: "finalize",
+          message: "Server ready",
+          started_at: "2026-12-07T10:00:00Z",
+          elapsed_ms: 4200,
+          steps: [],
+          activity: [],
+          artifacts: [],
+        },
+      });
+    });
+
+    // ModpackInstallWizardModal auto-opens and inspects the selected Modrinth version
+    await waitFor(() => {
+      expect(inspectModpackMock).toHaveBeenCalledWith(
+        "srv-forge-async-1",
+        { modrinthVersionId: "ver-zombie-1", modrinthProjectId: "pack-zombie" },
+        expect.any(Object),
+      );
+    });
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    // Closing the modal must NOT auto-open it a second time, and done screen keeps
+    // "Install Selected Modpack" as primary CTA + secondary skip link.
+    const closeBtn = screen.getByRole("button", { name: /close/i });
+    await user.click(closeBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("open-modpack-installer-btn")).toHaveTextContent(
+      /Install Selected Modpack/i,
+    );
+    expect(screen.getByTestId("skip-modpack-open-console-btn")).toBeInTheDocument();
+    expect(inspectModpackMock).toHaveBeenCalledTimes(1);
+  });
+
 });

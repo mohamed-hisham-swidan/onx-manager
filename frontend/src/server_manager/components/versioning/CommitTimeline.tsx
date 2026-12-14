@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { CommitDiffModal } from "@/server_manager/components/CommitDiffModal";
 import { Icon } from "@/components/ui/Icon";
 import { formatDateTime } from "@/server_manager/utils/format";
 import {
@@ -7,33 +9,36 @@ import {
 import type { ServerCommit, ServerTag } from "@/server_manager/types";
 
 interface CommitTimelineProps {
+  serverId: string;
   commits: ServerCommit[];
   tags: ServerTag[];
   selectedBranch: string;
   unmergedCommitsCount?: number;
+  headCommitId?: string | null;
   liveCommitSha?: string | null;
   canEdit?: boolean;
   isLoading: boolean;
   onTagCommit: (commitId: string) => void;
-  onDiff: (from: string, to: string, parentIds?: string[]) => void;
   onRestoreToLive?: (commit: ServerCommit) => void;
   onCreateBranchFromCommit?: (commit: ServerCommit) => void;
 }
 
 export function CommitTimeline({
+  serverId,
   commits,
   tags,
   selectedBranch,
   unmergedCommitsCount,
+  headCommitId: headCommitIdProp,
   liveCommitSha,
   canEdit = true,
   isLoading,
   onTagCommit,
-  onDiff,
   onRestoreToLive,
   onCreateBranchFromCommit,
 }: CommitTimelineProps) {
-  const headCommitId = commits[0]?.id ?? null;
+  const headCommitId = headCommitIdProp ?? commits[0]?.id ?? null;
+  const [expandedCommit, setExpandedCommit] = useState<string | null>(null);
 
   return (
     <div className="h-full rounded-xl border border-border-subtle bg-surface-card shadow-2xs overflow-hidden flex flex-col">
@@ -61,8 +66,8 @@ export function CommitTimeline({
       ) : commits.length === 0 ? (
         <div className="p-8 text-center text-sm text-text-muted">
           {selectedBranch === "main"
-            ? "No snapshots on main yet. Create a working branch, save a snapshot, and merge it to main."
-            : `No snapshot commits yet on branch '${selectedBranch}'. Click "Save Snapshot" to capture your current branch state.`}
+            ? "No commits on main yet. Commit changes on a working branch and merge it to main."
+            : `No commits yet on branch '${selectedBranch}'. Click "Commit changes" to save your work.`}
         </div>
       ) : (
         <div className="relative divide-y divide-border-subtle/50 flex-1">
@@ -78,13 +83,18 @@ export function CommitTimeline({
                     : [];
             const primaryParentId = parentIds[0] ?? null;
             const isMerge = parentIds.length > 1;
-            const isHead = index === 0;
+            const isHead = headCommitIdProp
+              ? commit.id === headCommitIdProp
+              : index === 0;
             const isLive = Boolean(liveCommitSha && commit.id === liveCommitSha);
             const serverTypeLabel = formatServerTypeLabel(
               commit.manifest?.server_type,
             );
             const mcVersion = commit.manifest?.minecraft_version?.trim() || "";
             const authorLabel = formatCommitAuthor(commit.author_id);
+            const expanded = expandedCommit === commit.id;
+            const compareFrom = primaryParentId ?? (headCommitId !== commit.id ? commit.id : null);
+            const compareTo = primaryParentId ? commit.id : headCommitId;
 
             return (
               <div
@@ -124,7 +134,16 @@ export function CommitTimeline({
                 {/* Commit Content */}
                 <div className="flex-1 min-w-0 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-semibold tabular-nums bg-surface-elevated text-text-primary px-2 py-0.5 rounded border border-border-subtle">
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedCommit(expanded ? null : commit.id)}
+                      className="inline-flex min-w-0 items-start gap-1.5 text-left text-sm font-semibold text-text-primary hover:text-text-accent cursor-pointer"
+                    >
+                      <Icon name={expanded ? "chevron-up" : "chevron-down"} size={15} className="shrink-0 mt-0.5" />
+                      <span className="break-words [overflow-wrap:anywhere]">{commit.message || "Saved snapshot"}</span>
+                    </button>
+                    <span className="font-mono text-[11px] tabular-nums bg-surface-muted text-text-muted px-2 py-0.5 rounded border border-border-subtle">
                       {commit.id.slice(0, 8)}
                     </span>
 
@@ -160,6 +179,21 @@ export function CommitTimeline({
                       </span>
                     )}
 
+                    {commit.source_branch && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-elevated text-text-secondary border border-border-subtle">
+                        from {commit.source_branch}
+                      </span>
+                    )}
+
+                    {commit.restored_from_sha && (
+                      <span
+                        title={`Restored from ${commit.restored_from_sha.slice(0, 8)}`}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-elevated text-text-secondary border border-border-subtle"
+                      >
+                        Restored
+                      </span>
+                    )}
+
                     {commitTags.map((tag) => (
                       <span
                         key={tag.name}
@@ -170,9 +204,7 @@ export function CommitTimeline({
                       </span>
                     ))}
 
-                    <span className="text-sm font-bold text-text-primary break-words">
-                      {commit.message || "(No commit message)"}
-                    </span>
+
                   </div>
 
                   {/* Metadata Row */}
@@ -194,30 +226,25 @@ export function CommitTimeline({
                     )}
                   </div>
 
-                  {/* Direct Inline Actions */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {primaryParentId && (
-                      <button
-                        type="button"
-                        onClick={() => onDiff(primaryParentId, commit.id, parentIds)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                      >
-                        <Icon name="activity" size={12} />
-                        <span>View Changes</span>
-                      </button>
-                    )}
-
-                    {!primaryParentId && headCommitId && headCommitId !== commit.id && (
-                      <button
-                        type="button"
-                        onClick={() => onDiff(commit.id, headCommitId)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                      >
-                        <Icon name="activity" size={12} />
-                        <span>Compare vs HEAD</span>
-                      </button>
-                    )}
-
+                  {expanded && (
+                    <div className="space-y-3 pt-2">
+                      {compareFrom && compareTo ? (
+                        <CommitDiffModal
+                          inline
+                          isOpen
+                          onClose={() => setExpandedCommit(null)}
+                          serverId={serverId}
+                          fromCommitId={compareFrom}
+                          toCommitId={compareTo}
+                          serverType={commit.manifest?.server_type}
+                          minecraftVersion={mcVersion}
+                          parentCommitIds={parentIds}
+                          headCommitId={headCommitId}
+                        />
+                      ) : (
+                        <p className="text-xs text-text-muted">Initial snapshot. No earlier snapshot to compare.</p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
                     {canEdit && onRestoreToLive && !isLive && (
                       <button
                         type="button"
@@ -225,7 +252,7 @@ export function CommitTimeline({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1 text-xs font-semibold text-accent-primary hover:bg-accent-primary/20 transition-colors cursor-pointer"
                       >
                         <Icon name="restart" size={12} />
-                        <span>Restore to Live</span>
+                        <span>Restore</span>
                       </button>
                     )}
 
@@ -237,7 +264,7 @@ export function CommitTimeline({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                       >
                         <Icon name="version-branch" size={12} />
-                        <span>Create Branch Here</span>
+                        <span>Branch Here</span>
                       </button>
                     )}
 
@@ -251,7 +278,9 @@ export function CommitTimeline({
                         <span>Tag</span>
                       </button>
                     )}
-                  </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             );

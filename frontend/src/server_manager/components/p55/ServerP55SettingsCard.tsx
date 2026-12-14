@@ -5,10 +5,7 @@ import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
-import {
-  isModpackSupportedLoader,
-  isPaperFamilyLoader,
-} from "@/server_manager/utils/loaderCapabilities";
+import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
 import type {
   ServerP55SettingsResponse,
   ServerP55SettingsUpdateRequest,
@@ -29,13 +26,11 @@ const DEFAULT_ALLOWED_HOSTS = [
   "objects.githubusercontent.com",
 ];
 
-const TIMEOUT_QUICK_CHIPS = [300, 600, 900] as const;
 
 const HOSTNAME_PATTERN =
   /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 interface SettingsDraft {
-  health_gate_boot_timeout_seconds: number;
   install_optional_server_files: boolean;
   allow_experimental_paper_builds: boolean;
   download_host_allowlist: string[];
@@ -43,7 +38,6 @@ interface SettingsDraft {
 
 function fromResponse(response: ServerP55SettingsResponse): SettingsDraft {
   return {
-    health_gate_boot_timeout_seconds: response.health_gate_boot_timeout_seconds,
     install_optional_server_files: response.install_optional_server_files,
     allow_experimental_paper_builds: response.allow_experimental_paper_builds,
     download_host_allowlist: [...response.download_host_allowlist],
@@ -112,8 +106,7 @@ export function ServerP55SettingsCard({
 }) {
   const showModpackOptionalToggle =
     serverType === undefined || isModpackSupportedLoader(serverType);
-  const showPaperExperimentalToggle =
-    serverType === undefined || isPaperFamilyLoader(serverType);
+  const showPaperExperimentalToggle = serverType?.toLowerCase() === "paper";
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
   const hasSettingsApi = typeof api.getServerP55Settings === "function";
@@ -125,7 +118,6 @@ export function ServerP55SettingsCard({
   });
 
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
-  const [rawTimeout, setRawTimeout] = useState<string | null>(null);
   const [customHost, setCustomHost] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [customHostError, setCustomHostError] = useState<string | null>(null);
@@ -139,28 +131,8 @@ export function ServerP55SettingsCard({
     return null;
   }
 
-  const parsedTimeoutForValidation =
-    rawTimeout !== null
-      ? rawTimeout.trim() === ""
-        ? null
-        : Number(rawTimeout)
-      : current.health_gate_boot_timeout_seconds;
-
-  const timeoutInvalid =
-    parsedTimeoutForValidation !== null &&
-    (!Number.isFinite(parsedTimeoutForValidation) ||
-      parsedTimeoutForValidation < 300 ||
-      parsedTimeoutForValidation > 900);
-
-  const effectiveTimeoutForDirty =
-    rawTimeout !== null &&
-    rawTimeout.trim() !== "" &&
-    Number.isFinite(Number(rawTimeout))
-      ? Math.round(Number(rawTimeout))
-      : current.health_gate_boot_timeout_seconds;
 
   const isDirty =
-    effectiveTimeoutForDirty !== baseline.health_gate_boot_timeout_seconds ||
     current.install_optional_server_files !==
       baseline.install_optional_server_files ||
     current.allow_experimental_paper_builds !==
@@ -181,27 +153,6 @@ export function ServerP55SettingsCard({
     setDraft({ ...current!, ...patch });
   }
 
-  function handleTimeoutChange(value: string) {
-    if (readOnly) return;
-    setRawTimeout(value);
-    if (value.trim() !== "") {
-      const num = Number(value);
-      if (Number.isFinite(num)) {
-        update({ health_gate_boot_timeout_seconds: Math.round(num) });
-      }
-    }
-  }
-
-  function handleTimeoutBlur() {
-    if (rawTimeout === null) return;
-    if (rawTimeout.trim() === "" || isNaN(Number(rawTimeout))) {
-      setRawTimeout(null);
-      return;
-    }
-    const clamped = Math.min(900, Math.max(300, Math.round(Number(rawTimeout))));
-    update({ health_gate_boot_timeout_seconds: clamped });
-    setRawTimeout(null);
-  }
 
   function handleAddHost() {
     if (readOnly) return;
@@ -235,32 +186,13 @@ export function ServerP55SettingsCard({
 
   function handleReset() {
     setDraft(null);
-    setRawTimeout(null);
     setCustomHostError(null);
   }
 
   async function handleSave() {
     if (readOnly || typeof api.updateServerP55Settings !== "function") return;
-    let effectiveTimeout = current!.health_gate_boot_timeout_seconds;
-    if (rawTimeout !== null) {
-      if (rawTimeout.trim() === "" || isNaN(Number(rawTimeout))) {
-        effectiveTimeout = baseline!.health_gate_boot_timeout_seconds;
-      } else {
-        effectiveTimeout = Math.round(Number(rawTimeout));
-      }
-      setRawTimeout(null);
-    }
-    if (effectiveTimeout < 300 || effectiveTimeout > 900) {
-      toast(
-        "error",
-        "Invalid boot timeout",
-        "Health Gate boot timeout must be between 300 and 900 seconds.",
-      );
-      return;
-    }
 
     const body: ServerP55SettingsUpdateRequest = {
-      health_gate_boot_timeout_seconds: effectiveTimeout,
       install_optional_server_files: current!.install_optional_server_files,
       allow_experimental_paper_builds: current!.allow_experimental_paper_builds,
       download_host_allowlist: current!.download_host_allowlist,
@@ -280,14 +212,6 @@ export function ServerP55SettingsCard({
     }
   }
 
-  const displayedTimeout =
-    rawTimeout !== null
-      ? rawTimeout
-      : String(
-          Number.isFinite(current.health_gate_boot_timeout_seconds)
-            ? current.health_gate_boot_timeout_seconds
-            : 300,
-        );
 
   return (
     <section
@@ -311,8 +235,8 @@ export function ServerP55SettingsCard({
           </div>
           <p className="text-xs text-text-muted">
             {showModpackOptionalToggle
-              ? "Safe upgrade timeout, optional mods, and trusted download hosts."
-              : "Safe upgrade timeout and trusted download hosts."}
+              ? "Optional server files and trusted download hosts for this server."
+              : "Trusted download hosts for this server."}
           </p>
         </div>
 
@@ -333,7 +257,7 @@ export function ServerP55SettingsCard({
             variant="primary"
             icon="save"
             loading={isSaving}
-            disabled={!isDirty || timeoutInvalid || readOnly}
+            disabled={!isDirty || readOnly}
             onClick={handleSave}
           >
             Save Upgrade Settings
@@ -341,63 +265,6 @@ export function ServerP55SettingsCard({
         </div>
       </div>
 
-      <div className="px-5 py-4 border-b border-border-subtle space-y-2.5">
-        <div className="flex flex-col flex-wrap sm:flex-row sm:items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <label
-              htmlFor="p55-health-timeout"
-              className="text-sm font-medium text-text-primary"
-            >
-              Health Gate Boot Timeout
-            </label>
-            <p className="text-xs text-text-muted">
-              Max boot wait before restoring the pre-upgrade server (300–900s).
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              id="p55-health-timeout"
-              type="number"
-              min={300}
-              max={900}
-              step={30}
-              disabled={readOnly}
-              value={displayedTimeout}
-              onChange={(event) => handleTimeoutChange(event.target.value)}
-              onBlur={handleTimeoutBlur}
-              className="w-28 rounded-lg border border-border-subtle bg-surface-page px-3 py-1.5 font-mono text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-50"
-            />
-            <span className="text-xs text-text-muted">sec</span>
-            <div className="flex items-center gap-1">
-              {TIMEOUT_QUICK_CHIPS.map((secs) => (
-                <button
-                  key={secs}
-                  type="button"
-                  disabled={readOnly}
-                  onClick={() => {
-                    setRawTimeout(null);
-                    update({ health_gate_boot_timeout_seconds: secs });
-                  }}
-                  className={`rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-45 ${
-                    current.health_gate_boot_timeout_seconds === secs &&
-                    rawTimeout === null
-                      ? "border-accent-primary bg-accent-primary/12 text-accent-primary"
-                      : "border-border-subtle bg-surface-muted text-text-secondary hover:text-text-primary"
-                  }`}
-                >
-                  {secs}s
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-        {timeoutInvalid && (
-          <p className="text-xs font-medium text-status-danger">
-            Must be between 300 and 900 seconds.
-          </p>
-        )}
-      </div>
 
       {showModpackOptionalToggle && (
         <ToggleRow

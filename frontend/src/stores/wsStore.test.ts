@@ -6,7 +6,6 @@ import {
   useWSStore,
   computeEffectiveConnectionState,
   useEffectiveConnectionState,
-  useChannelStatus,
   useIsChannelDegraded,
 } from "./wsStore";
 
@@ -178,23 +177,6 @@ describe("wsStore", () => {
       expect(result.current).toBe(ConnectionState.DEGRADED);
       act(() => useWSStore.getState().setUnattributedRejection(false));
       expect(result.current).toBe(ConnectionState.CONNECTED);
-    });
-  });
-
-  describe("useChannelStatus", () => {
-    it("returns the stored status for a known channel", () => {
-      useWSStore.setState({
-        connectionState: ConnectionState.CONNECTED,
-        channelStates: { "server:s01": rejectedState("server:s01") },
-      });
-      const { result } = renderHook(() => useChannelStatus("server:s01"));
-      expect(result.current).toBe(ChannelStatus.REJECTED);
-    });
-
-    it("returns undefined for an unknown channel", () => {
-      useWSStore.setState({ connectionState: ConnectionState.CONNECTED });
-      const { result } = renderHook(() => useChannelStatus("server:s01"));
-      expect(result.current).toBeUndefined();
     });
   });
 

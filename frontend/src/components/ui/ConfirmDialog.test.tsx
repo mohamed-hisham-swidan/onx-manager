@@ -193,7 +193,7 @@ describe("ConfirmDialog", () => {
     });
   });
 
-  it("renders children callout and uses semantic contrast tokens instead of hardcoded white/black", () => {
+  it("renders children callout and uses solid danger tokens with white text for confirm", () => {
     render(
       <ConfirmDialog
         open
@@ -209,8 +209,105 @@ describe("ConfirmDialog", () => {
 
     expect(screen.getByTestId("running-callout")).toBeInTheDocument();
     const confirmBtn = screen.getByRole("button", { name: "Confirm" });
-    expect(confirmBtn.className).toContain("text-text-inverse");
-    expect(confirmBtn.className).not.toContain("text-white");
+    expect(confirmBtn.className).toContain("bg-status-danger-solid");
+    expect(confirmBtn.className).toContain("hover:bg-status-danger-solid-hover");
+    expect(confirmBtn.className).toContain("text-white");
+    expect(confirmBtn.className).not.toContain("text-text-inverse");
     expect(confirmBtn.className).not.toContain("text-black");
+  });
+
+  it("composes the shared Modal shell with header, body, and footer regions", () => {
+    render(
+      <ConfirmDialog
+        open
+        variant="danger"
+        title="Delete server?"
+        description="This cannot be undone."
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Delete server?" });
+    expect(dialog).toHaveClass("max-w-sm");
+    expect(screen.getByTestId("modal-header")).toContainElement(
+      screen.getByText("Delete server?"),
+    );
+    expect(screen.getByTestId("modal-body")).toContainElement(
+      screen.getByText("This cannot be undone."),
+    );
+    expect(screen.getByTestId("modal-footer")).toContainElement(
+      screen.getByRole("button", { name: "Confirm" }),
+    );
+    expect(screen.getByTestId("modal-footer")).toContainElement(
+      screen.getByRole("button", { name: "Cancel" }),
+    );
+    // No duplicate close button: confirmation is Cancel/Confirm only.
+    expect(screen.queryByRole("button", { name: "Close dialog" })).not.toBeInTheDocument();
+  });
+
+  it("calls onCancel when the Modal backdrop is clicked while idle", () => {
+    const onCancel = vi.fn();
+    const { container } = render(
+      <ConfirmDialog open title="Delete?" onConfirm={() => {}} onCancel={onCancel} />,
+    );
+
+    const backdrop = container.querySelector(".fixed.inset-0.bg-surface-overlay");
+    expect(backdrop).not.toBeNull();
+    fireEvent.click(backdrop!);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("acquires shared body scroll lock and does not recapture focus when props change", () => {
+    document.body.style.overflow = "auto";
+    const { rerender, unmount } = render(
+      <ConfirmDialog
+        open
+        variant="danger"
+        title="Delete backup?"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      >
+        <input aria-label="Confirm note" />
+      </ConfirmDialog>,
+    );
+
+    expect(document.body.style.overflow).toBe("hidden");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+
+    const input = screen.getByLabelText("Confirm note");
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    // Rerender with new callback identity and isPending=true -> must NOT steal focus back
+    rerender(
+      <ConfirmDialog
+        open
+        variant="danger"
+        title="Delete backup?"
+        isPending={true}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      >
+        <input aria-label="Confirm note" />
+      </ConfirmDialog>,
+    );
+
+    expect(document.activeElement).toBe(input);
+    unmount();
+    expect(document.body.style.overflow).toBe("auto");
+    document.body.style.overflow = "";
+  });
+
+  it("supports JSX title via aria-labelledby", () => {
+    render(
+      <ConfirmDialog
+        open
+        title={<span><span aria-hidden="true">⚠</span> Purge Cache</span>}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(screen.getByRole("dialog", { name: /Purge Cache/i })).toBeInTheDocument();
   });
 });

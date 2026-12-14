@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from sqlalchemy import update
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, InvalidValueError, PermissionDenied
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.modules.auth.infrastructure.models import ApiKeyModel
+from app.modules.auth.infrastructure.models import ApiKeyModel, RefreshTokenModel
 from app.modules.auth.infrastructure.repository import SQLUserRepository
+from app.modules.auth.infrastructure.sessions import revoke_sessions
 from app.modules.shared.value_objects import EmailAddress, UserId, Username
 
 
@@ -34,6 +37,12 @@ class UpdateUserHandler(CommandHandler[UpdateUserCommand]):
             if command.requester_roles is not None:
                 requester_roles = {str(r).lower() for r in command.requester_roles}
                 target_is_owner = any(r.name.lower() == "owner" for r in user.roles)
+                if (
+                    any(r.name.lower() == "admin" for r in user.roles)
+                    and not requester_roles.intersection({"admin", "owner"})
+                    and "admin:full" not in (command.requester_permissions or ())
+                ):
+                    raise PermissionDenied("Admin authority required")
                 if target_is_owner and "owner" not in requester_roles:
                     raise PermissionDenied(
                         "Only an instance Owner can modify an Owner account"
@@ -88,6 +97,7 @@ class UpdateUserHandler(CommandHandler[UpdateUserCommand]):
 
             await repo.save(user)
             if command.is_active is False:
+                now_utc = datetime.now(UTC)
                 await uow.session.execute(
                     update(ApiKeyModel)
                     .where(
@@ -95,6 +105,15 @@ class UpdateUserHandler(CommandHandler[UpdateUserCommand]):
                         ApiKeyModel.is_revoked.is_(False),
                     )
                     .values(is_revoked=True)
+                )
+                await revoke_sessions(uow.session, str(user.user_id), now=now_utc)
+                await uow.session.execute(
+                    update(RefreshTokenModel)
+                    .where(
+                        RefreshTokenModel.user_id == str(user.user_id),
+                        RefreshTokenModel.is_revoked.is_(False),
+                    )
+                    .values(is_revoked=True, revoked_at=now_utc, updated_at=now_utc)
                 )
             for event in user.collect_events():
                 uow.add_event(event)

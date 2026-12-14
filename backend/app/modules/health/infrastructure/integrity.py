@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -35,6 +36,51 @@ def _resolve_path(server_id: str, root_path: str | None = None) -> Path | None:
     return None
 
 
+def _check_filesystem_sync(
+    server_id: str,
+    scope: str = "full",
+    root_path: str | None = None,
+) -> IntegrityReport:
+    checks: list[IntegrityCheck] = []
+    srvd = _resolve_path(server_id, root_path)
+
+    if srvd is None:
+        checks.append(
+            IntegrityCheck(
+                check_name="server_directory",
+                severity="critical",
+                status="error",
+                detail=f"Server directory not found for {server_id}",
+            )
+        )
+        return IntegrityReport(server_id=server_id, checks=checks, overall_status="fail")
+
+    checks.append(
+        IntegrityCheck(
+            check_name="server_directory",
+            severity="critical",
+            status="pass",
+            detail=str(srvd),
+        )
+    )
+
+    _check_jar(srvd, checks)
+    _check_properties(srvd, checks)
+    _check_eula(srvd, checks)
+    _check_world(srvd, checks)
+
+    if scope == "full":
+        _check_disk_space(srvd, checks)
+
+    overall = _compute_overall(checks)
+    return IntegrityReport(
+        server_id=server_id,
+        checks=checks,
+        overall_status=overall,
+        scope=scope,
+    )
+
+
 class FilesystemIntegrityChecker(IntegrityChecker):
     async def check(
         self,
@@ -42,44 +88,7 @@ class FilesystemIntegrityChecker(IntegrityChecker):
         scope: str = "full",
         root_path: str | None = None,
     ) -> IntegrityReport:
-        checks: list[IntegrityCheck] = []
-        srvd = _resolve_path(server_id, root_path)
-
-        if srvd is None:
-            checks.append(
-                IntegrityCheck(
-                    check_name="server_directory",
-                    severity="critical",
-                    status="error",
-                    detail=f"Server directory not found for {server_id}",
-                )
-            )
-            return IntegrityReport(server_id=server_id, checks=checks, overall_status="fail")
-
-        checks.append(
-            IntegrityCheck(
-                check_name="server_directory",
-                severity="critical",
-                status="pass",
-                detail=str(srvd),
-            )
-        )
-
-        _check_jar(srvd, checks)
-        _check_properties(srvd, checks)
-        _check_eula(srvd, checks)
-        _check_world(srvd, checks)
-
-        if scope == "full":
-            _check_disk_space(srvd, checks)
-
-        overall = _compute_overall(checks)
-        return IntegrityReport(
-            server_id=server_id,
-            checks=checks,
-            overall_status=overall,
-            scope=scope,
-        )
+        return await asyncio.to_thread(_check_filesystem_sync, server_id, scope, root_path)
 
 
 def _check_jar(srvd: Path, checks: list[IntegrityCheck]) -> None:
@@ -103,7 +112,10 @@ def _check_jar(srvd: Path, checks: list[IntegrityCheck]) -> None:
                 check_name="server_jar",
                 severity="warning",
                 status="warn",
-                detail=f"Found jar(s): {', '.join(f.name for f in jar_files[:3])} — none named 'server'",
+                detail=(
+                    f"Found jar(s): {', '.join(f.name for f in jar_files[:3])} "
+                    "— none named 'server'"
+                ),
             )
         )
 

@@ -1,9 +1,12 @@
+import asyncio
 import contextlib
 import gzip
 import os
+import re
 import stat
 import tempfile
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -21,6 +24,8 @@ from app.api.v1.schemas.files import (
     LiveStateFileListResponse,
     LiveStateWriteRequest,
     LiveStateWriteResponse,
+    ResolveAddonConfigRequest,
+    ResolveAddonConfigResponse,
     WriteFileContentRequest,
 )
 from app.core.allowlist import (
@@ -30,9 +35,22 @@ from app.core.allowlist import (
     resolve_safe_disk_path,
     validate_canonical_relpath,
 )
+from app.core.authorization import authorize_server_action, is_admin_or_owner_context
 from app.core.config import AppSettings
 from app.core.exceptions import MCSError
 from app.core.query_bus import QueryBus
+from app.core.safe_paths import (
+    check_windows_path,
+)
+from app.core.safe_paths import (
+    is_reparse_or_symlink as _is_reparse_or_symlink,
+)
+from app.core.safe_paths import (
+    open_windows_file as _open_safe_path_fd_win,
+)
+from app.core.safe_paths import (
+    resolve_windows_path as _resolve_safe_disk_path_win,
+)
 from app.modules.server.application.queries.get_server import GetServerQuery
 from app.modules.server.infrastructure.fs import local_fs
 from app.modules.versioning.application import GetBranchFilesRootQuery
@@ -43,6 +61,65 @@ __all__ = ["router"]
 
 MAX_EDITABLE_FILE_BYTES: int = 5 * 1024 * 1024
 SENSITIVE_FILENAMES: frozenset[str] = frozenset({".env"})
+
+_REDACTED = b"[REDACTED]"
+
+
+def _property_records(data: bytes):
+    """Group Java properties continuations, retaining the original bytes for saves."""
+    start = 0
+    for match in re.finditer(rb"[^\r\n]*(?:\r\n?|\n|\Z)", data):
+        line = match[0].rstrip(b"\r\n")
+        if not match[0]:
+            break
+        comment = start == match.start() and line.lstrip().startswith((b"#", b"!"))
+        if not comment and (len(line) - len(line.rstrip(b"\\"))) % 2 and match.end() < len(data):
+            continue
+        raw = data[start:match.end()]
+        start = match.end()
+        logical = re.sub(rb"\\(?:\r\n?|\n)[ \t\f]*", b"", raw).strip(b" \t\f\r\n")
+        key = re.match(rb"(?:\\.|[^\\:= \t\f])+", logical)
+        secret = False
+        if key and not comment:
+            decoded = re.sub(
+                rb"\\u([\da-fA-F]{4})|\\(.)",
+                lambda m: chr(int(m[1], 16)).encode("utf-8", "replace") if m[1] else m[2],
+                key[0],
+            )
+            secret = decoded.lower() == b"rcon.password"
+        value = logical[key.end():].lstrip(b" \t\f:=") if secret and key else None
+        yield raw, value
+
+
+def _is_server_properties(path: Path) -> bool:
+    return _normalize_name(path.name) == "server.properties"
+
+
+def _redact_properties(path: Path, data: bytes) -> bytes:
+    if not _is_server_properties(path):
+        return data
+    return b"".join(
+        raw if value is None else b"rcon.password=" + _REDACTED + raw[len(raw.rstrip(b"\r\n")):]
+        for raw, value in _property_records(data)
+    )
+
+
+def _restore_properties(path: Path, data: bytes) -> bytes:
+    if not _is_server_properties(path) or _REDACTED not in data:
+        return data
+    existing = local_fs.read_binary(str(path)) if path.exists() else b""
+    passwords = iter(raw.rstrip(b"\r\n") for raw, v in _property_records(existing) if v is not None)
+    result = bytearray()
+    for raw, value in _property_records(data):
+        if value is not None:
+            previous = next(passwords, None)
+            if value == _REDACTED:
+                if previous is None:
+                    raise HTTPException(status_code=409, detail="No matching stored RCON password")
+                raw = previous + raw[len(raw.rstrip(b"\r\n")):]
+        result.extend(raw)
+    return bytes(result)
+
 PROTECTED_DIRNAMES: frozenset[str] = frozenset({".git", ".onx", ".onx-manager", ".mcsmanager"})
 RESERVED_ROOT_WRITE_NAMES: frozenset[str] = frozenset({"onx-jars.lock.json", ".gitattributes"})
 NON_EDITABLE_FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -249,20 +326,6 @@ def _open_dir_nofollow(parent_fd: int | None, target: str) -> int | None:
         return None
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if path is a symlink or a Windows reparse point/junction."""
-    if os.path.islink(path):
-        return True
-    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not reparse_attr:
-        return False
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
-
-
 def _assert_win_within_root(root_real: str, candidate_real: str, rel_path: str) -> None:
     root_norm = os.path.normcase(root_real)
     cand_norm = os.path.normcase(candidate_real)
@@ -272,59 +335,6 @@ def _assert_win_within_root(root_real: str, candidate_real: str, rel_path: str) 
         raise SymlinkEscapeError(f"Path escapes root after resolution: {rel_path!r}") from exc
     if cand_norm == root_norm or common != root_norm:
         raise SymlinkEscapeError(f"Path escapes root after resolution: {rel_path!r}")
-
-
-def _resolve_safe_disk_path_win(
-    root_dir: str, rel_path: str, *, allow_create_parents: bool = False
-) -> str:
-    """Windows-safe path containment resolution without POSIX directory O_RDONLY fds."""
-    rel_path = validate_canonical_relpath(rel_path)
-    if _is_reparse_or_symlink(Path(root_dir)):
-        raise SymlinkEscapeError(f"Root itself is a symlink: {root_dir!r}")
-    root_real = os.path.realpath(root_dir)
-    if not os.path.isdir(root_real):
-        raise ValueError(f"Root is not an existing directory: {root_dir!r}")
-    if _is_reparse_or_symlink(Path(root_real)):
-        raise SymlinkEscapeError(f"Root itself is a symlink: {root_dir!r}")
-
-    segments = rel_path.split("/")
-    cur = Path(root_real)
-    for seg in segments[:-1]:
-        cur = cur / seg
-        if os.path.lexists(cur):
-            if _is_reparse_or_symlink(cur) or not cur.is_dir():
-                raise SymlinkEscapeError(
-                    f"Symlink or non-directory component rejected: {seg!r}"
-                )
-        elif allow_create_parents:
-            cur.mkdir(parents=False, exist_ok=True)
-            if _is_reparse_or_symlink(cur):
-                raise SymlinkEscapeError(
-                    f"Symlink or non-directory component rejected: {seg!r}"
-                )
-        else:
-            break
-
-    target = os.path.join(root_real, *segments)
-    target_real = os.path.realpath(target)
-    _assert_win_within_root(root_real, target_real, rel_path)
-    return target_real
-
-
-def _open_safe_path_fd_win(
-    root_dir: str, rel_path: str, *, flags: int = os.O_RDONLY
-) -> int:
-    """Windows-safe file open after containment and symlink/reparse validation."""
-    target_real = _resolve_safe_disk_path_win(
-        root_dir, rel_path, allow_create_parents=False
-    )
-    root_real = os.path.realpath(root_dir)
-    target_unfollowed = Path(os.path.join(root_real, *rel_path.split("/")))
-    if os.path.lexists(target_unfollowed) and _is_reparse_or_symlink(target_unfollowed):
-        raise SymlinkEscapeError(f"Final symlink rejected: {rel_path!r}")
-    if os.path.isdir(target_real):
-        raise IsADirectoryError(f"Target path is a directory: {rel_path!r}")
-    return os.open(target_real, flags | getattr(os, "O_BINARY", 0))
 
 
 def _is_posix() -> bool:
@@ -873,34 +883,29 @@ async def _resolve_server_file_path(
             status_code=422,
             detail="Use /files/live-state endpoints to access live runtime state files",
         )
-    server = await query_bus.ask(GetServerQuery(server_id=server_id))
-    if server is None:
-        raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
-
-    root_path = getattr(server, "root_path", None)
-    if not root_path and hasattr(server, "deployment") and server.deployment:
-        root_path = getattr(server.deployment, "root_path", None)
-
-    if not root_path:
-        raise HTTPException(  # noqa: B904
-            status_code=400,
-            detail="Server deployment root path is not configured",
-        )
-
-    read_only = False
-    git_scoped = False
-    branch_root = await query_bus.ask(
-        GetBranchFilesRootQuery(server_id=server_id, branch=branch or None)
+    scope = await query_bus.ask(
+        GetBranchFilesRootQuery(server_id=server_id, branch=branch or None, include_live=True)
     )
-    if branch_root is not None:
-        root_path = str(branch_root.root_path)
-        read_only = branch_root.read_only
-        git_scoped = True
-
-    resolved_root = Path(root_path).resolve()
+    if scope is None:
+        raise HTTPException(status_code=400, detail="Server deployment root path is not configured")
+    read_only = scope.read_only
+    git_scoped = scope.git_scoped
+    resolved_root = scope.root_path.resolve()
     clean_rel = relative_path.lstrip("/") if relative_path else ""
     if not _is_posix() and (":" in clean_rel or clean_rel.startswith("\\")):
         raise HTTPException(status_code=403, detail="Path escapes server root directory")  # noqa: B904
+    if not _is_posix():
+        try:
+            check_windows_path(scope.root_path)
+            stripped_rel = clean_rel.rstrip("/")
+            if stripped_rel and stripped_rel != ".":
+                _resolve_safe_disk_path_win(
+                    str(resolved_root),
+                    stripped_rel,
+                    allow_final_symlink=not follow_symlink,
+                )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail="Unsafe server path") from exc
     if follow_symlink:
         target_path = (resolved_root / clean_rel).resolve()
     else:
@@ -949,6 +954,12 @@ async def list_files(
     resolved_root, target_path, _, read_only, git_scoped = await _resolve_server_file_path(
         server_id, path, query_bus, must_exist=True, branch=branch
     )
+    return await asyncio.to_thread(_list_entries, resolved_root, target_path, read_only, git_scoped)
+
+
+def _list_entries(
+    resolved_root: Path, target_path: Path, read_only: bool, git_scoped: bool
+) -> list[FileEntryResponse]:
     if not target_path.is_dir():
         raise HTTPException(status_code=400, detail="Target path is a file, not a directory")  # noqa: B904
 
@@ -1067,7 +1078,7 @@ async def read_file_content(
             )
         if b"\x00" in raw_bytes[:8192]:
             return FileContentResponse(path=rel_str, content="", is_binary=True)
-        content = raw_bytes.decode("utf-8")
+        content = _redact_properties(target_path, raw_bytes).decode("utf-8")
         return FileContentResponse(path=rel_str, content=content, is_binary=False)
     except (UnicodeDecodeError, ValueError):
         return FileContentResponse(path=rel_str, content="", is_binary=True)
@@ -1106,9 +1117,38 @@ async def write_file_content(
             http_status=413,
         )
 
+    visible_content = _redact_properties(target_path, encoded).decode("utf-8")
+    encoded = _restore_properties(target_path, encoded)
+
+    if body.create_only:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(target_path), flags, 0o644)
+        except FileExistsError:
+            raise MCSError(
+                message=f"File '{rel_str}' already exists.",
+                code="FILE_ALREADY_EXISTS",
+                details={"path": rel_str},
+                http_status=409,
+            ) from None
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                with contextlib.suppress(OSError):
+                    os.fsync(fh.fileno())
+        except Exception:
+            with contextlib.suppress(OSError):
+                target_path.unlink()
+            raise
+        return FileContentResponse(path=rel_str, content=visible_content)
+
     # Use write_binary_atomic to prevent partial file writes on failure
     local_fs.write_binary_atomic(str(target_path), encoded)
-    return FileContentResponse(path=rel_str, content=body.content)
+    return FileContentResponse(path=rel_str, content=visible_content)
 
 
 @router.delete("", status_code=204)
@@ -1219,7 +1259,7 @@ async def upload_file(
     replaced = False
 
     try:
-        with os.fdopen(fd, "wb") as out_fp:
+        with os.fdopen(fd, "w+b") as out_fp:
             while True:
                 chunk = await file.read(chunk_size)
                 if not chunk:
@@ -1231,7 +1271,19 @@ async def upload_file(
                         detail=f"Uploaded file exceeds maximum allowed size of {max_mb} MB",
                     )
                 out_fp.write(chunk)
+            if _is_server_properties(target_file_path):
+                if total_bytes > MAX_EDITABLE_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Properties file too large")
+                out_fp.seek(0)
+                original = out_fp.read()
+                restored = _restore_properties(target_file_path, original)
+                if restored is not original:
+                    out_fp.seek(0)
+                    total_bytes = out_fp.write(restored)
+                    out_fp.truncate()
             out_fp.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(out_fp.fileno(), 0o644)
             os.fsync(out_fp.fileno())
 
         os.replace(str(tmp_path), str(target_file_path))
@@ -1278,6 +1330,12 @@ async def download_file(
 
     _assert_not_sensitive(target_path)
 
+    if _is_server_properties(target_path):
+        return Response(
+            _redact_properties(target_path, local_fs.read_binary(str(target_path))),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="server.properties"'},
+        )
     return FileResponse(
         path=str(target_path),
         filename=target_path.name,
@@ -1312,6 +1370,433 @@ async def create_directory(
         is_dir=True,
         size=0,
     )
+
+
+# --- Addon config resolution ---
+
+_ADDON_CONFIG_NOT_GENERATED_MESSAGE = (
+    "No config files yet — start the server once to generate them."
+)
+_ADDON_CONFIG_PROTECTED_MESSAGE = (
+    "Config was generated on the live server. "
+    "Switch to a branch or unprotect main to import and edit it."
+)
+_ADDON_CONFIG_GENERIC_PLUGIN_DIRS: frozenset[str] = frozenset(
+    {"bstats", ".paper-remapped", "update"}
+)
+_ADDON_CONFIG_MOD_ROOTS: tuple[str, ...] = ("config", "defaultconfigs")
+_ADDON_CONFIG_MAX_IMPORT_FILES: int = 500
+_ADDON_CONFIG_MAX_IMPORT_BYTES: int = 10 * 1024 * 1024
+_ADDON_CONFIG_STRIPPED_EXTENSIONS: tuple[str, ...] = (
+    ".jar.disabled",
+    ".disabled",
+    ".jar",
+    ".toml",
+    ".json5",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".properties",
+    ".cfg",
+    ".conf",
+    ".snbt",
+    ".mcmeta",
+    ".txt",
+    ".xml",
+)
+_ADDON_CONFIG_VERSION_SUFFIX_RE = re.compile(r"[-_ ]v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
+_ADDON_CONFIG_PLATFORM_SUFFIX_RE = re.compile(
+    r"[-_](?:paper|spigot|bukkit|purpur|fabric|forge|neoforge|quilt|velocity|bungee)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _AddonConfigMatch:
+    open_path: str
+    matched_rel: str
+    is_dir: bool
+    file_rel: str | None = None
+    highlight: str | None = None
+
+
+def _normalize_addon_name(raw: str) -> str | None:
+    """Normalize an addon name candidate or directory name for matching.
+
+    Strips file extensions, version suffixes, and platform suffixes, then
+    removes punctuation so variants like ``veinminer-paper-2.14.1``,
+    ``Chunky-Bukkit-1.4.40``, and ``VeinMiner`` compare equal. Names with
+    path separators are rejected outright.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value or len(value) > 256:
+        return None
+    if "/" in value or "\\" in value or "\x00" in value:
+        return None
+    lowered = value.casefold()
+    for _ in range(3):
+        stripped = False
+        for ext in _ADDON_CONFIG_STRIPPED_EXTENSIONS:
+            if lowered.endswith(ext):
+                lowered = lowered[: -len(ext)]
+                stripped = True
+                break
+        if not stripped:
+            break
+    lowered = _ADDON_CONFIG_VERSION_SUFFIX_RE.sub("", lowered)
+    while True:
+        trimmed = _ADDON_CONFIG_PLATFORM_SUFFIX_RE.sub("", lowered)
+        if trimmed == lowered:
+            break
+        lowered = trimmed
+    normalized = re.sub(r"[^a-z0-9]+", "", lowered)
+    if not normalized or normalized in {".", ".."}:
+        return None
+    return normalized
+
+
+def _normalized_addon_candidates(candidates: list[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates[:20]:
+        key = _normalize_addon_name(candidate)
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(key)
+    return normalized
+
+
+def _list_addon_entry_names(root: Path, rel_dir: str) -> list[str]:
+    parent = root / rel_dir
+    if parent.is_symlink() or not parent.is_dir():
+        return []
+    try:
+        parent.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return []
+    try:
+        entries = sorted(parent.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return []
+    names: list[str] = []
+    for entry in entries:
+        if _is_protected_name(entry.name) or _is_sensitive_name(entry.name):
+            continue
+        if entry.is_symlink():
+            continue
+        names.append(entry.name)
+    return names
+
+
+def _addon_prefix_match(candidate: str, entry_normalized: str) -> bool:
+    if entry_normalized == candidate:
+        return True
+    if len(candidate) < 3 or len(entry_normalized) < 3:
+        return False
+    return entry_normalized.startswith(candidate) or candidate.startswith(entry_normalized)
+
+
+def _find_addon_entry(
+    names: list[str], normalized_candidates: list[str], *, prefix: bool
+) -> str | None:
+    normalized_names = [(name, _normalize_addon_name(name)) for name in names]
+    for candidate in normalized_candidates:
+        for name, key in normalized_names:
+            if key is None:
+                continue
+            if key == candidate or (prefix and _addon_prefix_match(candidate, key)):
+                return name
+    return None
+
+
+def _match_plugin_config_dir(
+    root: Path, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    plugins_root = root / "plugins"
+    names = [
+        name
+        for name in _list_addon_entry_names(root, "plugins")
+        if (plugins_root / name).is_dir()
+        and name.casefold() not in _ADDON_CONFIG_GENERIC_PLUGIN_DIRS
+        and not name.startswith(".")
+    ]
+    matched = _find_addon_entry(names, normalized_candidates, prefix=False) or _find_addon_entry(
+        names, normalized_candidates, prefix=True
+    )
+    if matched is None:
+        return None
+    rel = f"plugins/{matched}"
+    return _AddonConfigMatch(open_path=rel, matched_rel=rel, is_dir=True)
+
+
+def _match_mod_config(
+    root: Path, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    dirs_by_root: dict[str, list[str]] = {}
+    files_by_root: dict[str, list[str]] = {}
+    for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+        base = root / rel_root
+        all_names = _list_addon_entry_names(root, rel_root)
+        dirs_by_root[rel_root] = [n for n in all_names if (base / n).is_dir()]
+        files_by_root[rel_root] = [
+            n for n in all_names if (base / n).is_file() and not n.startswith(".")
+        ]
+
+    for use_prefix in (False, True):
+        for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+            matched = _find_addon_entry(
+                dirs_by_root[rel_root], normalized_candidates, prefix=use_prefix
+            )
+            if matched is not None:
+                rel = f"{rel_root}/{matched}"
+                return _AddonConfigMatch(open_path=rel, matched_rel=rel, is_dir=True)
+
+    for use_prefix in (False, True):
+        for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+            matched = _find_addon_entry(
+                files_by_root[rel_root], normalized_candidates, prefix=use_prefix
+            )
+            if matched is not None:
+                rel = f"{rel_root}/{matched}"
+                return _AddonConfigMatch(
+                    open_path=rel_root,
+                    matched_rel=rel,
+                    is_dir=False,
+                    file_rel=rel,
+                    highlight=matched,
+                )
+    return None
+
+
+def _match_addon_config(
+    root: Path, addon_kind: str, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    if addon_kind == "plugin":
+        return _match_plugin_config_dir(root, normalized_candidates)
+    return _match_mod_config(root, normalized_candidates)
+
+
+def _collect_class_b_files(live_root: Path, match: _AddonConfigMatch) -> list[str]:
+    collected: list[str] = []
+    total_bytes = 0
+    if not match.is_dir:
+        rel = match.matched_rel
+        try:
+            validate_canonical_relpath(rel)
+        except ValueError:
+            return []
+        if classify(rel) != "B":
+            return []
+        target = live_root.joinpath(*rel.split("/"))
+        if target.is_symlink() or not target.is_file():
+            return []
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return []
+        if size > _ADDON_CONFIG_MAX_IMPORT_BYTES:
+            return []
+        return [rel]
+
+    start = live_root.joinpath(*match.matched_rel.split("/"))
+    if start.is_symlink() or not start.is_dir():
+        return []
+    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+        dirnames[:] = sorted(
+            (d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))),
+            key=str.casefold,
+        )
+        for filename in sorted(filenames, key=str.casefold):
+            if len(collected) >= _ADDON_CONFIG_MAX_IMPORT_FILES:
+                return collected
+            file_path = Path(dirpath) / filename
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            try:
+                rel = file_path.relative_to(live_root).as_posix()
+                validate_canonical_relpath(rel)
+            except (ValueError, RuntimeError):
+                continue
+            if classify(rel) != "B":
+                continue
+            try:
+                size = file_path.stat().st_size
+            except OSError:
+                continue
+            if total_bytes + size > _ADDON_CONFIG_MAX_IMPORT_BYTES:
+                continue
+            total_bytes += size
+            collected.append(rel)
+    return collected
+
+
+def _user_can_write_files(
+    current_user: dict, server_id: str, server_owner_id: str | None
+) -> bool:
+    if is_admin_or_owner_context(current_user):
+        return True
+    try:
+        return authorize_server_action(
+            current_user, server_id, "files", server_owner_id=server_owner_id
+        )
+    except Exception:
+        return False
+
+
+def _import_class_b_files(live_root: Path, worktree_root: Path, rel_paths: list[str]) -> int:
+    imported = 0
+    for rel in rel_paths:
+        destination = worktree_root.joinpath(*rel.split("/"))
+        if os.path.lexists(destination):
+            continue
+        try:
+            safe_destination = _safe_resolve_path(
+                str(worktree_root), rel, allow_create_parents=True
+            )
+        except (SymlinkEscapeError, ValueError):
+            continue
+        dest_path = Path(safe_destination)
+        if os.path.lexists(dest_path):
+            continue
+        try:
+            src_fd = _safe_open_file_fd(str(live_root), rel, flags=os.O_RDONLY)
+        except (SymlinkEscapeError, OSError, ValueError):
+            continue
+        try:
+            with os.fdopen(src_fd, "rb") as src:
+                data = src.read()
+        except OSError:
+            continue
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        try:
+            dest_fd = os.open(
+                dest_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+        except FileExistsError:
+            continue
+        except OSError:
+            continue
+        try:
+            with os.fdopen(dest_fd, "wb") as dest_file:
+                dest_file.write(data)
+        except OSError:
+            continue
+        imported += 1
+    return imported
+
+
+def _addon_config_response(
+    match: _AddonConfigMatch,
+    status: Literal["found", "imported", "not_generated", "protected_branch"],
+    imported_files: int = 0,
+    message: str | None = None,
+) -> ResolveAddonConfigResponse:
+    return ResolveAddonConfigResponse(
+        status=status,
+        path=match.open_path,
+        file=match.file_rel,
+        highlight=match.highlight,
+        imported_files=imported_files,
+        message=message,
+    )
+
+
+@router.post("/resolve-addon-config", response_model=ResolveAddonConfigResponse)
+async def resolve_addon_config(
+    server_id: str,
+    body: ResolveAddonConfigRequest,
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
+    current_user: dict = Depends(require_files_read_permission()),  # noqa: B008
+) -> ResolveAddonConfigResponse:
+    server = await query_bus.ask(GetServerQuery(server_id=server_id))
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
+
+    live_root_str = getattr(server, "root_path", None)
+    if not live_root_str and hasattr(server, "deployment") and server.deployment:
+        live_root_str = getattr(server.deployment, "root_path", None)
+    if not live_root_str:
+        raise HTTPException(  # noqa: B904
+            status_code=400,
+            detail="Server deployment root path is not configured",
+        )
+    live_root = Path(live_root_str).resolve()
+
+    not_generated = ResolveAddonConfigResponse(
+        status="not_generated", message=_ADDON_CONFIG_NOT_GENERATED_MESSAGE
+    )
+    normalized_candidates = _normalized_addon_candidates(body.candidates)
+    if not normalized_candidates:
+        return not_generated
+
+    branch_root = await query_bus.ask(
+        GetBranchFilesRootQuery(server_id=server_id, branch=body.branch or None)
+    )
+    branch = (body.branch or "main").strip()
+    if branch and branch != "main" and branch_root is None:
+        return not_generated
+    if branch_root is None:
+        match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
+        if match is None:
+            return not_generated
+        return _addon_config_response(match, "found")
+
+    worktree_root = Path(branch_root.root_path).resolve()
+    worktree_match = _match_addon_config(worktree_root, body.addon_kind, normalized_candidates)
+    if worktree_match is not None:
+        return _addon_config_response(worktree_match, "found")
+
+    if branch and branch != "main":
+        export = await _resolve_logs_runtime_root(server_id, branch, query_bus)
+        if export is None or export.parent != live_root / ".onx" / "branch-exports":
+            return not_generated
+        live_root = export
+    live_match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
+    if live_match is None:
+        return not_generated
+
+    owner_id = getattr(server, "owner_id", None)
+    can_import = (
+        body.import_if_missing
+        and not branch_root.read_only
+        and _user_can_write_files(
+            current_user, server_id, str(owner_id) if owner_id else None
+        )
+    )
+    if not can_import:
+        return ResolveAddonConfigResponse(
+            status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+        )
+
+    class_b_files = _collect_class_b_files(live_root, live_match)
+    if not class_b_files:
+        if not live_match.is_dir:
+            return ResolveAddonConfigResponse(
+                status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+            )
+        try:
+            safe_dir = _safe_resolve_path(
+                str(worktree_root), live_match.matched_rel, allow_create_parents=True
+            )
+            Path(safe_dir).mkdir(parents=True, exist_ok=True)
+        except (SymlinkEscapeError, ValueError, OSError):
+            return ResolveAddonConfigResponse(
+                status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+            )
+        return _addon_config_response(live_match, "found")
+
+    imported_files = _import_class_b_files(live_root, worktree_root, class_b_files)
+    if imported_files == 0:
+        return _addon_config_response(live_match, "found")
+    return _addon_config_response(live_match, "imported", imported_files=imported_files)
 
 
 # --- Live State endpoints ---
@@ -1498,7 +1983,7 @@ async def read_live_state_content(
     if len(data) > 2 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File too large")  # noqa: B904
     try:
-        content = data.decode("utf-8")
+        content = _redact_properties(Path(relpath), data).decode("utf-8")
     except UnicodeDecodeError:
         raise HTTPException(status_code=422, detail="Binary file cannot be edited")  # noqa: B904
     return LiveStateFileContentResponse(
@@ -1591,9 +2076,12 @@ async def write_live_state_content(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        encoded = _restore_properties(target_path, encoded)
         if status in {"STOPPED", "CREATED", "CRASHED"}:
             # session.lock check
-            lock = live_root / "world" / "session.lock"
+            deployment = getattr(server, "deployment", None) or server
+            world = getattr(deployment, "primary_world", None) or "world"
+            lock = live_root / world / "session.lock"
             if lock.exists() and _is_posix():
                 try:
                     import fcntl
@@ -1606,7 +2094,7 @@ async def write_live_state_content(
                         status_code=409,
                         detail="Server world session.lock is active; cannot write live state",
                     ) from None
-            atomic_write_private(target_path, encoded)
+            atomic_write_private(target_path, encoded, mode=0o644)
             return LiveStateWriteResponse(
                 status="written",
                 server_id=server_id,
@@ -1668,7 +2156,7 @@ async def write_live_state_content(
                 previous_bytes = target_path.read_bytes()
         except Exception:
             previous_bytes = None
-        atomic_write_private(target_path, encoded)
+        atomic_write_private(target_path, encoded, mode=0o644)
 
         rcon_reloaded = False
         # Step3 reload
@@ -1682,7 +2170,7 @@ async def write_live_state_content(
                 with contextlib.suppress(Exception):
                     target_path.unlink(missing_ok=True)
             else:
-                atomic_write_private(target_path, previous_bytes)
+                atomic_write_private(target_path, previous_bytes, mode=0o644)
             raise HTTPException(  # noqa: B904
                 status_code=409,
                 detail="RCON reload failed after live-state write; previous file restored",

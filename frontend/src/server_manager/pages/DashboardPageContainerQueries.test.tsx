@@ -81,11 +81,15 @@ describe("DashboardPage Container Queries (Class-Presence Guard)", () => {
     expect(html).not.toContain("break-all");
   });
 
-  it("ensures workspace split grid uses items-start", () => {
+  it("ensures workspace split grid fills the measured height without legacy column spans", () => {
     const { container } = renderPage();
-    const splitGrid = container.querySelector(".\\@5xl\\:grid-cols-12");
+    const splitGrid = container.querySelector('[class*="1.85fr"]');
     expect(splitGrid).not.toBeNull();
-    expect(splitGrid?.className).toContain("items-start");
+    expect(splitGrid?.className).toContain("min-h-0");
+    expect(splitGrid?.className).toContain("flex-1");
+    expect(splitGrid?.className).not.toContain("items-start");
+    expect(container.innerHTML).not.toContain("@5xl:grid-cols-12");
+    expect(container.innerHTML).not.toContain("xl:grid-cols-12");
   });
 
   it("ensures loading state markup also has no lg:grid-cols-12 and no lg:col-span-8", () => {

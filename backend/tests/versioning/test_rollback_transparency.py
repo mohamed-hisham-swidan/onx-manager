@@ -1,7 +1,7 @@
 # ruff: noqa: ARG002
 """Regression tests for transparent, accurate Rollback / Restore-to-Live.
 
-Covers: Health Gate boot-timeout resolution, cross-version cleanup, the last
+Covers: Test Boot boot-timeout resolution, cross-version cleanup, the last
 truly deployed journal / ``live_commit_sha``, tracked background Operation
 steps (local CAS/LEC verification, FAILED on rolled-back health gate), and the
 manual rollback metadata + ref synchronisation.
@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,7 @@ from app.api.v1.schemas.versioning import (
 )
 from app.core.command_bus import CommandResult
 from app.core.host_state import HostStateLayout
+from app.core.settings_store import effective_startup_timeout
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.refresh_operation import (
     REFRESH_STEPS,
@@ -36,7 +38,6 @@ from app.modules.versioning.application.refresh_operation import (
 from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshRequest,
     _compute_upgrade_superseded_paths,
-    resolve_refresh_boot_timeout,
 )
 from app.modules.versioning.domain.lockfile import (
     EnvServer,
@@ -118,15 +119,23 @@ class _FakeOpService:
         self.step_context: dict[str, dict[str, Any]] = {}
         self.failed_steps: list[str] = []
         self.completed_steps: list[str] = []
+        self.skipped_steps: list[str] = []
         self.started_steps: list[str] = []
         self.op_status: str | None = None
         self.failure_code: str | None = None
+        self.error_message: str | None = None
 
     async def start_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.started_steps.append(step_id)
 
     async def complete_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.completed_steps.append(step_id)
+
+    async def skip_step(self, op_id: str, step_id: str, **kwargs: Any) -> None:
+        self.skipped_steps.append(step_id)
+
+    async def is_cancellation_requested(self, op_id: str) -> bool:
+        return False
 
     async def fail_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.failed_steps.append(step_id)
@@ -142,7 +151,8 @@ class _FakeOpService:
     async def complete_operation(self, op_id: str, *a: Any, **k: Any) -> None:
         self.op_status = "COMPLETED"
 
-    async def fail_operation(self, op_id: str, code: str, *a: Any, **k: Any) -> None:
+    async def fail_operation(self, op_id: str, code: str, message: str, **k: Any) -> None:
+        self.error_message = message
         self.op_status = "FAILED"
         self.failure_code = code
 
@@ -156,16 +166,91 @@ class _FakeOpService:
 
 
 class TestBootTimeoutResolution:
-    def test_configured_gate_timeout_wins_over_global_default(self) -> None:
-        assert resolve_refresh_boot_timeout(300, None, default=120.0) == 300.0
+    """Migrated from the removed ``resolve_refresh_boot_timeout`` contract.
 
-    def test_largest_configured_value_is_used(self) -> None:
-        assert resolve_refresh_boot_timeout(300, 600, default=120.0) == 600.0
-        assert resolve_refresh_boot_timeout(None, 90, default=120.0) == 90.0
+    Old: max(server startup, legacy health-gate boot) else a caller default.
+    New: the per-server ``startup_timeout_seconds`` override is authoritative;
+    without one the live ``server_startup_timeout_seconds`` (600) applies and
+    the legacy health-gate column is never consulted.
+    """
 
-    def test_falls_back_to_default_when_unset_or_invalid(self) -> None:
-        assert resolve_refresh_boot_timeout(None, None, default=120.0) == 120.0
-        assert resolve_refresh_boot_timeout(0, True, default=120.0) == 120.0
+    def test_server_override_wins_over_live_default(self) -> None:
+        assert effective_startup_timeout(300) == 300
+        assert effective_startup_timeout(600) == 600
+
+    def test_smaller_override_is_not_maxed_against_default(self) -> None:
+        # Old resolve picked the largest candidate; the unified override must
+        # be honored verbatim even when it is below the live default.
+        assert effective_startup_timeout(90) == 90
+        assert effective_startup_timeout(30) == 30
+        assert effective_startup_timeout(1800) == 1800
+
+    def test_falls_back_to_live_default_600_when_unset(self) -> None:
+        assert effective_startup_timeout(None) == 600
+        # Falsy 0 keeps the ``override or live`` fallback semantics.
+        assert effective_startup_timeout(0) == 600
+
+    def test_removed_resolver_is_gone(self) -> None:
+        from app.modules.versioning.application import refresh_orchestrator
+
+        assert not hasattr(refresh_orchestrator, "resolve_refresh_boot_timeout")
+        assert "resolve_refresh_boot_timeout" not in refresh_orchestrator.__all__
+
+
+@_POSIX_ONLY
+class TestLiveRefreshStartupTimeoutWiring:
+    async def test_builder_uses_server_override_and_ignores_legacy_gate_column(
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app import registration
+        from app.core.event_bus import EventBus
+        from app.core.persistence.db import database
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.versioning.infrastructure import runtime_adapters
+
+        env = refresh_env
+        root = env.servers_root / SERVER_ID
+        _populate_live_minimal(root)
+        await seed_server(SERVER_ID, "Survival", root, mode="advanced", status="running")
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, SERVER_ID)
+            assert row is not None
+            row.startup_timeout_seconds = 1800
+            # Legacy decoy: must not participate in the unified resolution.
+            row.health_gate_boot_timeout_seconds = 450
+            await session.commit()
+        LockfileService(env.layout).write(
+            SERVER_ID, _lock("1.21.4", sha="a" * 64, size=1)
+        )
+
+        adapter_timeouts: list[Any] = []
+        service_kwargs: dict[str, Any] = {}
+
+        def _capture_adapter(**kwargs: Any) -> SimpleNamespace:
+            adapter_timeouts.append(kwargs.get("startup_timeout_seconds"))
+            return SimpleNamespace(kwargs=kwargs)
+
+        class _FakeLiveRefresh:
+            def __init__(self, *_args: Any, **kwargs: Any) -> None:
+                service_kwargs.update(kwargs)
+
+        monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", lambda: env.layout)
+        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _capture_adapter)
+        monkeypatch.setattr(
+            runtime_adapters, "CleanExportStageAdapter", lambda *_a, **_kw: SimpleNamespace()
+        )
+        monkeypatch.setattr(registration, "Tier1BackupServiceAdapter", _FakeBackupService)
+        monkeypatch.setattr(registration, "LiveRefreshService", _FakeLiveRefresh)
+
+        service = await registration._build_live_refresh_service(
+            SERVER_ID, event_bus=EventBus()
+        )
+
+        assert isinstance(service, _FakeLiveRefresh)
+        assert adapter_timeouts == [1800]
+        assert service_kwargs["runtime"].kwargs["startup_timeout_seconds"] == 1800
 
 
 # ----------------------------------------------------------------------
@@ -289,8 +374,146 @@ class TestTrackedRefreshPipeline:
         assert any("Cached (local CAS)" in line for line in ops.logs)
         assert "FINALIZE" in ops.completed_steps
 
+    @pytest.mark.parametrize("legacy_order", [True, False], ids=["missing-lifecycle", "factory"])
+    async def test_resolve_and_restart_running_server(
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+        legacy_order: bool,
+    ) -> None:
+        from functools import partial
+        from hashlib import sha256
+        from unittest.mock import AsyncMock
+
+        from app import registration
+        from app.core.event_bus import EventBus
+        from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+        from app.modules.versioning.application import refresh_orchestrator
+        from app.modules.versioning.application.edit_preview import (
+            EditPreview,
+            EditRow,
+            EditSelection,
+        )
+        from app.modules.versioning.infrastructure import runtime_adapters
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            assert_no_unresolved_refresh,
+        )
+        from tests.versioning.test_refresh_rollback import (
+            _adapter_with_docker,
+            _FakeDockerCli,
+            _write,
+        )
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        path = "plugins/Veinminer/metrics-server.json"
+        content = '{"enabled":true}'
+        _write(live, path, content)
+        await seed_server(SERVER_ID, "Survival", live, mode="advanced", status="running")
+        lock = await self._seed_cache(env)
+        request = self._request(env, lock)
+        preview = EditPreview(
+            SERVER_ID,
+            "deploy",
+            request.target_main_sha,
+            request.previous_main_sha,
+            None,
+            "c" * 64,
+            "d" * 64,
+            (
+                EditRow(
+                    path, "B", "modify", "modify", "conflict", sha256(content.encode()).hexdigest()
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            refresh_orchestrator, "preview_server_edit", AsyncMock(return_value=preview)
+        )
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True})
+        lifecycle = get_lifecycle_lease_manager()
+        starts: list[str | None] = []
+
+        async def stop(command: Any) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="stop"):
+                assert await command.pinned_docker_stop.stop()
+            return CommandResult(success=True, data={"stop_confirmed": True})
+
+        async def start(command: Any) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="start"):
+                await assert_no_unresolved_refresh(
+                    SERVER_ID, repository=env.repository, allow_journal_id=command.allow_journal_id
+                )
+                starts.append(command.allow_journal_id)
+                docker.state[container] = True
+            return CommandResult(success=True)
+
+        adapter = _adapter_with_docker(docker, start_handler=start, stop_handler=stop)
+        adapter_startup_timeouts: list[Any] = []
+
+        def _capture_adapter(**kwargs: Any) -> Any:
+            adapter_startup_timeouts.append(kwargs.get("startup_timeout_seconds"))
+            return adapter
+
+        monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", lambda: env.layout)
+        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _capture_adapter)
+        monkeypatch.setattr(
+            runtime_adapters, "CleanExportStageAdapter", lambda *_a, **_kw: _FakeExporter()
+        )
+        monkeypatch.setattr(registration, "Tier1BackupServiceAdapter", _FakeBackupService)
+        monkeypatch.setattr(
+            registration,
+            "LiveRefreshService",
+            partial(
+                refresh_orchestrator.LiveRefreshService,
+                servers_data_dir=env.servers_root,
+                repository=env.repository,
+            ),
+        )
+        if legacy_order:
+            # Reproduce the previous factory's missing outer lease, with both guards intact.
+            monkeypatch.setattr(registration, "get_lifecycle_lease_manager", lambda: None)
+        service = await registration._build_live_refresh_service(SERVER_ID, event_bus=EventBus())
+        ops = _FakeOpService()
+        result = await run_tracked_refresh(
+            op_service=ops,
+            op_id="resolve",
+            service=service,
+            layout=env.layout,
+            request=replace(
+                request,
+                run_health_gate=False,
+                start_after_apply=True,
+                edit_selection=EditSelection(preview_id=preview.preview_id, choices={path: "live"}),
+            ),
+            target_label="Purpur 1.21.4",
+            target_short_sha="bbbbbbbb",
+        )
+        if legacy_order:
+            assert result is None
+            assert ops.op_status == "FAILED"
+            assert ops.failed_steps == ["STAGE_FILES"]
+            assert ops.failure_code == "INTERNAL_ERROR"
+            assert ops.error_message == (
+                "Lock order violation: lifecycle lease must be acquired before repo lease"
+            )
+            assert starts == []
+        else:
+            assert ops.op_status == "COMPLETED", ops.error_message
+            assert result is not None and result.journal.phase == "COMPLETED"
+            assert starts == [result.journal.journal_id]
+            assert ops.skipped_steps == ["HEALTH_GATE"]
+            assert (live / "server.properties").read_text() == f"motd={request.target_main_sha}\n"
+        assert docker.state[container] is True
+        assert (live / path).read_text() == content
+        # Seeded server has no startup override: the refresh builder resolves
+        # via effective_startup_timeout to the live 600 default.
+        assert adapter_startup_timeouts == [600]
+
     async def test_missing_cache_fails_at_verify_cache_before_touching_live(
-        self, refresh_env: RefreshTestEnv  # noqa: F811
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
     ) -> None:
         env = refresh_env
         _populate_live_minimal(env.servers_root / SERVER_ID)
@@ -388,29 +611,43 @@ class TestTrackedRefreshPipeline:
         assert result.rolled_back is False
         assert "start" not in runtime.events
         assert "HEALTH_GATE" not in ops.started_steps
-        assert "HEALTH_GATE" in ops.completed_steps
+        assert ops.skipped_steps == ["HEALTH_GATE"]
         assert "FINALIZE" in ops.completed_steps
         assert ops.op_status == "COMPLETED"
-        assert any("Health Gate skipped by user" in m for m in ops.logs)
+        assert any("Boot Check skipped by user" in m for m in ops.logs)
 
     async def test_tracked_rollback_steps(self) -> None:
         ops = _FakeOpService()
 
-        async def _ok() -> str:
+        async def _ok(_on_stage) -> str:
             return "done"
 
         assert await run_tracked_rollback(op_service=ops, op_id="op-4", rollback=_ok) == "done"
         assert ops.started_steps == ["SWAP_LIVE_TREE", "FINALIZE"]
+        assert ops.skipped_steps == ["HEALTH_GATE"]
         assert ops.op_status == "COMPLETED"
 
         bad = _FakeOpService()
 
-        async def _boom() -> str:
+        async def _boom(_on_stage) -> str:
             raise RuntimeError("nope")
 
         await run_tracked_rollback(op_service=bad, op_id="op-5", rollback=_boom)
         assert bad.failed_steps == ["SWAP_LIVE_TREE"]
         assert bad.op_status == "FAILED"
+
+    async def test_tracked_rollback_gate_failure_is_attributed_to_health_gate(self) -> None:
+        ops = _FakeOpService()
+
+        async def _rollback(on_stage) -> None:
+            await on_stage("HEALTH_GATE")
+            raise RuntimeError("restored server did not boot")
+
+        await run_tracked_rollback(op_service=ops, op_id="op-6", rollback=_rollback)
+        assert ops.completed_steps == ["SWAP_LIVE_TREE"]
+        assert ops.failed_steps == ["HEALTH_GATE"]
+        assert "FINALIZE" not in ops.started_steps
+        assert ops.op_status == "FAILED"
 
 
 # ----------------------------------------------------------------------
@@ -518,11 +755,25 @@ class TestRefreshRouter:
         await self._deployed(env, new_sha, "COMPLETED", 1)
         await self._deployed(env, old_sha, "ROLLED_BACK", 2)
 
+        # Seed the local cache so the forward-restore preflight passes: the
+        # old target's server.jar blob and its loader environment cache.
+        from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+        _cas = ArtifactCas(env.layout.cas)
+        _blob = _cas.blob_path("f" * 64)
+        _blob.parent.mkdir(parents=True, exist_ok=True)
+        _blob.write_bytes(b"x")
+        (env.layout.lec / "purpur" / "1.21.4" / "latest" / "cache").mkdir(
+            parents=True, exist_ok=True
+        )
+
         bus = _CapturingBus()
         resp = SimpleNamespace(status_code=200)
         out = await versioning_router.post_refresh(
             SERVER_ID,
-            RefreshServerHttpRequest(target_main_sha=old_sha),
+            RefreshServerHttpRequest(
+                target_main_sha=old_sha, edit_selection={"preview_id": "a" * 64, "choices": {}}
+            ),
             bus,  # type: ignore[arg-type]
             {"user_id": "u1"},
             resp,  # type: ignore[arg-type]
@@ -531,7 +782,11 @@ class TestRefreshRouter:
 
         req = bus.commands[0].request
         assert req.previous_main_sha == new_sha  # NOT the ROLLED_BACK journal's target
-        assert req.target_main_sha == old_sha
+        # Restoring an ancestor deploys a new forward commit on main instead
+        # of rewinding the ref to the ancestor itself.
+        assert req.target_main_sha != old_sha
+        assert out.commit_sha == req.target_main_sha
+        assert req.reset_main_ref_to == new_sha
         assert req.force_full_upgrade_path is True
         assert req.is_full_upgrade is True
         assert out.status == "ok" and out.rolled_back is False
@@ -552,16 +807,16 @@ class TestRefreshRouter:
         assert state.latest_journal.target_main_sha == new_sha
         assert state.live_commit_sha == old_sha
 
-    async def test_get_refresh_live_commit_falls_back_to_main_without_journal(
+    async def test_get_refresh_live_commit_is_none_without_journal(
         self, env: RefreshTestEnv, tmp_path: Path
     ) -> None:
         old_lock = _lock("1.21.4", sha="f" * 64, size=1)
-        (sha,) = _make_repo(env.layout, tmp_path, [old_lock])
+        _make_repo(env.layout, tmp_path, [old_lock])
 
         state = await versioning_router.get_refresh_state(SERVER_ID, {"user_id": "u1"})
 
         assert state.latest_journal is None
-        assert state.live_commit_sha == sha
+        assert state.live_commit_sha is None
 
     async def test_sync_rolled_back_response_is_reported_not_ok(
         self, env: RefreshTestEnv, tmp_path: Path
@@ -584,7 +839,9 @@ class TestRefreshRouter:
 
         out = await versioning_router.post_refresh(
             SERVER_ID,
-            RefreshServerHttpRequest(target_main_sha=sha),
+            RefreshServerHttpRequest(
+                target_main_sha=sha, edit_selection={"preview_id": "a" * 64, "choices": {}}
+            ),
             _RolledBackBus(),  # type: ignore[arg-type]
             {"user_id": "u1"},
             SimpleNamespace(status_code=200),  # type: ignore[arg-type]
@@ -621,6 +878,7 @@ class TestRefreshRouter:
         class _OpService:
             async def create_operation(self, **kwargs: Any) -> _Op:
                 captured["metadata"] = kwargs.get("metadata")
+                captured["timeout_seconds"] = kwargs.get("timeout_seconds")
                 return _Op()
 
         async def _fake_build(*_a: Any, **_k: Any) -> _DummyService:
@@ -660,7 +918,10 @@ class TestRefreshRouter:
         out = await versioning_router.post_refresh(
             SERVER_ID,
             RefreshServerHttpRequest(
-                target_main_sha=sha, background=True, run_health_gate=False
+                target_main_sha=sha,
+                background=True,
+                run_health_gate=False,
+                edit_selection={"preview_id": "a" * 64, "choices": {}},
             ),
             _CapturingBus(),  # type: ignore[arg-type]
             {"user_id": "u1"},
@@ -677,6 +938,9 @@ class TestRefreshRouter:
         assert captured["metadata"]["run_health_gate"] is False
         assert captured["op_id"] == "op-bg-skip"
         assert captured["task_name"] == "live-refresh:op-bg-skip"
+        # Seeded server has no startup override -> boot 600, so the refresh
+        # operation timeout is max(900, 600 + 600).
+        assert captured["timeout_seconds"] == 1200
 
     async def test_rollback_router_propagates_run_health_gate_toggle(
         self, env: RefreshTestEnv
@@ -701,13 +965,15 @@ class TestRefreshRouter:
             SimpleNamespace(status_code=200),  # type: ignore[arg-type]
             SimpleNamespace(),  # type: ignore[arg-type]
         )
-        # Schema keeps True for older clients that omit the field.
-        assert bus.commands[0].run_health_gate is True
+        # Test-boot is opt-in: clients that omit the field never boot a test server.
+        assert bus.commands[0].run_health_gate is False
 
     def test_background_flag_defaults_false_for_backward_compat(self) -> None:
-        assert RefreshServerHttpRequest().background is False
+        selection = {"preview_id": "a" * 64, "choices": {}}
+        assert RefreshServerHttpRequest(edit_selection=selection).background is False
         assert RollbackRefreshHttpRequest().background is False
-        assert RollbackRefreshHttpRequest().run_health_gate is True
+        assert RollbackRefreshHttpRequest().run_health_gate is False
+        assert RefreshServerHttpRequest(edit_selection=selection).run_health_gate is False
 
 
 # ----------------------------------------------------------------------
@@ -781,7 +1047,7 @@ class TestRollbackFullSync:
         rolled = await service.rollback(SERVER_ID, done.journal.journal_id, reason="undo")
 
         assert rolled.journal.phase == "ROLLED_BACK"
-        # Default rollback leaves the restored server stopped; no Health Gate boot.
+        # Default rollback leaves the restored server stopped; no Test Boot boot.
         assert runtime.events == ["stop"]
         assert resets == [(SERVER_ID, old_sha)]
         head = _git("--git-dir", str(env.layout.repo_dir(SERVER_ID) / "repo.git"),

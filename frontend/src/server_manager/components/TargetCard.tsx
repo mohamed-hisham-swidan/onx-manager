@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -8,7 +8,8 @@ import { SERVICE_METADATA, type TargetResponse } from "@/types";
 export interface TargetCardProps {
   target: TargetResponse;
   onEditAddress: (target: TargetResponse) => void;
-  onRemoveTarget: (targetId: string) => void;
+  onRemoveTarget: (targetId: string) => Promise<void> | void;
+  isDeleting?: boolean;
   isReadOnly?: boolean;
 }
 
@@ -16,10 +17,12 @@ export function TargetCard({
   target,
   onEditAddress,
   onRemoveTarget,
+  isDeleting = false,
   isReadOnly = false,
 }: TargetCardProps) {
   const { copy } = useClipboard();
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null);
 
   const meta = SERVICE_METADATA[target.service_type] || {
     label: target.service_type,
@@ -35,10 +38,9 @@ export function TargetCard({
   const publicAddress = target.public_address;
 
   return (
-    <div className="rounded-xl border border-border-default bg-surface-card p-5 shadow-xs space-y-4">
-      {/* Target Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border-subtle pb-3">
-        <div className="flex items-center gap-2.5">
+    <div className="space-y-2 border-t border-border-subtle pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="font-semibold text-sm text-text-primary">
             {meta.label}
           </span>
@@ -47,13 +49,19 @@ export function TargetCard({
           </span>
           {isPrimary && (
             <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-accent-primary/10 text-accent-primary border border-accent-primary/20">
-              Primary Game Target
+              Primary
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          <StatusBadge status={target.status} />
+          {isPrimary && !isReadOnly && (
+            <button type="button" onClick={() => onEditAddress(target)}
+              className="text-xs font-medium text-text-accent hover:underline">
+              {publicAddress ? "Edit address" : "Set Address"}
+            </button>
+          )}
+          {!isPrimary && <StatusBadge status={target.status} />}
 
           {/* Secondary Target Delete Button (Never shown for primary Java target - F-75-13) */}
           {!isPrimary && !isReadOnly && (
@@ -70,11 +78,8 @@ export function TargetCard({
         </div>
       </div>
 
-      {/* Target Address & Connection Display */}
+      {!isPrimary && (
       <div className="space-y-2">
-        <span className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
-          Public Connection Address
-        </span>
 
         {publicAddress ? (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-surface-muted border border-border-default">
@@ -122,6 +127,7 @@ export function TargetCard({
         )}
       </div>
 
+      )}
       {/* playit Assisted Setup 3-Step Numbered Scaffold (F-75-19) */}
       {hasAssistedSetup && (
         <div
@@ -193,29 +199,30 @@ export function TargetCard({
       )}
 
       {/* Target Error Message Banner */}
-      {target.error_message && (
+      {!isPrimary && target.error_message && (
         <div
           role="alert"
-          className="p-3 rounded-lg bg-status-danger-bg border border-status-danger-border text-xs text-status-danger flex items-center justify-between"
+          className="text-xs text-text-secondary"
         >
-          <span>{target.error_message}</span>
-          {target.error_code && (
-            <span className="font-mono text-[10px] bg-status-danger/20 px-1.5 py-0.5 rounded">
-              {target.error_code}
-            </span>
-          )}
+          {target.error_code === "EXPOSURE_TEARDOWN_PENDING"
+            ? "Retry removal to finish disconnecting this route."
+            : "Check this service’s address and try again."}
         </div>
       )}
 
       {/* Confirm Target Delete Dialog */}
       <Modal
         open={isConfirmDeleteOpen}
-        onClose={() => setIsConfirmDeleteOpen(false)}
+        onClose={() => {
+          if (!isDeleting) setIsConfirmDeleteOpen(false);
+        }}
         title="Remove Companion Target?"
         size="sm"
         closeOnBackdrop={false}
-        closeOnEscape={true}
+        closeOnEscape={!isDeleting}
+        disableClose={isDeleting}
         closeButtonAriaLabel="Close dialog"
+        initialFocusRef={cancelDeleteRef}
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary">
@@ -223,21 +230,28 @@ export function TargetCard({
           </p>
           <div className="flex justify-end gap-3 pt-2">
             <button
+              ref={cancelDeleteRef}
               type="button"
+              disabled={isDeleting}
               onClick={() => setIsConfirmDeleteOpen(false)}
-              className="px-3 py-1.5 rounded-lg border border-border-default text-xs font-medium text-text-secondary hover:bg-surface-hover"
+              className="px-3 py-1.5 rounded-lg border border-border-default text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={() => {
-                onRemoveTarget(target.id);
-                setIsConfirmDeleteOpen(false);
+              disabled={isDeleting}
+              onClick={async () => {
+                try {
+                  await onRemoveTarget(target.id);
+                  setIsConfirmDeleteOpen(false);
+                } catch {
+                  // Error toast handled by mutation
+                }
               }}
-              className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium shadow-xs"
+              className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium shadow-xs disabled:opacity-50"
             >
-              Remove Target
+              {isDeleting ? "Removing..." : "Remove Target"}
             </button>
           </div>
         </div>

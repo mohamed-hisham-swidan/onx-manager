@@ -61,9 +61,9 @@ from app.modules.exposure.infrastructure.repository import (
 from app.modules.exposure.infrastructure.upnp import UPnPResult
 from app.modules.storage.encryption import build_backup_encryption
 from tests.helpers import (
-    bearer_header,
     open_test_client,
     seed_api_key,
+    seed_server,
     seed_system_state,
     seed_user,
 )
@@ -84,6 +84,8 @@ class FakeCloudflareClient:
         self.created_names: list[str] = []
         self.ingresses: list[tuple[str, list[dict[str, str]]]] = []
         self.cnames: list[tuple[str, str]] = []
+        self.deleted_tunnels: list[str] = []
+        self.deleted_cnames: list[tuple[str, str]] = []
 
     async def create_named_tunnel(self, name: str) -> TunnelProvisionResult:
         self.create_attempts += 1
@@ -98,6 +100,12 @@ class FakeCloudflareClient:
     async def create_cname(self, hostname: str, tunnel_id: str) -> str:
         self.cnames.append((hostname, tunnel_id))
         return "dns-1"
+
+    async def delete_tunnel(self, tunnel_id: str) -> None:
+        self.deleted_tunnels.append(tunnel_id)
+
+    async def delete_cname(self, hostname: str, record_id: str) -> None:
+        self.deleted_cnames.append((hostname, record_id))
 
 
 class FakeCloudflaredSupervisor:
@@ -131,7 +139,9 @@ class FakeCloudflaredSupervisor:
         self._running = True
         self.status = ExposureStatus.ACTIVE
         if on_status is not None:
-            await on_status(ExposureStatus.ACTIVE)
+            # Mirror the real supervisor: status callbacks are dispatched as
+            # background tasks, never awaited inline on the caller's task.
+            asyncio.create_task(on_status(ExposureStatus.ACTIVE))
 
     async def start_quick(self, local_url: str, *, on_status=None, on_url=None) -> None:
         self.quick_starts.append(local_url)
@@ -139,9 +149,9 @@ class FakeCloudflaredSupervisor:
         self.quick_url = self._resolved_quick_url
         self.status = ExposureStatus.ACTIVE
         if on_url is not None:
-            await on_url(self._resolved_quick_url)
+            asyncio.create_task(on_url(self._resolved_quick_url))
         if on_status is not None:
-            await on_status(ExposureStatus.ACTIVE)
+            asyncio.create_task(on_status(ExposureStatus.ACTIVE))
 
     async def stop(self) -> None:
         self.stops += 1
@@ -274,7 +284,7 @@ class TestPanelExposureApi:
     ) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         cf_client = FakeCloudflareClient()
         supervisor = FakeCloudflaredSupervisor()
@@ -348,7 +358,7 @@ class TestPanelExposureApi:
     ) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         sup = FakeCloudflaredSupervisor(quick_url="https://api-quick.trycloudflare.com")
         _patch_cloudflare_boundaries(monkeypatch, FakeCloudflareClient(), sup)
@@ -397,7 +407,7 @@ class TestPanelExposureApi:
     async def test_playit_http_and_port_forward_api(self) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
             with patch(
@@ -452,7 +462,7 @@ class TestPanelExposureApi:
     async def test_strict_external_port_validation_422(self, bad_port: object) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
             resp = await ac.put(
@@ -864,7 +874,7 @@ class TestPanelPlayitHttpCommands:
             tunnels=[
                 PlayitTunnelDto(
                     id="tun-panel-existing",
-                    name="onx-panel-existing",
+                    name="onx-panel-default",
                     display_address="existing-panel.at.ply.gg:8000",
                     port_type="tcp",
                     local_ip="127.0.0.1",
@@ -902,27 +912,43 @@ class TestPanelPlayitHttpCommands:
         proc = _mock_playit_subprocess()
         created = PlayitTunnelDto(
             id="tun-del-123",
-            name="onx-panel-del",
+            name="onx-panel-default",
             display_address="del-panel.at.ply.gg:8000",
             port_type="tcp",
             local_ip="127.0.0.1",
             local_port=8000,
         )
         handler = SetPanelExposureHandler(EventBus())
+        state = {"created": False, "deleted": False}
+
+        async def _fake_rundata(_secret: str) -> PlayitRundataDto:
+            if state["deleted"]:
+                return PlayitRundataDto("a", "s", "ready", [])
+            if state["created"]:
+                return PlayitRundataDto("a", "s", "ready", [created])
+            return PlayitRundataDto("a", "s", "ready", [])
+
+        async def _fake_create(**_kwargs: object) -> PlayitTunnelDto:
+            state["created"] = True
+            return created
+
+        async def _fake_delete(_secret: str, _tunnel_id: str) -> bool:
+            state["deleted"] = True
+            return True
 
         with (
             patch("asyncio.create_subprocess_exec", return_value=proc),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
-                AsyncMock(return_value=PlayitRundataDto("a", "s", "ready", [])),
+                AsyncMock(side_effect=_fake_rundata),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
-                AsyncMock(return_value=created),
+                AsyncMock(side_effect=_fake_create),
             ) as mock_create,
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
-                AsyncMock(return_value=True),
+                AsyncMock(side_effect=_fake_delete),
             ) as mock_delete,
         ):
             en = await handler.handle(
@@ -941,7 +967,7 @@ class TestPanelPlayitHttpCommands:
             assert dis.data["public_address"] is None
             mock_delete.assert_awaited_once_with("valid-agent-secret", "tun-del-123")
 
-    async def test_allocation_full_falls_back_to_starting_with_error_code(self) -> None:
+    async def test_allocation_full_transitions_to_error_with_error_code(self) -> None:
         await _seed_claimed_agent()
         proc = _mock_playit_subprocess()
 
@@ -959,7 +985,7 @@ class TestPanelPlayitHttpCommands:
             res = await SetPanelExposureHandler(EventBus()).handle(
                 SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
             )
-            assert res.data["status"] == "STARTING"
+            assert res.data["status"] == "ERROR"
             assert res.data["error_code"] == "PLAYIT_ALLOCATION_FULL"
 
     async def test_unclaimed_agent_starts_claim_flow_and_returns_claim_required(self) -> None:
@@ -1132,6 +1158,7 @@ class TestPanelPortForwardCommands:
                     status=ExposureStatus.ACTIVE,
                     public_address="http://203.0.113.42:8080",
                     external_port=8080,
+                    upnp_last_result="SUCCEEDED",
                 )
             )
             await uow.commit()
@@ -1146,5 +1173,448 @@ class TestPanelPortForwardCommands:
             assert res.data["method"] == "none"
             assert res.data["status"] == "DISABLED"
             assert res.data["public_address"] is None
-            mock_del.assert_awaited_once_with(8080)
+            mock_del.assert_awaited_once_with(8080, owner="ONX-Manager-Panel")
             assert get_live_settings().panel_bind_host == "127.0.0.1"
+
+
+class TestStopAllExposuresPanelOutcome:
+    """StopAll must disable the panel and stop daemons even with zero server rows."""
+
+    async def _seed_panel(self, panel: PanelExposure) -> None:
+        async with UnitOfWork() as uow:
+            await SQLPanelExposureRepository(uow.session).save(panel)
+            await uow.commit()
+
+    async def test_panel_only_playit_stop_recomputes_idle(self, monkeypatch) -> None:
+        await self._seed_panel(PanelExposure(
+            id="default", method=PanelExposureMethod.PLAYIT_HTTP,
+            desired_state=DesiredState.ENABLED, status=ExposureStatus.ACTIVE,
+        ))
+        daemon = AsyncMock()
+        daemon.is_running = True
+        monkeypatch.setattr(exposure_commands, "get_playit_supervisor", lambda: daemon)
+        monkeypatch.setattr(
+            exposure_commands, "_detach_panel_provider", AsyncMock(return_value=True)
+        )
+        result = await exposure_commands.StopAllExposuresHandler(EventBus()).handle(
+            exposure_commands.StopAllExposuresCommand()
+        )
+        daemon.stop.assert_awaited_once()
+        assert result.data["panel_disabled"] and not result.data["pending"]
+        assert (await _load_panel()).desired_state == DesiredState.DISABLED
+
+    async def test_zero_server_rows_still_disables_panel_preserving_cf_credentials(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.api.v1.schemas.exposure import StopAllResponse
+        from app.modules.exposure.application.commands import (
+            StopAllExposuresCommand,
+            StopAllExposuresHandler,
+        )
+
+        await self._seed_panel(
+            PanelExposure(
+                id="default",
+                method=PanelExposureMethod.CLOUDFLARE_TUNNEL,
+                desired_state=DesiredState.ENABLED,
+                status=ExposureStatus.ACTIVE,
+                public_address="panel.example.com",
+                cloudflare_tunnel_id="tun-preserve",
+                cloudflare_token_ciphertext=b"keep-this-ciphertext",
+            )
+        )
+        cf_sup = FakeCloudflaredSupervisor()
+        cf_sup._running = True
+        monkeypatch.setattr(exposure_commands, "get_cloudflared_supervisor", lambda: cf_sup)
+        idle_stop = AsyncMock(return_value=True)
+        monkeypatch.setattr(exposure_commands, "_stop_playit_supervisor_if_idle", idle_stop)
+
+        res = await StopAllExposuresHandler(EventBus()).handle(StopAllExposuresCommand())
+
+        assert res.data["disabled_count"] == 0
+        assert res.data["panel_disabled"] is True
+        assert res.data["pending"] == []
+        # Response schema serializes the pending/panel outcome fields.
+        assert StopAllResponse(**res.data).panel_disabled is True
+        assert cf_sup.stops == 1
+        idle_stop.assert_awaited_once_with()
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.status == ExposureStatus.DISABLED
+        assert panel.public_address is None
+        # StopAll preserves credentials (route #5): only the route is disabled.
+        assert panel.cloudflare_tunnel_id == "tun-preserve"
+        assert panel.cloudflare_token_ciphertext == b"keep-this-ciphertext"
+
+    async def test_panel_detach_failure_is_pending_and_daemons_still_stopped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.exposure.application.commands import (
+            StopAllExposuresCommand,
+            StopAllExposuresHandler,
+        )
+
+        await self._seed_panel(
+            PanelExposure(
+                id="default",
+                method=PanelExposureMethod.PORT_FORWARD,
+                desired_state=DesiredState.ENABLED,
+                status=ExposureStatus.ACTIVE,
+                public_address="http://203.0.113.42:18080",
+                cloudflare_tunnel_id="tun-preserve",
+                cloudflare_token_ciphertext=b"keep-this-ciphertext",
+                external_port=18080,
+                upnp_last_result="SUCCEEDED",
+            )
+        )
+        cf_sup = FakeCloudflaredSupervisor()
+        cf_sup._running = True
+        monkeypatch.setattr(exposure_commands, "get_cloudflared_supervisor", lambda: cf_sup)
+        idle_stop = AsyncMock(return_value=True)
+        monkeypatch.setattr(exposure_commands, "_stop_playit_supervisor_if_idle", idle_stop)
+
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+            AsyncMock(return_value=False),
+        ):
+            res = await StopAllExposuresHandler(EventBus()).handle(StopAllExposuresCommand())
+
+        assert res.data["panel_disabled"] is False
+        assert res.data["pending"] == [{"scope": "panel"}]
+        assert cf_sup.stops == 1
+        idle_stop.assert_awaited_once_with()
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.status == ExposureStatus.ERROR
+        assert panel.error_code == "EXPOSURE_TEARDOWN_PENDING"
+        assert panel.cloudflare_tunnel_id == "tun-preserve"
+
+    async def test_server_disable_failure_serialized_in_pending(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.api.v1.schemas.exposure import StopAllResponse
+        from app.modules.exposure.application.commands import (
+            StopAllExposuresCommand,
+            StopAllExposuresHandler,
+        )
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import ExposureMethod
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository,
+        )
+
+        await seed_server("srv-stopall-fail", "Stop all", None)
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-stopall-fail",
+                    method=ExposureMethod.PORT_FORWARD,
+                    id="exp-stopall-fail",
+                    desired_state=DesiredState.ENABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="t-stopall-fail",
+                            exposure_id="exp-stopall-fail",
+                            local_port=25565,
+                            status=ExposureStatus.ACTIVE,
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+
+        cf_sup = FakeCloudflaredSupervisor()
+        monkeypatch.setattr(exposure_commands, "get_cloudflared_supervisor", lambda: cf_sup)
+        monkeypatch.setattr(
+            exposure_commands,
+            "_stop_playit_supervisor_if_idle",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(
+            exposure_commands,
+            "_disable_server_route",
+            AsyncMock(side_effect=RuntimeError("provider boom")),
+        )
+
+        res = await StopAllExposuresHandler(EventBus()).handle(StopAllExposuresCommand())
+
+        assert res.data["disabled_count"] == 1
+        assert res.data["pending"] == [
+            {"server_id": "srv-stopall-fail", "branch_name": "main"}
+        ]
+        assert res.data["panel_disabled"] is True
+        assert StopAllResponse(**res.data).pending == res.data["pending"]
+
+
+class TestDelayedPanelSupersession:
+    """Delayed panel provider I/O must never overwrite a newer Off state."""
+
+    async def test_panel_upnp_disable_before_release_compensates_and_keeps_off(
+        self,
+    ) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_mock = AsyncMock(return_value=True)
+
+        async def blocking_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            started.set()
+            await release.wait()
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.8",
+                external_port=18080,
+                internal_port=8000,
+            )
+
+        with (
+            patch.object(
+                exposure_commands,
+                "get_active_panel_bind",
+                return_value=("0.0.0.0", 8000),
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=blocking_attempt,
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                delete_mock,
+            ),
+        ):
+            await SetPanelExposureHandler(EventBus()).handle(
+                SetPanelExposureCommand(
+                    method="port_forward", desired_state="ENABLED", external_port=18080
+                )
+            )
+            assert started.is_set() and not release.is_set()
+            dis = await SetPanelExposureHandler(EventBus()).handle(
+                SetPanelExposureCommand(method="none", desired_state="DISABLED")
+            )
+            assert dis.data["desired_state"] == "DISABLED"
+            release.set()
+            for _ in range(200):
+                if delete_mock.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+
+        assert delete_mock.await_count == 1
+        assert delete_mock.await_args.args[0] == 18080
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.status == ExposureStatus.DISABLED
+        assert panel.public_address is None
+
+    async def test_panel_cf_disable_before_release_compensates_tunnel_and_dns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeCloudflareClient()
+        started, release = asyncio.Event(), asyncio.Event()
+        real_create = client.create_named_tunnel
+
+        async def blocking_create(name: str) -> TunnelProvisionResult:
+            started.set()
+            await release.wait()
+            return await real_create(name)
+
+        client.create_named_tunnel = blocking_create  # type: ignore[method-assign]
+        sup = FakeCloudflaredSupervisor()
+        _patch_cloudflare_boundaries(monkeypatch, client, sup)
+
+        await SetPanelExposureHandler(EventBus()).handle(
+            SetPanelExposureCommand(
+                method="cloudflare_tunnel",
+                desired_state="ENABLED",
+                cloudflare_token=_API_TOKEN,
+                hostname=_HOSTNAME,
+            )
+        )
+        assert started.is_set() and not release.is_set()
+        dis = await SetPanelExposureHandler(EventBus()).handle(
+            SetPanelExposureCommand(method="none", desired_state="DISABLED")
+        )
+        assert dis.data["desired_state"] == "DISABLED"
+        release.set()
+        for _ in range(200):
+            if client.deleted_tunnels:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+
+        assert client.deleted_tunnels == ["tun-abc"]
+        assert client.deleted_cnames == [(_HOSTNAME, "dns-1")]
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.cloudflare_tunnel_id is None
+        assert panel.cloudflare_token_ciphertext is None
+
+    async def test_panel_playit_disable_before_release_compensates_created_tunnel(
+        self,
+    ) -> None:
+        await _seed_claimed_agent()
+        proc = _mock_playit_subprocess()
+        created = PlayitTunnelDto(
+            id="tun-panel-delayed",
+            name="onx-panel-default",
+            display_address="delayed-panel.at.ply.gg:8000",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=8000,
+        )
+        state = {"created": False, "deleted": False}
+        started, release = asyncio.Event(), asyncio.Event()
+        deleted: list[str] = []
+
+        async def _fake_rundata(_secret: str) -> PlayitRundataDto:
+            if state["deleted"]:
+                return PlayitRundataDto("a", "s", "ready", [])
+            if state["created"]:
+                return PlayitRundataDto("a", "s", "ready", [created])
+            return PlayitRundataDto("a", "s", "ready", [])
+
+        async def _fake_create(**_kwargs: object) -> PlayitTunnelDto:
+            started.set()
+            await release.wait()
+            state["created"] = True
+            return created
+
+        async def _fake_delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            state["deleted"] = True
+            return True
+
+        handler = SetPanelExposureHandler(EventBus())
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=proc),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_fake_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=_fake_create),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_fake_delete),
+            ),
+        ):
+            await handler.handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
+            )
+            assert started.is_set() and not release.is_set()
+            dis = await handler.handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="DISABLED")
+            )
+            assert dis.data["desired_state"] == "DISABLED"
+            release.set()
+            for _ in range(200):
+                if deleted:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+
+        assert deleted == ["tun-panel-delayed"]
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.playit_tunnel_id is None
+        assert panel.public_address is None
+
+    async def test_panel_playit_rollback_error_after_disable_never_resurrects(
+        self,
+    ) -> None:
+        await _seed_claimed_agent()
+        proc = _mock_playit_subprocess()
+        created = PlayitTunnelDto(
+            id="tun-panel-rberr",
+            name="onx-panel-default",
+            display_address="rberr-panel.at.ply.gg:8000",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=8000,
+        )
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_attempted = asyncio.Event()
+
+        async def _fake_create(**_kwargs: object) -> PlayitTunnelDto:
+            started.set()
+            await release.wait()
+            return created
+
+        async def _failing_delete(_secret: str, _tunnel_id: str) -> bool:
+            delete_attempted.set()
+            raise RuntimeError("transient playit delete failure")
+
+        handler = SetPanelExposureHandler(EventBus())
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=proc),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "ready", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=_fake_create),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_failing_delete),
+            ),
+        ):
+            await handler.handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
+            )
+            assert started.is_set() and not release.is_set()
+            await handler.handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="DISABLED")
+            )
+            release.set()
+            await asyncio.wait_for(delete_attempted.wait(), timeout=2.0)
+            await asyncio.sleep(0.1)
+
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.status == ExposureStatus.DISABLED
+        assert panel.error_code is None
+
+    async def test_stop_all_cloudflared_stop_error_persists_teardown_pending(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.exposure.application.commands import (
+            StopAllExposuresCommand,
+            StopAllExposuresHandler,
+        )
+
+        async with UnitOfWork() as uow:
+            await SQLPanelExposureRepository(uow.session).save(
+                PanelExposure(
+                    id="default",
+                    method=PanelExposureMethod.CLOUDFLARE_TUNNEL,
+                    desired_state=DesiredState.ENABLED,
+                    status=ExposureStatus.ACTIVE,
+                    public_address="panel.example.com",
+                    cloudflare_tunnel_id="tun-stop-err",
+                    cloudflare_token_ciphertext=b"keep-cipher",
+                )
+            )
+            await uow.commit()
+
+        cf_sup = FakeCloudflaredSupervisor()
+        cf_sup._running = True
+        cf_sup.stop = AsyncMock(side_effect=RuntimeError("kill failed"))  # type: ignore[method-assign]
+        monkeypatch.setattr(exposure_commands, "get_cloudflared_supervisor", lambda: cf_sup)
+        monkeypatch.setattr(
+            exposure_commands, "_stop_playit_supervisor_if_idle", AsyncMock(return_value=True)
+        )
+
+        res = await StopAllExposuresHandler(EventBus()).handle(StopAllExposuresCommand())
+
+        assert res.data["panel_disabled"] is False
+        assert res.data["pending"] == [{"scope": "panel"}]
+        panel = await _load_panel()
+        assert panel.desired_state == DesiredState.DISABLED
+        assert panel.status == ExposureStatus.ERROR
+        assert panel.error_code == "EXPOSURE_TEARDOWN_PENDING"
+        assert panel.cloudflare_tunnel_id == "tun-stop-err"

@@ -106,8 +106,14 @@ def _stash_path(dst: str, backup_dir: str) -> str:
     return backup
 
 
-def _rollback_applied(applied: list[tuple[str, str | None]]) -> None:
-    """Restore every already-replaced item after a mid-restore failure."""
+def _rollback_applied(applied: list[tuple[str, str | None]]) -> bool:
+    """Restore every already-replaced item after a mid-restore failure.
+
+    Returns ``True`` only when every stashed original was moved back into place.
+    When ``False``, callers must preserve the temp backup directory instead of
+    silently deleting unrecovered originals.
+    """
+    all_restored = True
     for dst, backup in reversed(applied):
         try:
             if os.path.isdir(dst) and not os.path.islink(dst):
@@ -115,12 +121,15 @@ def _rollback_applied(applied: list[tuple[str, str | None]]) -> None:
             elif os.path.lexists(dst):
                 os.unlink(dst)
         except OSError:
+            all_restored = False
             logger.exception("Failed to remove partially restored path %s", dst)
         if backup is not None and os.path.lexists(backup):
             try:
                 os.replace(backup, dst)
             except OSError:
+                all_restored = False
                 logger.exception("Failed to restore original path %s", dst)
+    return all_restored
 
 
 async def _load_job_storage(backup_id: BackupJobId) -> tuple[str, int, str]:
@@ -293,6 +302,7 @@ def _perform_safe_restore_sync(
     staging_parent = os.path.dirname(os.path.abspath(server_dir))
     os.makedirs(staging_parent, exist_ok=True)
     temp_dir = tempfile.mkdtemp(prefix=f"{IDENTITY.temp_prefix_new}restore-", dir=staging_parent)
+    preserve_temp_dir = False
     try:
         archive_path = os.path.join(temp_dir, "backup.tar.gz")
         with open(archive_path, "wb") as handle:
@@ -351,20 +361,38 @@ def _perform_safe_restore_sync(
                 )
 
                 srv_name = Path(os.path.abspath(server_dir)).name
-                _prune_old_pre_restore_copies(Path(staging_parent), srv_name, keep_latest=0)
                 ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                 retained = os.path.join(
                     staging_parent,
                     f"{_PRE_RESTORE_PREFIX}{srv_name}-{ts}-{uuid.uuid4().hex[:6]}",
                 )
-                with contextlib.suppress(OSError):
+                try:
                     os.replace(backup_dir, retained)
+                except OSError:
+                    logger.warning(
+                        "Could not move legacy pre-restore backup %s to %s; keeping older copies",
+                        backup_dir,
+                        retained,
+                    )
+                else:
+                    _prune_old_pre_restore_copies(
+                        Path(staging_parent),
+                        srv_name,
+                        keep_latest=0,
+                        exclude=Path(retained),
+                    )
 
             return restored_items
         except OSError as exc:
             # Undo already-replaced items from temp_dir/prev so a mid-restore
             # ENOSPC never leaves the server half-restored.
-            _rollback_applied(applied)
+            if not _rollback_applied(applied):
+                preserve_temp_dir = True
+                logger.error(
+                    "Legacy restore rollback failed for %s; preserving original backup dir at %s",
+                    server_dir,
+                    temp_dir,
+                )
             if exc.errno == errno.ENOSPC:
                 raise InsufficientStorageError(
                     details={"path": server_dir, "reason": "restore ran out of space"}
@@ -377,7 +405,8 @@ def _perform_safe_restore_sync(
             ) from exc
         raise
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if not preserve_temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 async def perform_safe_restore(
@@ -537,16 +566,24 @@ async def consume_pending_restore(
         with contextlib.suppress(Exception):
             job = await repo.get_job(BackupJobId(backup_id))
 
+    clear_pending = False
     try:
         if job is not None:
             await dispatch_two_tier_restore(job, server_dir, base_world=base_world)
         else:
             await perform_safe_restore(BackupJobId(backup_id), server_dir, base_world=base_world)
+        clear_pending = True
+    except RestoreError:
+        # Terminal bad-backup error: clear the pending row so a permanently
+        # invalid archive cannot brick subsequent starts.
+        clear_pending = True
+        raise
     finally:
-        async with database.session_factory() as session:
-            repo = SQLBackupRepository(session)
-            await repo.delete_pending_restore(ServerId(server_id))
-            await session.commit()
+        if clear_pending:
+            async with database.session_factory() as session:
+                repo = SQLBackupRepository(session)
+                await repo.delete_pending_restore(ServerId(server_id))
+                await session.commit()
     return backup_id
 
 

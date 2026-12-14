@@ -1,3 +1,5 @@
+import type { EditSelection } from "@/server_manager/types/editPreview";
+
 export interface BackupResponse {
   backup_id: string;
   server_id: string;
@@ -33,6 +35,7 @@ export interface ConvertToAdvancedResponse {
 }
 
 export interface ConvertToSimpleRequest {
+  edit_selection: EditSelection;
   name: string;
   port?: number;
 }
@@ -60,6 +63,8 @@ export interface ScheduleResponse {
   params: Record<string, unknown>;
   enabled: boolean;
   last_run_at: string | null;
+  next_run_at?: string | null;
+  timezone?: string | null;
   created_at: string | null;
 }
 
@@ -124,6 +129,11 @@ export interface PluginSearchResultResponse {
   server_side: string | null;
   date_modified: string;
   color: number | null;
+}
+
+export interface MarketplaceFacets {
+  category?: string;
+  serverSide?: "required" | "optional";
 }
 
 export interface PluginSearchResultsResponse {
@@ -209,17 +219,49 @@ export interface LoginRequest {
   username: string;
   password: string;
   email?: string;
+  remember_me?: boolean;
+  device_label?: string | null;
 }
 
 export interface LoginResponse {
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
+  authenticated: boolean;
+  session_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  remember_me: boolean;
   expires_in: number;
+  idle_expires_at: string;
+  absolute_expires_at: string;
 }
 
-export interface RefreshTokenRequest {
-  refresh_token: string;
+export interface RefreshResponse {
+  authenticated: boolean;
+  session_id: string;
+  remember_me: boolean;
+  expires_in: number;
+  idle_expires_at: string;
+  absolute_expires_at: string;
+}
+
+export interface LogoutResponse {
+  authenticated: boolean;
+  logged_out: boolean;
+}
+
+export interface BrowserSession {
+  session_id: string;
+  current: boolean;
+  remember_me: boolean;
+  device_label: string | null;
+  created_at: string;
+  last_activity_at: string;
+  idle_expires_at: string;
+  absolute_expires_at: string;
+}
+
+export interface WSTicketResponse {
+  ticket: string;
 }
 
 export interface ApiKeyCreateRequest {
@@ -455,6 +497,7 @@ export interface SystemStatusResponse {
   password_configured?: boolean;
   auth_mode?: AuthMode;
   bootstrap_token_required?: boolean;
+  require_local_capability?: boolean;
 }
 
 export interface BootstrapRequest {
@@ -476,16 +519,31 @@ export interface ConfigureCredentialsRequest {
 export interface BootstrapResponse {
   success: boolean;
   message: string;
+  initialized: boolean;
   user_id: string;
-  username?: string;
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
+  username: string;
+  display_name: string;
+  access_mode: string;
+  password_configured: boolean;
+  requires_login: boolean;
+}
+
+export interface ConfigureCredentialsResponse {
+  success: boolean;
+  message: string;
+  initialized: boolean;
+  user_id: string;
+  username: string;
+  display_name: string;
+  password_configured: boolean;
+  requires_login: boolean;
+  revoked_sessions: number;
 }
 
 export interface CurrentUserResponse {
   user_id: string;
+  auth_type?: "cookie" | "local_zero_login" | "api_key";
+  session_id?: string;
   username?: string;
   email: string | null;
   display_name: string;
@@ -520,6 +578,7 @@ export interface CreateInviteResponse {
   invite_id: string;
   token: string;
   token_prefix: string;
+  invite_url: string | null;
   email: string | null;
   role?: CanonicalRole | string;
   global_role: string;
@@ -548,11 +607,12 @@ export interface AcceptInviteRequest {
 }
 
 export interface AcceptInviteResponse {
+  success: boolean;
+  message: string;
   user_id: string;
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
+  username: string;
+  display_name: string;
+  requires_login: boolean;
 }
 
 export interface InvitationItem {
@@ -583,6 +643,7 @@ export type DesiredStateType = "ENABLED" | "DISABLED";
 export type ExposureStatusType =
   | "DISABLED"
   | "STARTING"
+  | "PENDING_START"
   | "ACTIVE"
   | "STOPPING"
   | "STOPPED"
@@ -621,14 +682,24 @@ export interface PanelExposureUpdateRequest {
   external_port?: number | null;
 }
 
+export interface ConnectivityStatus {
+  online: boolean;
+  checked_at: string;
+  latency_ms: number | null;
+}
+
 export interface AgentStatusResponse {
   claimed: boolean;
   process_status: string;
   desired_agent_running: boolean;
   last_health_at: string | null;
   claim_active: boolean;
+  claim_code?: string | null;
+  claim_url?: string | null;
   claim_expires_at: string | null;
 }
+
+export type ClaimAction = "authorize" | "restart" | "force";
 
 export interface ClaimResponse {
   claim_code: string;
@@ -657,8 +728,21 @@ export interface TargetResponse {
   setup_instructions: string | null;
 }
 
+export type ReachabilityProbeState =
+  | "tunnel_starting"
+  | "pending_start"
+  | "server_offline"
+  | "not_configured"
+  | "unsupported_method"
+  | "reachable"
+  | "unreachable";
+
 export interface ReachabilityProbeResult {
-  reachable: boolean;
+  reachable: boolean | null;
+  observed_at?: string | null;
+  vantage?: "panel_host";
+  protocol?: "java_status_tcp";
+  resolved_ip?: string | null;
   target_address: string;
   latency_ms?: number | null;
   version_name?: string | null;
@@ -667,6 +751,10 @@ export interface ReachabilityProbeResult {
   players_max?: number | null;
   motd?: string | null;
   error?: string | null;
+  state?: ReachabilityProbeState | null;
+  probe_reason?: string | null;
+  summary?: string | null;
+  detail?: string | null;
 }
 
 export interface ServerExposureResponse {
@@ -683,6 +771,8 @@ export interface ServerExposureResponse {
   method: ExposureMethodType;
   desired_state: DesiredStateType;
   aggregate_status: ExposureStatusType;
+  pending_start?: boolean;
+  last_error?: string | null;
   error_code: string | null;
   error_message: string | null;
   cloudflare_tunnel_id: string | null;
@@ -697,6 +787,13 @@ export interface ServerExposureResponse {
   detected_wan_ip?: string | null;
   targets: TargetResponse[];
   reachability?: ReachabilityProbeResult | null;
+  game_security_warnings?: string[];
+  network_observation?: {
+    observed_at: string;
+    service_bind: "unknown";
+    docker_publish: "unknown" | "not_applicable" | "configured" | "observed";
+    bindings: { address: string | null; host_port: number; container_port: number; protocol: string }[];
+  } | null;
 }
 
 export interface ServerExposureUpdateRequest {

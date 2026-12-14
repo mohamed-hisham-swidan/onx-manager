@@ -1,4 +1,4 @@
-"""Per-record encrypted ``server_secrets`` vault (P3-3, H3).
+"""Per-record encrypted ``server_secrets`` vault.
 
 Every ``store_secret(server_id, key_name, value)`` call creates a fresh 256-bit
 DEK and a fresh 96-bit nonce. The DEK is wrapped by the active master KEK and

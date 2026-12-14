@@ -34,6 +34,28 @@ vi.mock("@/server_manager/hooks/useConversion", () => ({
   useConvertToSimple: vi.fn(() => ({ mutateAsync: mockConvertToSimple, isPending: false })),
 }));
 
+vi.mock("./versioning/EditPreviewReview", () => ({
+  useEditPreview: vi.fn(() => ({
+    preview: {
+      server_id: "srv-1",
+      operation: "to-advanced",
+      preview_id: "preview-1",
+      saved_sha: "abc123",
+      deployed_sha: null,
+      deployed_lock_sha256: null,
+      live_sha256: "0".repeat(64),
+      entries: [],
+    },
+    choices: {},
+    selection: { preview_id: "preview-1", choices: {} },
+    error: undefined,
+    reload: vi.fn(),
+    reset: vi.fn(),
+    choose: vi.fn(),
+  })),
+  EditPreviewReview: () => <div data-testid="edit-preview-review" />,
+}));
+
 const baseServer: ServerDetailResponse = {
   server_id: "srv-1",
   name: "Production SMP",
@@ -101,7 +123,8 @@ describe("ServerModeConversionCard", () => {
 
   it("renders Simple mode state without redundant View Server Backups button and enables conversion when stopped", () => {
     renderCard({ mode: "simple", status: "stopped" });
-    expect(screen.getByText("Mode: Simple")).toBeInTheDocument();
+    expect(screen.getByText("Simple")).toBeInTheDocument();
+    expect(screen.queryByText("Mode: Simple")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "View Server Backups" })).not.toBeInTheDocument();
     const btn = screen.getByRole("button", { name: /Convert to Advanced/ });
     expect(btn).not.toBeDisabled();
@@ -121,7 +144,10 @@ describe("ServerModeConversionCard", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Convert Server to Advanced Mode?")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Convert" }));
-    expect(mockConvertToAdvanced).toHaveBeenCalledWith("srv-1");
+    expect(mockConvertToAdvanced).toHaveBeenCalledWith({
+      serverId: "srv-1",
+      selection: { preview_id: "preview-1", choices: {} },
+    });
     expect(screen.getByText(/Conversion complete/i)).toBeInTheDocument();
     expect(screen.getByText("abc123")).toBeInTheDocument();
     expect(screen.getByText("bkp-1")).toBeInTheDocument();
@@ -130,7 +156,8 @@ describe("ServerModeConversionCard", () => {
 
   it("renders Advanced mode state with untouched source explanation", () => {
     renderCard({ mode: "advanced", status: "running" });
-    expect(screen.getByText("Mode: Advanced")).toBeInTheDocument();
+    expect(screen.getByText("Advanced")).toBeInTheDocument();
+    expect(screen.queryByText("Mode: Advanced")).not.toBeInTheDocument();
     expect(screen.getByText(/brand-new Simple server/i)).toBeInTheDocument();
     expect(screen.getByText(/NOT modified or deleted/i)).toBeInTheDocument();
     expect(screen.getByText(/Recommendation: Stop server before converting/i)).toBeInTheDocument();
@@ -149,7 +176,14 @@ describe("ServerModeConversionCard", () => {
     fireEvent.change(nameInput, { target: { value: "My Simple Server" } });
     fireEvent.change(portInput, { target: { value: "26566" } });
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Server" }));
-    expect(mockConvertToSimple).toHaveBeenCalledWith({ serverId: "srv-1", body: { name: "My Simple Server", port: 26566 } });
+    expect(mockConvertToSimple).toHaveBeenCalledWith({
+      serverId: "srv-1",
+      body: {
+        name: "My Simple Server",
+        port: 26566,
+        edit_selection: { preview_id: "preview-1", choices: {} },
+      },
+    });
     expect(screen.getByRole("button", { name: "Go to New Server Settings" })).toBeInTheDocument();
   });
 
@@ -189,7 +223,7 @@ describe("ServerModeConversionCard", () => {
     renderCard({ mode: "simple", status: "stopped" });
     await user.click(screen.getByRole("button", { name: /Convert to Advanced/ }));
     await user.click(screen.getByRole("button", { name: "Convert" }));
-    expect(screen.getByText(/Secret file detected in config folder/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Secret file detected in config folder/i).length).toBeGreaterThan(0);
   });
 
   it("maps CAS_UNSUPPORTED_PLATFORM to friendly copy", async () => {
@@ -198,7 +232,7 @@ describe("ServerModeConversionCard", () => {
     renderCard({ mode: "simple", status: "stopped" });
     await user.click(screen.getByRole("button", { name: /Convert to Advanced/ }));
     await user.click(screen.getByRole("button", { name: "Convert" }));
-    expect(screen.getByText(/Advanced mode requires a POSIX operating system/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Advanced mode requires a POSIX operating system/i).length).toBeGreaterThan(0);
   });
 
   it("maps CONFLICT to friendly copy", async () => {
@@ -207,6 +241,6 @@ describe("ServerModeConversionCard", () => {
     renderCard({ mode: "simple", status: "stopped" });
     await user.click(screen.getByRole("button", { name: /Convert to Advanced/ }));
     await user.click(screen.getByRole("button", { name: "Convert" }));
-    expect(screen.getByText(/Server must be stopped before converting to Advanced mode/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Server must be stopped before converting to Advanced mode/i).length).toBeGreaterThan(0);
   });
 });

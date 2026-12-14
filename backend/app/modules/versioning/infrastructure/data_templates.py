@@ -134,6 +134,8 @@ def _iter_class_e_files(source_root: Path) -> list[str]:
 
 
 def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
@@ -365,55 +367,66 @@ class DataTemplateService:
                     rcon, save_off_store, clock, source_commit_sha,
                 )
         else:
-            # stopped container path
-            # verify session.lock absent or not locked
-            session_lock = source_root / "world" / "session.lock"
-            if session_lock.exists():
-                # attempt flock check
-                import fcntl
-
-                try:
-                    fd = os.open(session_lock, os.O_RDONLY)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except (BlockingIOError, OSError):
-                        raise HotCloneRefusedError("Container session.lock is held") from None
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
-            shutil.rmtree(staging, ignore_errors=True)
-            staging.mkdir(parents=True, exist_ok=True)
-            files = _iter_class_e_files(source_root)
-            total_bytes = 0
-            for relpath in files:
-                size = _copy_file_plain(
-                    source_root,
-                    staging,
-                    relpath,
-                    self._lock_path(os.stat(staging).st_dev),
-                )
-                total_bytes += size
-            _verify_nlink(staging)
-            _write_marker(staging, len(files), total_bytes, source_commit_sha, template_id)
-            final_root.parent.mkdir(parents=True, exist_ok=True)
-            if final_root.exists():
-                shutil.rmtree(final_root, ignore_errors=True)
-            os.replace(staging, final_root)
-            _fsync_dir(final_root.parent)
+            active_session = self.db_session
+            file_count, total_bytes = await asyncio.to_thread(
+                self._copy_stopped_template,
+                source_root,
+                staging,
+                final_root,
+                template_id,
+                source_commit_sha,
+            )
             await _persist_template_async(
-                self.db_session,
+                active_session,
                 server_id,
                 template_id,
                 final_root,
-                len(files),
+                file_count,
                 total_bytes,
                 source_commit_sha,
                 source_branch_name,
                 "ready",
             )
         return final_root
+
+    def _copy_stopped_template(
+        self,
+        source_root: Path,
+        staging: Path,
+        final_root: Path,
+        template_id: str,
+        source_commit_sha: str | None,
+    ) -> tuple[int, int]:
+        session_lock = source_root / "world" / "session.lock"
+        if session_lock.exists():
+            import fcntl
+
+            try:
+                fd = os.open(session_lock, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    raise HotCloneRefusedError("Container session.lock is held") from None
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        files = _iter_class_e_files(source_root)
+        lock_path = self._lock_path(staging.stat().st_dev)
+        total_bytes = sum(
+            _copy_file_plain(source_root, staging, relpath, lock_path) for relpath in files
+        )
+        _verify_nlink(staging)
+        _write_marker(staging, len(files), total_bytes, source_commit_sha, template_id)
+        final_root.parent.mkdir(parents=True, exist_ok=True)
+        if final_root.exists():
+            shutil.rmtree(final_root, ignore_errors=True)
+        os.replace(staging, final_root)
+        _fsync_dir(final_root.parent)
+        return len(files), total_bytes
 
     async def _clone_running_reflink(
         self,

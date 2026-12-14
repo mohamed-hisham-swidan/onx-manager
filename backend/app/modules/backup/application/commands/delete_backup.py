@@ -66,15 +66,12 @@ class DeleteBackupHandler(CommandHandler[DeleteBackupCommand]):
                     },
                 )
 
-            if job.pinned:
-                if not command.force:
-                    raise BackupPinnedError(command.backup_id)
-                if await is_backup_actively_locked(
-                    uow.session, str(backup_id), str(job.server_id)
-                ):
-                    raise BackupPinnedError(
-                        command.backup_id, _ACTIVE_LOCK_DELETE_MESSAGE
-                    )
+            if await is_backup_actively_locked(
+                uow.session, str(backup_id), str(job.server_id)
+            ):
+                raise BackupPinnedError(command.backup_id, _ACTIVE_LOCK_DELETE_MESSAGE)
+            if job.pinned and not command.force:
+                raise BackupPinnedError(command.backup_id)
             storage_path = job.storage_path
 
         if storage_path:
@@ -113,15 +110,13 @@ class DeleteBackupHandler(CommandHandler[DeleteBackupCommand]):
         async with UnitOfWork(self._event_bus) as uow:
             repo: BackupRepository = SQLBackupRepository(uow.session)
             job = await repo.get_job(backup_id)
+            if await is_backup_actively_locked(
+                uow.session, str(backup_id), str(job.server_id)
+            ):
+                raise BackupPinnedError(command.backup_id, _ACTIVE_LOCK_DELETE_MESSAGE)
             if job.pinned:
                 if not command.force:
                     raise BackupPinnedError(command.backup_id)
-                if await is_backup_actively_locked(
-                    uow.session, str(backup_id), str(job.server_id)
-                ):
-                    raise BackupPinnedError(
-                        command.backup_id, _ACTIVE_LOCK_DELETE_MESSAGE
-                    )
                 await repo.set_pinned(backup_id, False)
             job.mark_deleted()
             await repo.delete_job(backup_id)

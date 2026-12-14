@@ -51,6 +51,7 @@ export const NewFolderModal: React.FC<NewFolderModalProps> = ({
       size="sm"
       closeOnBackdrop={!isPending}
       closeOnEscape={!isPending}
+      disableClose={isPending}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>

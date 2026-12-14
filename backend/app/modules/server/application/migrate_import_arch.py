@@ -50,6 +50,18 @@ async def _do_migration(repo: ServerRepository) -> int:
             root,
             new_data_dir,
         )
+        # Detach remote exposure routes before the server row disappears;
+        # failures never block startup (the orphan sweep retries remotely).
+        try:
+            from app.modules.exposure.application.commands import teardown_server_routes
+
+            await teardown_server_routes(str(server.id))
+        except Exception as exc:  # noqa: BLE001 - startup must not fail on teardown
+            logger.warning(
+                "Exposure teardown for old-arch server %s incomplete (continuing): %s",
+                server.id,
+                exc,
+            )
         await repo.delete(server.id)
         removed += 1
 

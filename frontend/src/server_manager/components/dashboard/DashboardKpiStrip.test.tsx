@@ -3,6 +3,29 @@ import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { DashboardKpiStrip } from "./DashboardKpiStrip";
 import type { HostTelemetryMetrics, ServerStatusCounts } from "@/server_manager/utils/telemetryAdapter";
+import type { HostResourceBudget } from "@/types";
+
+const GiB = 1024 * 1024 * 1024;
+
+const diskBudget: HostResourceBudget = {
+  total_ram_mb: 16384,
+  os_reserve_ram_mb: 0,
+  allocatable_ram_mb: 12288,
+  allocated_ram_mb: 4096,
+  available_ram_mb: 8192,
+  total_cpus: 8,
+  reserved_cpus: 0,
+  allocatable_cpus: 6,
+  allocated_cpus: 2,
+  available_cpus: 4,
+  profile: "local",
+  ram_reserve_override_mb: 0,
+  cpu_reserve_override: 0,
+  allocations: [],
+  disk_total_bytes: 100 * GiB,
+  disk_used_bytes: 60 * GiB,
+  disk_free_bytes: 40 * GiB,
+};
 
 const baseCounts: ServerStatusCounts = {
   onlineCount: 1,
@@ -67,30 +90,49 @@ describe("DashboardKpiStrip", () => {
     expect(within(fleet).getByText("4 / 20 players")).toBeInTheDocument();
     expect(within(fleet).getByText("2 health warn")).toBeInTheDocument();
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("Server CPU")).toBeInTheDocument();
+    expect(within(compute).getByText(/Host —/)).toBeInTheDocument();
     expect(within(compute).getByText("41.2%")).toBeInTheDocument();
+    expect(within(compute).getByText("Avg TPS")).toBeInTheDocument();
+    expect(within(compute).queryByText(/tickrate/i)).not.toBeInTheDocument();
     expect(within(compute).getByText("19.6 TPS")).toBeInTheDocument();
-    expect(within(compute).getByText("Server CPU (1 active)")).toBeInTheDocument();
-    expect(within(compute).getByRole("img", { name: "Server CPU trend sparkline" })).toBeInTheDocument();
+    const sparkline = within(compute).getByRole("img", { name: "Server CPU trend sparkline" });
+    expect(sparkline).toBeInTheDocument();
+    expect(sparkline.getAttribute("class")).toContain("text-accent-primary");
+    const linePath = sparkline.querySelectorAll("path")[1]?.getAttribute("d") ?? "";
+    const yCoords = [...linePath.matchAll(/[ML] [\d.]+ ([\d.]+)/g)].map((match) =>
+      Number(match[1]),
+    );
+    expect(new Set(yCoords).size).toBeGreaterThan(1);
+    expect(compute.innerHTML).not.toMatch(/\b(?:bg|text|border)-(?:gray|slate|zinc|red|green|blue|amber)-\d+/);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("4.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("/ 12.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("33% allocated")).toBeInTheDocument();
-    expect(within(mem).getByText("Live RSS: 2.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("8 GB free")).toBeInTheDocument();
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
+    expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(mem).getByText("Servers use 2.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByTitle("4.0 GB allocated / 12.0 GB budget")).toBeInTheDocument();
 
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(within(backups).getByText("2.0 GB")).toBeInTheDocument();
     expect(within(backups).getByText("3 saved")).toBeInTheDocument();
-    expect(within(backups).getByText("2 scheduled")).toBeInTheDocument();
+    expect(within(backups).getByRole("link", { name: "Backups" })).toHaveAttribute(
+      "href",
+      "/backups",
+    );
+    expect(within(backups).getByRole("link", { name: "2 scheduled" })).toHaveAttribute(
+      "href",
+      "/backups?tab=schedules",
+    );
     expect(within(backups).getByText("Last: 2h ago")).toBeInTheDocument();
     expect(
-      within(backups).getByRole("progressbar", { name: "Backup completion ratio" }),
-    ).toBeInTheDocument();
+      within(backups).queryByRole("progressbar", { name: "Backup completion ratio" }),
+    ).not.toBeInTheDocument();
+    expect(backups.querySelector('[class*="bg-status-success"]')).toBeNull();
+    expect(backups.querySelector('[class*="bg-status-danger"]')).toBeNull();
   });
 
-  it("replaces the 100% completion bar with an honest completed status when all backups are completed", () => {
+  it("renders clean backup data with no status bar when all backups are completed", () => {
     render(
       <MemoryRouter>
         <DashboardKpiStrip
@@ -108,10 +150,12 @@ describe("DashboardKpiStrip", () => {
 
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(within(backups).getByText("4 saved")).toBeInTheDocument();
-    expect(within(backups).getByText("All snapshots completed")).toBeInTheDocument();
+    expect(within(backups).queryByText("All snapshots completed")).not.toBeInTheDocument();
     expect(
       within(backups).queryByRole("progressbar", { name: "Backup completion ratio" }),
     ).not.toBeInTheDocument();
+    expect(backups.querySelector('[class*="bg-status-success"]')).toBeNull();
+    expect(backups.querySelector('[class*="bg-status-danger"]')).toBeNull();
   });
 
   it("folds pending upgrades into the fleet attention count", () => {
@@ -160,19 +204,18 @@ describe("DashboardKpiStrip", () => {
       </MemoryRouter>,
     );
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
-    expect(within(compute).getByText("23.4%")).toBeInTheDocument();
-    expect(within(compute).getByText("Host CPU · 0 servers active")).toBeInTheDocument();
-    expect(within(compute).getByText("Live")).toBeInTheDocument();
-    expect(within(compute).queryByText("Server CPU (0 active)")).not.toBeInTheDocument();
-    expect(within(compute).getByRole("img", { name: "Host CPU utilisation" })).toBeInTheDocument();
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("Server CPU")).toBeInTheDocument();
+    expect(within(compute).getByText(/Host 23\.4%/)).toBeInTheDocument();
+    expect(within(compute).getAllByText("Idle").length).toBeGreaterThan(0);
+    expect(within(compute).queryByRole("img", { name: "Server CPU trend sparkline" })).not.toBeInTheDocument();
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
     expect(within(mem).getByText("6.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("/ 16.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("38% used")).toBeInTheDocument();
-    expect(within(mem).getByText("12.0 GB allocatable")).toBeInTheDocument();
-    expect(within(mem).getByText("8 GB free")).toBeInTheDocument();
+    expect(within(mem).getByText(/16\.0 GB/)).toBeInTheDocument();
+    expect(within(mem).getByText("Servers use 2.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByTitle("4.0 GB allocated / 12.0 GB budget")).toBeInTheDocument();
   });
 
   it("degrades gracefully without host budget data and never renders NaN", () => {
@@ -203,15 +246,16 @@ describe("DashboardKpiStrip", () => {
       </MemoryRouter>,
     );
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
-    expect(within(compute).getByText("0.0%")).toBeInTheDocument();
-    expect(within(compute).getByText("Server CPU (0 active)")).toBeInTheDocument();
-    expect(within(compute).getByText("Standby")).toBeInTheDocument();
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("Server CPU")).toBeInTheDocument();
+    expect(within(compute).getByText(/Host —/)).toBeInTheDocument();
+    expect(within(compute).getAllByText("Idle").length).toBeGreaterThan(0);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("0.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("allocated")).toBeInTheDocument();
-    expect(within(mem).getByText("Budget loading")).toBeInTheDocument();
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
+    expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(mem).getByText("Servers use 0.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByTitle("0.0 GB allocated")).toBeInTheDocument();
     expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
   });
 
@@ -228,5 +272,83 @@ describe("DashboardKpiStrip", () => {
 
     expect(screen.getByText("Collecting...")).toBeInTheDocument();
     expect(screen.queryByRole("img", { name: "Server CPU trend sparkline" })).not.toBeInTheDocument();
+  });
+
+  it("bounds the fleet CPU headline and uses a responsive equal-height grid", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <DashboardKpiStrip
+          counts={{ ...baseCounts, onlineCount: 3, offlineCount: 0 }}
+          totalServers={3}
+          telemetry={{ ...baseTelemetry, cpuPercent: 240, cpuHistory: [80, 80] }}
+        />
+      </MemoryRouter>,
+    );
+
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("100.0%")).toBeInTheDocument();
+    expect(within(compute).queryByText("240.0%")).not.toBeInTheDocument();
+    expect(
+      within(compute).queryByRole("img", { name: "Server CPU trend sparkline" }),
+    ).not.toBeInTheDocument();
+
+    const grid = container.querySelector('[class*="lg:grid-cols-4"]');
+    expect(grid).not.toBeNull();
+    expect(grid?.className).toContain("sm:grid-cols-2");
+    expect(grid?.className).toContain("gap-px");
+    expect(grid?.className).not.toContain("@[1120px]");
+    expect(screen.getByRole("region", { name: "Fleet and Players" }).className).toContain("min-w-0");
+    expect(container.innerHTML).not.toContain("transition-all");
+    expect(screen.queryByRole("region", { name: "Host Storage" })).not.toBeInTheDocument();
+  });
+
+  it("shows Host Storage on the KPI strip when disk capacity is valid", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <DashboardKpiStrip
+          hostBudget={diskBudget}
+          counts={baseCounts}
+          totalServers={3}
+          telemetry={baseTelemetry}
+        />
+      </MemoryRouter>,
+    );
+
+    const storage = screen.getByRole("region", { name: "Host Storage" });
+    expect(within(storage).getByText("40.0 GB")).toBeInTheDocument();
+    expect(within(storage).getByText(/free/)).toBeInTheDocument();
+    expect(within(storage).getByText(/100\.0 GB total/)).toBeInTheDocument();
+    expect(container.querySelector('[class*="lg:grid-cols-[1.25fr"]')).not.toBeNull();
+    expect(storage.innerHTML).not.toMatch(/\b(?:bg|text|border)-(?:gray|slate|zinc|red|green|blue|amber)-\d+/);
+  });
+
+  it("derives disk used from total minus free and omits storage for invalid capacity", () => {
+    render(
+      <MemoryRouter>
+        <DashboardKpiStrip
+          hostBudget={{ ...diskBudget, disk_used_bytes: null, disk_free_bytes: 40 * GiB }}
+          counts={baseCounts}
+          totalServers={3}
+          telemetry={baseTelemetry}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("region", { name: "Host Storage" })).toBeInTheDocument();
+    expect(screen.getByText("40.0 GB")).toBeInTheDocument();
+  });
+
+  it("omits Host Storage when used exceeds total instead of rendering NaN", () => {
+    render(
+      <MemoryRouter>
+        <DashboardKpiStrip
+          hostBudget={{ ...diskBudget, disk_used_bytes: 120 * GiB }}
+          counts={baseCounts}
+          totalServers={3}
+          telemetry={baseTelemetry}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("region", { name: "Host Storage" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
   });
 });

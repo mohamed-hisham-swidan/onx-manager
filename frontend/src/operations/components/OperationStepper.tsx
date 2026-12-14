@@ -1,4 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
+import { isOperationTerminalStatus } from "../types";
+import { TransferProgressBar } from "./TransferProgressBar";
 import type {
   OperationArtifactProgress,
   OperationHealthCheckItem,
@@ -12,14 +14,8 @@ export interface OperationStepperProps {
   currentStepId?: string | null;
   nowMs?: number;
   operationStatus?: OperationStatus;
+  serverMode?: string | null;
 }
-
-const TERMINAL_OP_STATUSES = new Set<OperationStatus>([
-  "COMPLETED",
-  "FAILED",
-  "CANCELLED",
-  "TIMED_OUT",
-]);
 
 function formatStepName(stepId: string): string {
   return stepId
@@ -28,8 +24,71 @@ function formatStepName(stepId: string): string {
     .join(" ");
 }
 
+function resolveStepLabel(step: OperationStep, serverMode?: string | null): string {
+  if (step.step_id === "HEALTH_GATE") {
+    return "Boot Check";
+  }
+  if (step.step_id === "APPLY_AND_COMMIT") {
+    if (serverMode === "simple") return "Apply Files";
+    if (serverMode === "advanced") return "Apply & Commit";
+    if (step.message_key === "Apply Files" || step.message_key === "Apply & Commit") {
+      return step.message_key;
+    }
+    return "Apply & Commit";
+  }
+  return formatStepName(step.step_id);
+}
+
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "";
+  if (bps >= 1024 * 1024) {
+    return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  if (bps >= 1024) {
+    return `${(bps / 1024).toFixed(0)} KB/s`;
+  }
+  return `${Math.round(bps)} B/s`;
+}
+
+function clampProgressPct(progress: number | null | undefined): number {
+  const raw = typeof progress === "number" && Number.isFinite(progress) ? progress : 0;
+  const clamped = Math.min(1, Math.max(0, raw));
+  return Math.round(clamped * 100);
+}
+
+interface TransferSummaryData {
+  completedFiles?: number;
+  totalFiles?: number;
+  bytesDone?: number;
+  bytesTotal?: number;
+  speedBps?: number;
+  currentFile?: string;
+}
+
+function extractTransferSummary(context: Record<string, unknown> | undefined): TransferSummaryData | null {
+  if (!context) return null;
+  const completedFiles = typeof context.completed_files === "number" ? context.completed_files : undefined;
+  const totalFiles = typeof context.total_files === "number" ? context.total_files : undefined;
+  const bytesDone = typeof context.bytes_done === "number" ? context.bytes_done : undefined;
+  const bytesTotal = typeof context.bytes_total === "number" ? context.bytes_total : undefined;
+  const speedBps = typeof context.speed_bps === "number" ? context.speed_bps : undefined;
+  const currentFile = typeof context.current_file === "string" && context.current_file.trim()
+    ? context.current_file.trim()
+    : undefined;
+
+  if (
+    totalFiles === undefined &&
+    bytesTotal === undefined &&
+    currentFile === undefined
+  ) {
+    return null;
+  }
+
+  return { completedFiles, totalFiles, bytesDone, bytesTotal, speedBps, currentFile };
 }
 
 function getStepIcon(status: StepStatus) {
@@ -286,14 +345,31 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
   currentStepId,
   nowMs,
   operationStatus,
+  serverMode,
 }) => {
+  const parentTerminal = isOperationTerminalStatus(operationStatus);
+
+  const hasActiveStep = Boolean(
+    !parentTerminal &&
+      steps?.some((s) => s.status === "IN_PROGRESS" && Boolean(s.started_at)),
+  );
+  const [internalNowMs, setInternalNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (nowMs !== undefined || !hasActiveStep) return;
+    const timer = window.setInterval(() => {
+      setInternalNowMs(Date.now());
+    }, 250);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [nowMs, hasActiveStep]);
+
   if (!steps || steps.length === 0) {
     return <div className="text-sm text-text-muted">No steps defined.</div>;
   }
 
-  const parentTerminal = operationStatus
-    ? TERMINAL_OP_STATUSES.has(operationStatus)
-    : false;
+  const effectiveNowMs = nowMs !== undefined ? nowMs : internalNowMs;
 
   return (
     <div className="space-y-4">
@@ -318,14 +394,23 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
           !parentTerminal &&
           effectiveStatus === "IN_PROGRESS" &&
           step.started_at &&
-          nowMs !== undefined
+          effectiveNowMs !== undefined
         ) {
           const startedMs = Date.parse(step.started_at);
           if (!Number.isNaN(startedMs)) {
-            effectiveElapsedMs = Math.max(effectiveElapsedMs, nowMs - startedMs);
+            effectiveElapsedMs = Math.max(effectiveElapsedMs, effectiveNowMs - startedMs);
           }
         }
         const elapsedSec = (effectiveElapsedMs / 1000).toFixed(1);
+        const progressPct = clampProgressPct(step.progress);
+        const transfer = extractTransferSummary(step.context);
+        const isModDownload = step.step_id === "DOWNLOAD_MODS";
+        const hasByteTotal = (transfer?.bytesTotal ?? 0) > 0;
+        const showSlowWarning = Boolean(
+          !parentTerminal &&
+            effectiveStatus === "IN_PROGRESS" &&
+            step.context?.slow_warning === true,
+        );
 
         return (
           <div
@@ -342,29 +427,78 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between text-sm">
                 <span className="font-medium text-text-primary">
-                  {formatStepName(step.step_id)}
+                  {resolveStepLabel(step, serverMode)}
                 </span>
                 <span className="text-xs text-text-muted font-mono">
-                  {effectiveStatus === "COMPLETED" ||
-                  effectiveStatus === "IN_PROGRESS" ||
-                  (effectiveStatus === "FAILED" && effectiveElapsedMs > 0)
-                    ? `${elapsedSec}s`
-                    : effectiveStatus}
+                  {effectiveStatus === "SKIPPED" ? (
+                    <span
+                      data-testid={`step-skipped-badge-${step.step_id}`}
+                      className="inline-flex items-center rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 font-sans text-[10px] font-medium text-text-muted"
+                    >
+                      Skipped
+                    </span>
+                  ) : effectiveStatus === "COMPLETED" ||
+                    effectiveStatus === "IN_PROGRESS" ||
+                    (effectiveStatus === "FAILED" && effectiveElapsedMs > 0) ? (
+                    effectiveStatus === "IN_PROGRESS" && isModDownload && hasByteTotal ? null : `${elapsedSec}s`
+                  ) : (
+                    effectiveStatus
+                  )}
                 </span>
               </div>
 
-              {effectiveStatus === "IN_PROGRESS" && step.progress !== null && (
-                <div
-                  role="progressbar"
-                  aria-valuenow={Math.round((step.progress ?? 0) * 100)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  className="mt-2 w-full bg-surface-muted rounded-full h-1.5 overflow-hidden"
-                >
-                  <div
-                    className="bg-accent-primary h-1.5 rounded-full transition-all duration-300"
-                    style={{ width: `${Math.round((step.progress ?? 0) * 100)}%` }}
+              {effectiveStatus === "IN_PROGRESS" && (isModDownload || step.progress !== null) && (
+                <div className="mt-2">
+                  <TransferProgressBar
+                    label={resolveStepLabel(step, serverMode)}
+                    progress={isModDownload && !hasByteTotal ? null : step.progress}
                   />
+                </div>
+              )}
+
+              {transfer && (
+                <div
+                  data-testid={`step-transfer-summary-${step.step_id}`}
+                  className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md border border-border-subtle bg-surface-muted px-2.5 py-1.5 text-[11px] text-text-secondary"
+                >
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
+                    {isModDownload && effectiveStatus === "IN_PROGRESS" && hasByteTotal && (
+                      <span>{progressPct}%</span>
+                    )}
+                    {transfer.totalFiles !== undefined && (
+                      <span>
+                        {transfer.completedFiles ?? 0} / {transfer.totalFiles} files
+                      </span>
+                    )}
+                    {transfer.bytesTotal !== undefined && transfer.bytesTotal > 0 && (
+                      <span>
+                        {formatMb(transfer.bytesDone ?? 0)} / {formatMb(transfer.bytesTotal)}
+                      </span>
+                    )}
+                    {!hasByteTotal && (transfer.bytesDone ?? 0) > 0 && (
+                      <span>{formatMb(transfer.bytesDone ?? 0)}</span>
+                    )}
+                    {transfer.speedBps !== undefined && transfer.speedBps > 0 && (
+                      <span className="text-text-muted">{formatSpeed(transfer.speedBps)}</span>
+                    )}
+                  </div>
+                  {transfer.currentFile && (
+                    <span
+                      className="font-mono text-[10px] text-text-muted truncate max-w-full"
+                      title={transfer.currentFile}
+                    >
+                      {transfer.currentFile}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {showSlowWarning && (
+                <div
+                  data-testid={`step-slow-warning-${step.step_id}`}
+                  className="mt-2 rounded-md border border-status-warning-border bg-status-warning-bg px-2.5 py-1.5 text-[11px] text-status-warning"
+                >
+                  Taking longer than usual — still working.
                 </div>
               )}
 

@@ -6,21 +6,9 @@ export interface ConsoleCommandBarProps {
   isRunning: boolean;
   canConsole: boolean;
   commandHistory: string[];
+  readOnly?: boolean;
+  readOnlyMessage?: string;
 }
-
-interface QuickCommandChip {
-  label: string;
-  command: string;
-  prefillOnly?: boolean;
-}
-
-const QUICK_COMMANDS: QuickCommandChip[] = [
-  { label: "list", command: "list" },
-  { label: "tps", command: "tps" },
-  { label: "save-all", command: "save-all" },
-  { label: "whitelist list", command: "whitelist list" },
-  { label: "say", command: "say ", prefillOnly: true },
-];
 
 export function ConsoleCommandBar({
   onSend,
@@ -28,19 +16,22 @@ export function ConsoleCommandBar({
   isRunning,
   canConsole,
   commandHistory,
+  readOnly = false,
+  readOnlyMessage,
 }: ConsoleCommandBarProps) {
   const [input, setInput] = useState("");
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const draftRef = useRef("");
-  const inputRef = useRef<HTMLInputElement>(null);
 
-  const isDisabled = !canConsole || !isRunning;
+  const isDisabled = readOnly || !canConsole || !isRunning;
 
-  const placeholder = !canConsole
-    ? "Console commands require console permission..."
-    : !isRunning
-      ? "Server is offline — start the server to send commands..."
-      : "Enter a command... (↑/↓ for history)";
+  const placeholder = readOnly
+    ? (readOnlyMessage ?? "Read-only console — commands are disabled.")
+    : !canConsole
+      ? "Console commands require console permission..."
+      : !isRunning
+        ? "Server is offline — start the server to send commands..."
+        : "Enter a command... (↑/↓ for history)";
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,40 +66,10 @@ export function ConsoleCommandBar({
     }
   };
 
-  const handleChipClick = (chip: QuickCommandChip) => {
-    if (isDisabled || isSending) return;
-    if (chip.prefillOnly) {
-      setInput(chip.command);
-      setHistoryIndex(-1);
-      inputRef.current?.focus();
-      return;
-    }
-    onSend(chip.command);
-  };
-
   return (
-    <div className="space-y-2">
-      {/* Quick Admin Command Chips */}
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <span className="text-[11px] font-medium text-text-muted mr-0.5">Quick:</span>
-        {QUICK_COMMANDS.map((chip) => (
-          <button
-            key={chip.label}
-            type="button"
-            data-testid={`quick-cmd-${chip.label.replace(/\s+/g, "-")}`}
-            disabled={isDisabled || isSending}
-            onClick={() => handleChipClick(chip)}
-            className="px-2 py-0.5 rounded-md border border-border-subtle bg-surface-muted text-text-secondary hover:text-text-primary hover:bg-surface-hover font-mono text-[11px] transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            /{chip.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Command Input Form */}
+    <div>
       <form onSubmit={handleSubmit} className="flex gap-2">
         <input
-          ref={inputRef}
           data-testid="console-command-input"
           value={input}
           disabled={isDisabled}

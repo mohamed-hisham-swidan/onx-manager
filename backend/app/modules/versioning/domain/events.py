@@ -35,33 +35,6 @@ class MergeCommitCreatedEvent(DomainEvent):
     branch_name: str
 
 
-class TestRunStartedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    bot_count: int
-    duration_minutes: int
-
-
-class TestRunCompletedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    passed: bool
-    failure_reason: str | None = None
-
-
-class TestRunFailedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    failure_code: str | None = None
-    blamed_mod: str | None = None
-
-
 class BranchRuntimeStartedEvent(DomainEvent):
     server_id: str
     branch_name: str
@@ -94,7 +67,7 @@ class DataTemplateSavedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# DEPRECATED (P3-1): retained for historical event-log deserialization only; never emitted
+# DEPRECATED: retained for historical event-log deserialization only; never emitted
 class CommitPromotedEvent(DomainEvent):
     server_id: str
     commit_id: str
@@ -104,7 +77,7 @@ class CommitPromotedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# --- P5 GitHub sync events (never carry raw secrets or HMAC digests) ---
+# --- GitHub sync events (never carry raw secrets or HMAC digests) ---
 
 
 class GitHubConnectedEvent(DomainEvent):
@@ -169,7 +142,18 @@ class GitHubWebhookReceivedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# --- P5.5 Modpack & 1-Click Safe Upgrade events ---
+# --- Modpack & 1-Click Safe Upgrade events ---
+
+
+class ModpackArchiveProgressEvent(DomainEvent):
+    server_id: str
+    inspection_id: str
+    bytes_done: int
+    bytes_total: int | None
+    speed_bps: float
+    status: str = "downloading"
+    retry_attempt: int = 0
+    max_retries: int = 3
 
 
 class ModpackInstalledEvent(DomainEvent):

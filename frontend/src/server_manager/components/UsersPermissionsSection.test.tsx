@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { UsersPermissionsSection } from "./UsersPermissionsSection";
+import { useAuthStore } from "@/stores/authStore";
 
 const mockListUsers = vi.fn();
 const mockGetMe = vi.fn();
@@ -115,7 +117,17 @@ function renderSection(initialSubTab?: "users" | "invitations") {
   });
   return render(
     <QueryClientProvider client={qc}>
-      <UsersPermissionsSection initialSubTab={initialSubTab} />
+      <MemoryRouter initialEntries={["/settings"]}>
+        <Routes>
+          <Route
+            path="/settings"
+            element={<UsersPermissionsSection initialSubTab={initialSubTab} />}
+          />
+          <Route path="/settings/users/new" element={<div>Add User Page</div>} />
+          <Route path="/settings/users/invite" element={<div>Create Invitation Page</div>} />
+          <Route path="/settings/users/:userId/edit" element={<div>Edit User Page</div>} />
+        </Routes>
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -123,6 +135,7 @@ function renderSection(initialSubTab?: "users" | "invitations") {
 describe("UsersPermissionsSection (RBAC v2)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuthStore.setState({ authStatus: "authenticated", isAuthenticated: true, user: null });
     mockListUsers.mockResolvedValue(SAMPLE_USERS);
     mockListServers.mockResolvedValue(SAMPLE_SERVERS);
     mockListInvites.mockResolvedValue([]);
@@ -163,85 +176,32 @@ describe("UsersPermissionsSection (RBAC v2)", () => {
     const sadminRow = screen.getByText("Server Operator").closest("tr")!;
     expect(within(sadminRow).getByRole("button", { name: /Edit Access/i })).not.toBeDisabled();
 
-    // Open Add User modal: Admin should NOT see Owner radio card
+    // Add User navigates to the dedicated page (role choices are covered there)
     fireEvent.click(screen.getByRole("button", { name: /Add User/i }));
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByRole("radio", { name: /Viewer/i })).toBeInTheDocument();
-    expect(within(dialog).getByRole("radio", { name: /Server Admin/i })).toBeInTheDocument();
-    expect(within(dialog).getByRole("radio", { name: /Administrator/i })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("radio", { name: /^Owner/i })).not.toBeInTheDocument();
+    expect(await screen.findByText("Add User Page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("allows Owner to create a Server Admin with multi-server scope and denied capabilities", async () => {
+  it("navigates from Add User to the dedicated page without opening a modal", async () => {
     renderSection();
     await waitFor(() => expect(screen.getByText("Server Operator")).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: /Add User/i }));
-    const dialog = screen.getByRole("dialog");
 
-    // Owner sees all 4 roles including Owner
-    expect(within(dialog).getByRole("radio", { name: /^Owner/i })).toBeInTheDocument();
-
-    fireEvent.change(within(dialog).getByLabelText(/Username \*/i), {
-      target: { value: "alex" },
-    });
-    fireEvent.change(within(dialog).getByLabelText(/Display Name/i), {
-      target: { value: "Alex Op" },
-    });
-    fireEvent.change(within(dialog).getByLabelText(/Email/i), {
-      target: { value: "alex@example.com" },
-    });
-    fireEvent.change(within(dialog).getByLabelText(/Temporary Password/i), {
-      target: { value: "strong-pass-123" },
-    });
-
-    fireEvent.click(within(dialog).getByRole("radio", { name: /Server Admin/i }));
-    fireEvent.click(within(dialog).getByLabelText(/Survival SMP/i));
-    fireEvent.click(within(dialog).getByLabelText(/Creative Plot/i));
-    fireEvent.click(within(dialog).getByLabelText(/Power Control/i));
-
-    fireEvent.click(within(dialog).getByRole("button", { name: /Create User/i }));
-
-    await waitFor(() => expect(mockAdminCreateUser).toHaveBeenCalledTimes(1));
-    expect(mockAdminCreateUser).toHaveBeenCalledWith({
-      username: "alex",
-      display_name: "Alex Op",
-      email: "alex@example.com",
-      password: "strong-pass-123",
-      role: "server_admin",
-      all_servers_access: false,
-      server_ids: ["srv-1", "srv-2"],
-      denied_permissions: ["power"],
-      is_active: true,
-    });
+    expect(await screen.findByText("Add User Page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("opens Edit Access modal pre-populated and calls PUT /users/{id}/access on save", async () => {
+  it("navigates from Edit Access to the dedicated edit page", async () => {
     renderSection();
     await waitFor(() => expect(screen.getByText("Read Only Viewer")).toBeInTheDocument());
 
     const viewerRow = screen.getByText("Read Only Viewer").closest("tr")!;
     fireEvent.click(within(viewerRow).getByRole("button", { name: /Edit Access/i }));
 
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText(/Edit Access: Read Only Viewer/i)).toBeInTheDocument();
-
-    // Promote viewer -> server_admin with all_servers_access enabled and clear files denial
-    fireEvent.click(within(dialog).getByRole("radio", { name: /Server Admin/i }));
-    fireEvent.click(
-      within(dialog).getByLabelText(/Grant access to all servers \(current & future\)/i),
-    );
-
-    fireEvent.click(within(dialog).getByRole("button", { name: /Save Permissions/i }));
-
-    await waitFor(() => expect(mockUpdateUserAccess).toHaveBeenCalledTimes(1));
-    expect(mockUpdateUserAccess).toHaveBeenCalledWith("u-viewer", {
-      role: "server_admin",
-      all_servers_access: true,
-      server_ids: [],
-      denied_permissions: ["files"],
-      is_active: true,
-    });
+    expect(await screen.findByText("Edit User Page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockUpdateUserAccess).not.toHaveBeenCalled();
   });
 
   it("supports Disable user, Delete confirmation dialog, and Invitations sub-tab switch", async () => {
@@ -276,38 +236,14 @@ describe("UsersPermissionsSection (RBAC v2)", () => {
     expect(mockListUsers).not.toHaveBeenCalled();
   });
 
-  it("pins Add User modal header/footer outside scrollable body and shows read-only Viewer capability copy", async () => {
+  it("navigates to the full Add User page instead of opening a modal", async () => {
     renderSection();
     await waitFor(() => expect(screen.getByText("Server Operator")).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: /Add User/i }));
-    const dialog = screen.getByRole("dialog");
-    const body = within(dialog).getByTestId("modal-body");
-    const footer = within(dialog).getByTestId("modal-footer");
 
-    expect(dialog).toHaveClass("max-h-[calc(100dvh-2rem)]", "flex-col", "overflow-hidden");
-    expect(body).toHaveClass("overflow-y-auto", "flex-1", "min-h-0");
-    expect(footer).toContainElement(within(dialog).getByRole("button", { name: /Cancel/i }));
-    expect(footer).toContainElement(within(dialog).getByRole("button", { name: /Create User/i }));
-    expect(body).not.toContainElement(within(dialog).getByRole("button", { name: /Create User/i }));
-
-    // Defaults to Viewer: capability descriptions must be strictly read-only
-    expect(
-      within(dialog).getByText("Read live and historical console output (commands disabled)"),
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByText("View server logs and crash reports (read-only)"),
-    ).toBeInTheDocument();
-    expect(within(dialog).queryByText(/send server commands/i)).not.toBeInTheDocument();
-    expect(within(dialog).queryByText(/edit, upload files/i)).not.toBeInTheDocument();
-
-    // Switching to Server Admin restores writable capability descriptions
-    fireEvent.click(within(dialog).getByRole("radio", { name: /Server Admin/i }));
-    expect(
-      within(dialog).getByText("Stream console logs and send server commands"),
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByText("Browse, edit, upload files and read server logs"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Add User Page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockAdminCreateUser).not.toHaveBeenCalled();
   });
 });

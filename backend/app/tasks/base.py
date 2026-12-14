@@ -12,6 +12,7 @@ class TaskStatus(IntEnum):
     SUCCESS = 2
     FAILED = 3
     CANCELLED = 4
+    RECOVERY_REQUIRED = 5
 
 
 @dataclass

@@ -22,4 +22,4 @@ Instead, report them privately using [GitHub Private Vulnerability Reporting](ht
 
 ## Security Architecture Reference
 
-For details on ONX Manager's authentication (RS256 JWT, Argon2id, SHA-256 API keys), authorization (global permissions and server-scoped RBAC via `contracts/permissions.yaml`), path-traversal sandboxing (`allowlist.py`), AES-256-GCM vaults, container hardening, and Docker-outside-of-Docker (DooD) considerations, see [Security Architecture](../docs/architecture/SECURITY.md) and the [Deployment Guide](../docs/DEPLOYMENT.md).
+See the [Security Architecture](../docs/architecture/SECURITY.md) for browser sessions, CSRF, scoped `onx_` keys and WebSocket tickets. The [route inventory](../contracts/README.md) checks route/dependency shape, not authorization. Configure [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress) before using remote credentials and review the [DooD socket warning](../docs/DEPLOYMENT.md#option-2-docker-compose-with-dood).

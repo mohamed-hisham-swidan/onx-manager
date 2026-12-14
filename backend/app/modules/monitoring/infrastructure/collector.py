@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,6 +63,7 @@ class ContainerStats:
     net_tx_mb: float = 0.0
     block_read_mb: float = 0.0
     block_write_mb: float = 0.0
+    ram_limit_mb: float = 0.0
 
 
 def _parse_size_str_to_mb(val: str) -> float:
@@ -114,7 +116,7 @@ def parse_docker_stats_output(output: str) -> dict[str, ContainerStats]:
         cpu_percent = min(100.0, max(0.0, raw_cpu / core_count))
 
         mem_str = str(data.get("MemUsage", "0B"))
-        used_mem_part = mem_str.split("/")[0].strip() if "/" in mem_str else mem_str
+        used_mem_part, _, limit = mem_str.partition("/")
         ram_used_mb = _parse_size_str_to_mb(used_mem_part)
 
         net_str = str(data.get("NetIO", "0B / 0B"))
@@ -131,6 +133,7 @@ def parse_docker_stats_output(output: str) -> dict[str, ContainerStats]:
             name=name,
             cpu_percent=cpu_percent,
             ram_used_mb=ram_used_mb,
+            ram_limit_mb=_parse_size_str_to_mb(limit),
             net_rx_mb=net_rx_mb,
             net_tx_mb=net_tx_mb,
             block_read_mb=block_read_mb,
@@ -375,6 +378,8 @@ class MetricsCollector:
         self._rcon_clients: dict[str, PersistentRCONClient] = {}
         self._docker_stats_cache: dict[str, ContainerStats] = {}
         self._last_valid_container_stats: dict[str, tuple[float, ContainerStats]] = {}
+        self._branch_points: dict[tuple[str, str], deque[MetricPoint]] = {}
+        self._branch_boots: dict[tuple[str, str], tuple[str, datetime]] = {}
 
     async def close(self) -> None:
         for client in self._rcon_clients.values():
@@ -389,6 +394,10 @@ class MetricsCollector:
         """Evict a deleted/removed server from in-memory polling and cached clients."""
         self._known_servers = [sid for sid in self._known_servers if sid != server_id]
         self._docker_stats_cache.pop(f"onx-{server_id}", None)
+        for key in list(self._branch_points):
+            if key[0] == server_id:
+                self._branch_points.pop(key)
+                self._branch_boots.pop(key, None)
         self._last_valid_container_stats.pop(server_id, None)
         client = self._rcon_clients.pop(server_id, None)
         if client is not None:
@@ -581,9 +590,14 @@ class MetricsCollector:
             elif server_status in ("stopped", "crashed"):
                 self._last_valid_container_stats.pop(server_id, None)
 
+            # Skip RCON/TPS/player gameplay queries while a server is still booting
+            # (status == "starting") so container CPU/RAM metrics stream without
+            # spamming RCON or reporting bogus gameplay stats before readiness.
+            is_gameplay_ready = server_status is None or server_status == "running"
+
             rcon_port = 25575
             rcon_password = ""
-            if props_path:
+            if is_gameplay_ready and props_path:
                 props = _read_server_properties(props_path)
                 if props.get("enable-rcon", "").lower() in ("true", "yes", "1"):
                     try:
@@ -593,7 +607,8 @@ class MetricsCollector:
                     rcon_password = props.get("rcon.password", "")
 
             if (
-                rcon_password
+                is_gameplay_ready
+                and rcon_password
                 and server is not None
                 and getattr(server.runtime, "provider", None) == "docker"
                 and isinstance(container_name, str)
@@ -616,7 +631,7 @@ class MetricsCollector:
                         if ep is not None:
                             rcon_host, rcon_port, rcon_password = ep
 
-            if rcon_password:
+            if is_gameplay_ready and rcon_password:
                 client = self._rcon_clients.get(server_id)
                 if (
                     client is None
@@ -699,13 +714,60 @@ class MetricsCollector:
 
         return metric
 
-    async def collect_all(self, test_ids: list[str] | None = None) -> dict[str, ServerMetrics]:
-        if not self._known_servers and not test_ids:
+    def branch_metrics(self, server_id: str, branch: str, limit: int) -> list[MetricPoint]:
+        from itertools import islice
+
+        points = self._branch_points.get((server_id, branch))
+        return list(islice(reversed(points), limit)) if points else []
+
+    async def _collect_branch(self, runtime: Any) -> None:
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            build_branch_container_name,
+            read_branch_rcon_password,
+        )
+
+        key = (runtime.server_id, runtime.branch_name)
+        name = build_branch_container_name(*key, runtime.id)
+        stats = self._docker_stats_cache.get(name)
+        if not stats:
+            return
+        point = MetricPoint(
+            ram_used_mb=min(stats.ram_used_mb, stats.ram_limit_mb or stats.ram_used_mb),
+            cpu_percent=stats.cpu_percent,
+        )
+        port = (runtime.port_set_json or {}).get("rcon_port")
+        if runtime.status == "running" and port:
+            password = await asyncio.to_thread(read_branch_rcon_password, runtime)
+            if password:
+                client = PersistentRCONClient("127.0.0.1", int(port), password)
+                try:
+                    async with asyncio.timeout(self._per_server_timeout):
+                        point.tps, point.players = await _collect_rcon_metrics(client)
+                except TimeoutError:
+                    logger.debug("Branch RCON metrics timed out for %s", name)
+                finally:
+                    await client.close()
+        if key in self._branch_points:
+            self._branch_points[key].append(point)
+
+    async def collect_all(
+        self, test_ids: list[str] | None = None, *, branches: list[Any] | None = None
+    ) -> dict[str, ServerMetrics]:
+        boots = {(rt.server_id, rt.branch_name): (rt.id, rt.started_at) for rt in branches or ()}
+        for key in self._branch_points.keys() - boots.keys():
+            del self._branch_points[key]
+        for key, boot in boots.items():
+            if self._branch_boots.get(key) != boot:
+                self._branch_points[key] = deque(maxlen=120)
+        self._branch_boots = boots
+        if not self._known_servers and not test_ids and not branches:
             self._docker_stats_cache = {}
             return {}
 
         # Batch refresh docker stats for all containers in one command
         self._docker_stats_cache = await self.fetch_docker_stats()
+        if branches:
+            await asyncio.gather(*(self._collect_branch(rt) for rt in branches))
 
         results: dict[str, ServerMetrics] = {}
         if self._known_servers:

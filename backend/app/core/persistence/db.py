@@ -1,16 +1,117 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+import asyncio
+import logging
+import sqlite3
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
+from sqlalchemy import Engine, event
+from sqlalchemy import create_engine as _create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
+)
+from sqlalchemy.ext.asyncio import (
+    create_async_engine as _create_async_engine,
 )
 
 from app.core.config import AppSettings
+
+logger = logging.getLogger(__name__)
+
+
+def set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
+
+
+def create_engine(url: Any, **kwargs: Any) -> Engine:
+    engine = _create_engine(url, **kwargs)
+    if engine.dialect.name == "sqlite":
+        event.listen(engine, "connect", set_sqlite_pragma)
+    return engine
+
+
+def create_async_engine(url: Any, **kwargs: Any) -> AsyncEngine:
+    engine = _create_async_engine(url, **kwargs)
+    if engine.dialect.name == "sqlite":
+        event.listen(engine.sync_engine, "connect", set_sqlite_pragma)
+    return engine
+
+
+@asynccontextmanager
+async def write_transaction(
+    engine: AsyncEngine, *, commit_on: tuple[type[Exception], ...] = ()
+) -> AsyncIterator[AsyncConnection]:
+    """Take SQLite's writer slot before reading, without changing ORM autobegin."""
+    async with engine.connect() as conn:
+        sqlite = conn.dialect.name == "sqlite"
+        if sqlite:
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
+            for attempt in range(3):
+                try:
+                    await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    break
+                except OperationalError as exc:
+                    code = getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 2:
+                        raise
+                    await asyncio.sleep(0.025 * (2**attempt))
+        else:
+            await conn.begin()
+        commit = False
+        try:
+            yield conn
+            commit = True
+        except commit_on:
+            # Persist stale reservation cleanup even when admission is denied.
+            commit = True
+            raise
+        finally:
+            if sqlite:
+                await conn.exec_driver_sql("COMMIT" if commit else "ROLLBACK")
+            elif commit:
+                await conn.commit()
+            else:
+                await conn.rollback()
+
+
+async def prune_sqlite_orphans(engine: AsyncEngine) -> None:
+    """Repair legacy violations using the schema's delete policy."""
+    if engine.dialect.name != "sqlite":
+        return
+    counts: dict[tuple[str, str], int] = {}
+    async with write_transaction(engine) as conn:
+        quote = conn.dialect.identifier_preparer.quote_identifier
+        await conn.exec_driver_sql("PRAGMA defer_foreign_keys=ON")
+        while violations := (await conn.exec_driver_sql("PRAGMA foreign_key_check")).all():
+            actions: dict[str, dict[int, tuple[str, str]]] = {}
+            for table, rowid, parent, fk_id in violations:
+                if rowid is None:
+                    raise RuntimeError(f"Cannot repair foreign key without rowid in {table}")
+                name = quote(table)
+                if table not in actions:
+                    keys = await conn.exec_driver_sql(f"PRAGMA foreign_key_list({name})")
+                    actions[table] = {row[0]: (row[3], row[6]) for row in keys}
+                column, action = actions[table][fk_id]
+                if action == "SET NULL":
+                    sql = f"UPDATE {name} SET {quote(column)} = NULL WHERE rowid = ?"
+                else:
+                    sql = f"DELETE FROM {name} WHERE rowid = ?"
+                changed = await conn.exec_driver_sql(sql, (rowid,))
+                if changed.rowcount:
+                    key = (table, parent)
+                    counts[key] = counts.get(key, 0) + changed.rowcount
+    for (table, parent), count in counts.items():
+        logger.warning("Repaired %d orphan rows in %s referencing %s", count, table, parent)
 
 
 class DatabaseEngine:
@@ -80,17 +181,13 @@ class DatabaseEngine:
             self._engine = create_async_engine(effective_url, **kw)
 
         if "sqlite" in self._settings.database_url:
-            from sqlalchemy import event
-
             @event.listens_for(self._engine.sync_engine, "connect")
-            def set_sqlite_pragma(dbapi_connection: Any, connection_record: Any) -> None:
+            def set_sqlite_journal(dbapi_connection: Any, _connection_record: Any) -> None:
                 cursor = dbapi_connection.cursor()
                 try:
-                    cursor.execute("PRAGMA journal_mode=WAL")
                     cursor.execute("PRAGMA busy_timeout=30000")
+                    cursor.execute("PRAGMA journal_mode=WAL")
                     cursor.execute("PRAGMA synchronous=NORMAL")
-                except Exception:
-                    pass
                 finally:
                     cursor.close()
 

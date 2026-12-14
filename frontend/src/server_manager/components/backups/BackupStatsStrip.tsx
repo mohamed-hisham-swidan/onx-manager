@@ -1,5 +1,10 @@
 import { useMemo } from "react";
-import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
+import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { useAuthPermissions } from "@/hooks/useAuthPermissions";
+import { formatBytes, formatDateTime, formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 import { resolveBackupServer } from "./backupUtils";
 import type { BackupResponse } from "@/types";
 
@@ -7,158 +12,93 @@ export interface BackupStatsStripProps {
   backups: BackupResponse[];
   serverMap: Map<string, string>;
   serversResolved: boolean;
-  onFilterFailed?: () => void;
+  activeSchedulesCount?: number;
+  onSchedules?: () => void;
+  onFilterFailed: () => void;
 }
 
+const cell = "flex min-w-0 flex-col gap-1.5 bg-surface-card px-4 py-3 text-xs text-text-secondary";
+const value = "text-xl font-semibold tracking-tight text-text-primary tabular-nums";
+
 export function BackupStatsStrip({
-  backups,
-  serverMap,
-  serversResolved,
-  onFilterFailed,
+  backups, serverMap, serversResolved, activeSchedulesCount, onSchedules, onFilterFailed,
 }: BackupStatsStripProps) {
-  const stats = useMemo(() => {
-    const total = backups.length;
-    let tier1Count = 0;
-    let tier2Count = 0;
-    let totalBytes = 0;
-    let failedCount = 0;
-    let inProgressCount = 0;
-    let pinnedCount = 0;
-    const serverIds = new Set<string>();
-
-    for (const b of backups) {
-      if (b.tier === "tier_2") tier2Count += 1;
-      else tier1Count += 1;
-      totalBytes += b.size_bytes || 0;
-      if (b.server_id) serverIds.add(b.server_id);
-      if (b.status === "failed" || b.status === "failed_timeout") failedCount += 1;
-      if (b.status === "in_progress" || b.status === "running") inProgressCount += 1;
-      if (b.pinned) pinnedCount += 1;
+  const { canAccessGlobalSettings } = useAuthPermissions();
+  const cache = useQuery({
+    queryKey: queryKeys.p55.cacheUsage(),
+    queryFn: () => createAuthenticatedApi().getCacheUsage(),
+    enabled: canAccessGlobalSettings,
+    staleTime: 45_000,
+  });
+  const { archives, totalBytes, latest, latestTime, failed, running, pinned } = useMemo(() => {
+    let archives = 0, totalBytes = 0, failed = 0, running = 0, pinned = 0;
+    let latest: BackupResponse | undefined;
+    let latestTime = 0;
+    for (const backup of backups) {
+      if (backup.tier === "tier_2") archives++;
+      totalBytes += backup.size_bytes || 0;
+      if (backup.pinned) pinned++;
+      if (backup.status === "failed" || backup.status === "failed_timeout") failed++;
+      if (["in_progress", "running", "pending"].includes(backup.status)) running++;
+      if (backup.status === "completed") {
+        const time = parseServerDate(backup.completed_at ?? backup.created_at)?.getTime();
+        if (time && time > latestTime) {
+          latest = backup;
+          latestTime = time;
+        }
+      }
     }
-
-    const lastCompleted = backups
-      .filter((b) => b.status === "completed")
-      .sort((a, b) =>
-        (b.completed_at ?? b.created_at).localeCompare(a.completed_at ?? a.created_at),
-      )[0];
-
-    return {
-      total,
-      tier1Count,
-      tier2Count,
-      totalBytes,
-      uniqueServerCount: serverIds.size,
-      lastCompleted,
-      failedCount,
-      inProgressCount,
-      pinnedCount,
-    };
+    return { archives, totalBytes, latest, latestTime, failed, running, pinned };
   }, [backups]);
-
-  const lastServer = stats.lastCompleted
-    ? resolveBackupServer(stats.lastCompleted, serverMap, serversResolved)
-    : null;
-  const lastTimestamp = stats.lastCompleted
-    ? stats.lastCompleted.completed_at ?? stats.lastCompleted.created_at
-    : null;
+  const lastServer = latest && resolveBackupServer(latest, serverMap, serversResolved);
+  const snapshots = backups.length - archives;
 
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-      <div className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs flex flex-col justify-between">
-        <span className="text-xs font-medium text-text-muted">Total Backups</span>
-        <div className="mt-1.5">
-          <div className="text-2xl font-bold tracking-tight tabular-nums text-text-primary">
-            {stats.total}
+    <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-border-subtle bg-border-subtle lg:grid-cols-5">
+      <section className={cell}>
+        <h2>Total Backups</h2>
+        <span className={value}>{backups.length}</span>
+        <span>{snapshots} {snapshots === 1 ? "snapshot" : "snapshots"} · {archives} {archives === 1 ? "archive" : "archives"}</span>
+      </section>
+      <section className={cell}>
+        <h2>Storage Used</h2>
+        <span className={value}>{formatBytes(totalBytes)}</span>
+        {canAccessGlobalSettings && (
+          <div className="flex flex-wrap gap-x-1">
+            <Link to="/settings?tab=integrations" className="text-text-accent hover:underline">ONX cache storage</Link>
+            {cache.data ? formatBytes(cache.data.loader_bytes + cache.data.modpack_bytes) : cache.isError ? "Unavailable" : "Loading…"}
           </div>
-          <p className="mt-1 text-xs text-text-muted">
-            {stats.tier1Count} {stats.tier1Count === 1 ? "snapshot" : "snapshots"} ·{" "}
-            {stats.tier2Count} {stats.tier2Count === 1 ? "archive" : "archives"}
-          </p>
-        </div>
-      </div>
-
-      <div className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs flex flex-col justify-between">
-        <span className="text-xs font-medium text-text-muted">Storage Used</span>
-        <div className="mt-1.5">
-          <div className="text-2xl font-bold tracking-tight tabular-nums text-text-primary">
-            {formatBytes(stats.totalBytes)}
-          </div>
-          <p className="mt-1 text-xs text-text-muted">
-            Across {stats.uniqueServerCount}{" "}
-            {stats.uniqueServerCount === 1 ? "server" : "servers"}
-          </p>
-        </div>
-      </div>
-
-      <div className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs flex flex-col justify-between">
-        <span className="text-xs font-medium text-text-muted">Last Successful</span>
-        <div className="mt-1.5 min-w-0">
-          {stats.lastCompleted && lastServer ? (
-            <>
-              <div
-                className={`text-sm font-semibold truncate ${
-                  lastServer.deleted ? "text-text-muted italic" : "text-text-primary"
-                }`}
-              >
-                {lastServer.name}
-              </div>
-              <p
-                className="mt-1 text-xs text-text-muted truncate"
-                title={lastTimestamp ? formatDateTime(lastTimestamp) : undefined}
-              >
-                {lastTimestamp ? formatRelativeTime(lastTimestamp) || "just now" : "Completed"}
-              </p>
-            </>
-          ) : (
-            <p className="text-sm font-medium text-text-muted">No completed backups</p>
-          )}
-        </div>
-      </div>
-
-      <div className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs flex flex-col justify-between">
-        <span className="text-xs font-medium text-text-muted">Backup Health</span>
-        <div className="mt-1.5">
-          {stats.failedCount > 0 ? (
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-status-danger shrink-0" aria-hidden="true" />
-              {onFilterFailed ? (
-                <button
-                  type="button"
-                  onClick={onFilterFailed}
-                  className="text-sm font-semibold text-status-danger hover:underline cursor-pointer text-left"
-                >
-                  {stats.failedCount} Failed
-                </button>
-              ) : (
-                <span className="text-sm font-semibold text-status-danger">
-                  {stats.failedCount} Failed
-                </span>
-              )}
-            </div>
-          ) : stats.inProgressCount > 0 ? (
-            <div className="flex items-center gap-2">
-              <span
-                className="h-2 w-2 rounded-full bg-status-info animate-pulse shrink-0"
-                aria-hidden="true"
-              />
-              <span className="text-sm font-semibold text-status-info">
-                {stats.inProgressCount} Running
-              </span>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              <span
-                className="h-2 w-2 rounded-full bg-status-success shrink-0"
-                aria-hidden="true"
-              />
-              <span className="text-sm font-semibold text-status-success">All Healthy</span>
-            </div>
-          )}
-          <p className="mt-1 text-xs text-text-muted">
-            {stats.pinnedCount} pinned
-          </p>
-        </div>
-      </div>
+        )}
+      </section>
+      <section className={cell}>
+        <h2>Last Successful</h2>
+        {latest && lastServer ? (
+          <>
+            <span className={value} title={formatDateTime(latestTime)}>{formatRelativeTime(latestTime)}</span>
+            {lastServer.deleted ? lastServer.name : (
+              <Link className="truncate text-text-accent hover:underline" title={lastServer.name} to={`/servers/${latest.server_id}/backups`}>{lastServer.name}</Link>
+            )}
+          </>
+        ) : <span>No completed backups</span>}
+      </section>
+      <section className={cell}>
+        <h2>Active schedules</h2>
+        <span className={value}>{activeSchedulesCount ?? "—"}</span>
+        {onSchedules ? (
+          <button type="button" className="w-fit text-text-accent hover:underline" onClick={onSchedules}>View schedules</button>
+        ) : <span>Automatic backups</span>}
+      </section>
+      <section className={`${cell} col-span-2 lg:col-span-1`}>
+        <h2>Backup Health</h2>
+        {failed > 0 ? (
+          <button type="button" className="w-fit text-lg font-semibold text-status-danger hover:underline" onClick={onFilterFailed}>{failed} Failed</button>
+        ) : running > 0 ? (
+          <span className="text-lg font-semibold text-status-info">{running} Running</span>
+        ) : backups.length ? (
+          <span className="text-lg font-semibold text-status-success">All Healthy</span>
+        ) : <span className={value}>—</span>}
+        <span>{pinned} pinned</span>
+      </section>
     </div>
   );
 }

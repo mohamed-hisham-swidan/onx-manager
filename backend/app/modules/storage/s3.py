@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC
 from typing import Any
 
@@ -37,8 +38,8 @@ class S3Storage(StorageBackend):
 
         try:
             import aioboto3
-        except ImportError:
-            raise ImportError("aioboto3 is required for S3 storage")
+        except ImportError as exc:
+            raise ImportError("aioboto3 is required for S3 storage") from exc
 
         self._session_instance = aioboto3.Session(
             aws_access_key_id=self._access_key_id,
@@ -86,6 +87,43 @@ class S3Storage(StorageBackend):
             data = await response["Body"].read()
             return data
 
+    async def stream_read(self, path: str, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+        async with self._session.client("s3", endpoint_url=self._endpoint_url) as client:
+            response = await client.get_object(Bucket=self._bucket, Key=self._key(path))
+            async with response["Body"] as body:
+                while chunk := await body.read(chunk_size):
+                    yield chunk
+
+    async def stream_write(self, path: str, chunks: AsyncIterator[bytes]) -> StorageResult:
+        key = self._key(path)
+        digest = hashlib.sha256()
+        size = 0
+        parts = []
+        async with self._session.client("s3", endpoint_url=self._endpoint_url) as client:
+            upload = await client.create_multipart_upload(Bucket=self._bucket, Key=key)
+            params = {"Bucket": self._bucket, "Key": key, "UploadId": upload["UploadId"]}
+            buffer = bytearray()
+
+            async def flush() -> None:
+                number = len(parts) + 1
+                part = await client.upload_part(**params, PartNumber=number, Body=buffer)
+                parts.append({"PartNumber": number, "ETag": part["ETag"]})
+                buffer.clear()
+
+            try:
+                async for chunk in chunks:
+                    digest.update(chunk)
+                    size += len(chunk)
+                    buffer.extend(chunk)
+                    if len(buffer) >= 8 * 1024 * 1024:
+                        await flush()
+                if buffer or not parts:
+                    await flush()
+                await client.complete_multipart_upload(**params, MultipartUpload={"Parts": parts})
+            except BaseException:
+                await client.abort_multipart_upload(**params)
+                raise
+        return StorageResult(path=key, size_bytes=size, checksum=digest.hexdigest())
     async def delete(self, path: str) -> bool:
         key = self._key(path)
         try:

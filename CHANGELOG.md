@@ -5,9 +5,37 @@ All notable changes to ONX Manager are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Modpacks** tab in the global Marketplace. Install a Modrinth pack into a new server, or use the shared picker to browse Modrinth and drop in a local `.mrpack` or CurseForge `.zip`.
+- **Change Version** runs in the background by default in the panel, with six progress stages for live upgrades, including **Back up the server and merge changes** (`BACKUP_AND_MERGE`). Resolve merge conflicts in the wizard.
+- **World rehearsal** for forward Minecraft upgrades in Advanced Mode test sandboxes. The opt-in `--forceUpgrade` pre-pass checks chunk conversion on an isolated copy; chunk and region errors also fail the startup-log health check.
+- Live CPU and RAM metrics while Minecraft is still starting.
+- Electron **Local Panel** controls: a one-time install command with **Copy Command**, a **Stop** button to cancel startup or stop the running panel before switching to **Remote VPS**, and a saved **Start Local Panel automatically** toggle.
+
+### Changed
+
+- **Create Server** has a dedicated **Modpack** path that requires selecting and installing a pack. The installer opens automatically after asynchronous Forge or NeoForge provisioning. Forge creation now offers Minecraft 1.17.1–1.20.1 only.
+- New modpack servers default to 4–6 GB of RAM when the host has room. The pack name fills the editable MOTD without changing the server name, and a valid pack icon becomes the server icon.
+- Routine Stop, add-on Uninstall, and backup schedule deletion use a two-click **Sure?** confirmation instead of a blocking dialog.
+- The unified console retains its filters and display state when navigating away. **Clear** hides logs without bringing back older lines on repeat clicks; **Show All Logs** restores hidden history.
+- Native installers show updating single-line progress by default; use `--verbose` or `-VerboseOutput` for full command output. The minimum is Node.js 20, and the Windows browser shortcut is named **ONX Manager (Web)**.
+
+### Fixed
+
+- Live and branch servers use Docker’s `.State.StartedAt` and `docker logs --since` for readiness, so a previous boot’s logs no longer mark a starting server **Online**.
+- The Health Gate checks the reported Minecraft version against `target_mc`. Cross-version or cross-loader upgrades no longer reuse the old loader build and hit stale-build 404s. NeoForge `1.20.1-*` builds and automatic Fabric loader cache creation resolve correctly.
+- Forge and NeoForge mods with `displayTest = "NONE"` are no longer misclassified as client-only. Compatibility matrices omit `#optional:` rows for uninstalled dependencies.
+- Modpack replacement protects host-managed `server.properties` values (Class D) and respects protected `main` in Advanced Mode.
+- Modpack downloads time out and retry across available mirrors instead of getting stuck. The Marketplace only lists Modrinth modpacks that support servers.
+- Console parsing recognizes `[INFO]` correctly. **Copy** and **Download** use the current filtered output, including live lines.
+- Windows installation retries moving portable Node.js files held by Defender and falls back to copying them.
+
 ## [0.1.0] - 2026-11-26
 
-Initial public release of **ONX Manager**.
+Tagged `v0.1.0` baseline. The first public release milestone is [`v0.1.1`](docs/roadmap/v0.1.1.md).
 
 ### Added
 
@@ -26,7 +54,7 @@ Initial public release of **ONX Manager**.
 - **Sandboxed File & Log Manager**: Directory browsing, live-state inspection, syntax-highlighted editor, upload/download, and strict symlink/path-traversal protection.
 - **Encrypted Backups & Visual Scheduling**: Local snapshots and chunked AES-256-GCM envelope-encrypted archives with SHA-256 verification, upgrade-pinned delete protection, local or S3-compatible storage, and a visual schedule picker.
 - **Network Exposure**: Built-in **Playit.gg** tunnel management (clearing stale tunnel IDs on disable and ignoring deleted-server orphan rows when computing agent desired state), **Cloudflare Named & Quick Tunnels** (with auto-provisioned portable `cloudflared`), **UPnP** port forwarding with CGNAT detection, companion ports (Voice Chat, Geyser, Dynmap), per-branch exposure isolation, and SSRF-safe live Minecraft SLP reachability probing.
-- **Security & Zero-Trust Access Control (RBAC v2)**: Username-based GUI `/setup` (`LOCAL` or invite-only `GLOBAL`), passwordless loopback `local` desktop mode with fail-closed password gating before external tunnels or `0.0.0.0` binding, RS256 JWT, Argon2id passwords, scoped `onx_` API keys, 4-tier RBAC (`owner`, `admin`, `server_admin`, `viewer`) with per-user permission overrides (`denied_permissions`) and multi-server invites, verified across **219 live routes** (`contracts/permissions.yaml`).
+- **Security & Zero-Trust Access Control (RBAC v2)**: Username-based GUI `/setup` (`LOCAL` or invite-only `GLOBAL`), passwordless loopback `local` desktop mode with password gating before external tunnels or `0.0.0.0` binding, RS256 JWT, Argon2id passwords, scoped `mcs_` API keys, and 4-tier RBAC (`owner`, `admin`, `server_admin`, `viewer`) with per-user permission overrides (`denied_permissions`) and multi-server invites. The route contract inventories **219 live routes**; it does not by itself verify authorization behavior.
 - **Frontend Web Panel & Electron Desktop App**:
   - React 19 + TypeScript 5.5 + Tailwind CSS v4 SPA with semantic design tokens, multi-skin theming with WCAG AA contrast checks, app-wide fast search, root `<ErrorBoundary>` isolation, and unified `AppShell` / `ServerShell` navigation.
   - Lightweight Electron desktop shell (`desktop/`) with launcher-scoped IPC security, native edit context menu, Local backend auto-supervision (`uvicorn --loop asyncio` for Linux/systemd DNS stability and automatic fallback to `launcher.html` on unexpected backend crashes), and Remote VPS switcher (`Ctrl+Shift+K`).
@@ -39,7 +67,7 @@ Initial public release of **ONX Manager**.
   - Decode `git show <commit>:onx-jars.lock.json` output to UTF-8 `bytes` before lockfile validation and fail closed when an explicit target commit lockfile is missing or invalid so post-merge upgrades always stage the target server JAR and LEC instead of falling back to disk.
   - Copy the Purpur LEC `libraries/` tree during clean export alongside `cache/` and `versions/`.
   - Keep `HEALTH_GATE` active until verification succeeds (never advancing to `FINALIZE` on failure) and guard `OperationStepper` so steps with any failed health check always render as `FAILED`.
-  - Synchronize `.onx/worktrees/main`, `host-state/server-meta/<sid>/onx-jars.lock.json`, and live `onx-jars.lock.json` back to `prev_sha` when rolling back `refs/heads/main`.
+  - Synchronize the local main worktree, host-state lockfile, and live `onx-jars.lock.json` back to `prev_sha` when rolling back `refs/heads/main`.
   - **Branch-Aware Upgrade Target Policy & Per-Branch Isolation**: Isolate each Advanced Mode branch's Minecraft version, loader, and addons from its own lockfile; upgrade offline non-`main` branches directly in-place while protecting `main` and online branches via isolated `upgrade-*` staging branches; surface structured dirty-worktree merge recovery actions and force-delete support for unmerged branches.
   - **Upgrade `HEALTH_GATE` Console Handoff & Live Re-Attach**: Automatically navigate from Settings to the live Console with the right-docked upgrade progress drawer when `HEALTH_GATE` boots the upgraded container (Simple & Advanced Mode), and immediately re-attach live container logs with early boot output across container recreation without `"Offline"` or daemon error leaks.
 - **Self-Healing Stale Branch Runtime Reconciliation**: Reconcile crashed or stopped branch runtimes against live Docker container state across backend startup, `/api/v1/servers/reconcile`, host RAM budget/admission checks, and branch status queries, preventing dead branch containers from leaking allocated RAM or blocking new server starts.

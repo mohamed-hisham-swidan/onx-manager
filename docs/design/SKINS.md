@@ -14,8 +14,8 @@ Theme state is tracked in `frontend/src/stores/uiStore.ts` and synchronized to t
 
 CSS selectors in `src/index.css` target these attributes to redefine semantic tokens:
 ```css
-/* Graphite Skin (Default) */
-:root, [data-skin="graphite"] {
+/* Graphite Skin (Default) — unattributed :root is a separate light fallback */
+[data-skin="graphite"] {
   /* Graphite dark tokens */
 }
 [data-skin="graphite"][data-mode="light"] {
@@ -32,25 +32,27 @@ CSS selectors in `src/index.css` target these attributes to redefine semantic to
 ```
 
 ### Pre-Paint Initialization (Flicker Prevention)
-Before React mounts, `frontend/src/main.tsx` calls `initPrePaintAttributes()` to read stored preferences and set `data-skin`, `data-mode`, `data-accent`, and `data-corners` on `document.documentElement`. This avoids a theme flash without an inline script.
+The inline script in `frontend/index.html` runs first: it applies mode, skin and corners, adds `.dark` for dark mode, and writes `onx_theme=dark` if the stored mode is absent or invalid. `frontend/src/main.tsx` then calls `initPrePaintAttributes()` before mounting React; that helper validates all four preferences, including accent, and synchronizes `.dark`. Although the helper has an OS-preference fallback, the ordinary first visit uses the dark preference written by the inline script. Include the initializer in any panel CSP design.
 
 ---
 
 ## 2. Shipped Skins
 
-All 6 skins ship with both Dark and Light mode definitions (`12` total palettes), global `--bg-canvas` / `--bg-surface` aliases, and full WCAG 2.1 AA contrast verification (`contrast.test.ts`):
+All six skins ship in dark and light (12 base palettes) with `--bg-canvas` and `--bg-surface` aliases. `contrast.test.ts` checks specific base text, border and primary-action pairs, not end-to-end contrast.
 
-1. **`Obsidian Graphite` (`graphite`, Default)**:
+**D09 target, not shipped:** test elevation, selection, focus, disabled and pending states, action hover/press, and overlay scrims in both modes of every skin and with accent overrides. Light cards and elevated surfaces currently share white; several overlays use literal black scrims. Establish the semantic hierarchy and test effective component contrast and reflow at 320 CSS px and browser zoom before decorative tuning.
+
+1. **`Graphite` (`graphite`, Default)**:
    - Deep carbon canvas, navy-carbon surfaces, and cobalt accents.
-2. **`Midnight Nord` (`azure`)**:
+2. **`Midnight` (`azure`)**:
    - Deep arctic slate surfaces with ice cyan accents.
-3. **`Tokyo Night` (`amethyst`)**:
+3. **`Iris` (`amethyst`)**:
    - Deep atmospheric indigo with soft periwinkle accents.
-4. **`Cyber Matrix` (`emerald`)**:
+4. **`Evergreen` (`emerald`)**:
    - Muted pine surfaces with mint teal accents.
-5. **`Titanium Monolith` (`amber`)**:
+5. **`Titanium` (`amber`)**:
    - Warm gunmetal surfaces with platinum-silver accents.
-6. **`Deep Rosé / Wine` (`crimson`)**:
+6. **`Burgundy` (`crimson`)**:
    - Muted dark plum surfaces with soft coral-rosé accents.
 
 ### Border Contrast Policy

@@ -1,13 +1,29 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
+import { queryKeys } from "@/services/queryClient";
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerFilesPage } from "./ServerFilesPage";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import * as serversUtils from "@/server_manager/components/servers/serversUtils";
+import { useAuthStore } from "@/stores/authStore";
 import { toast } from "@/stores/toastStore";
 import type { FileItem, FileContentResponse } from "@/server_manager/types";
+import type { CurrentUserResponse } from "@/types";
+
+const filesUser = {
+  user_id: "u1",
+  username: "admin",
+  email: null,
+  display_name: "Admin",
+  is_active: true,
+  roles: ["owner"],
+  permissions: ["admin:full"],
+  created_at: "",
+  last_login_at: null,
+} satisfies CurrentUserResponse;
 
 const mockFilesList: FileItem[] = [
   {
@@ -47,26 +63,25 @@ let listLiveStateFilesMock: ReturnType<typeof vi.fn>;
 let readLiveStateFileContentMock: ReturnType<typeof vi.fn>;
 let writeLiveStateFileContentMock: ReturnType<typeof vi.fn>;
 
-vi.mock("@/services/api", () => ({
-  createAuthenticatedApi: () => ({
-    listServerFiles: listServerFilesMock,
-    readServerFileContent: readServerFileContentMock,
-    writeServerFileContent: writeServerFileContentMock,
-    listLiveStateFiles: listLiveStateFilesMock,
-    readLiveStateFileContent: readLiveStateFileContentMock,
-    writeLiveStateFileContent: writeLiveStateFileContentMock,
-    mkdirServerDirectory: mkdirServerDirectoryMock,
-    deleteServerFile: (...args: unknown[]) => deleteServerFileMock(...args),
-    uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
-    downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
-    createServerCommit: createServerCommitMock,
-  }),
-  ApiError: class ApiError extends Error {
-    constructor(public status: number, public code: string, message: string) {
-      super(message);
-    }
-  },
-}));
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({
+      listServerFiles: listServerFilesMock,
+      readServerFileContent: readServerFileContentMock,
+      writeServerFileContent: writeServerFileContentMock,
+      listLiveStateFiles: listLiveStateFilesMock,
+      readLiveStateFileContent: readLiveStateFileContentMock,
+      writeLiveStateFileContent: writeLiveStateFileContentMock,
+      mkdirServerDirectory: mkdirServerDirectoryMock,
+      deleteServerFile: (...args: unknown[]) => deleteServerFileMock(...args),
+      uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
+      downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
+      createServerCommit: createServerCommitMock,
+    }),
+  };
+});
 
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
@@ -79,8 +94,11 @@ function renderPage(
   branchCtx?: {
     branch: string;
     setBranch: (b: string) => void;
+    selectedDataTemplateId: string;
+    setSelectedDataTemplateId: (id: string) => void;
     gitBacked: boolean;
     serverMode?: "simple" | "advanced";
+    isMainProtected?: boolean;
   },
 ) {
   const qc = new QueryClient({
@@ -89,17 +107,7 @@ function renderPage(
       mutations: { retry: false },
     },
   });
-  qc.setQueryData(["auth", "me"], {
-    user_id: "u1",
-    username: "admin",
-    email: null,
-    display_name: "Admin",
-    is_active: true,
-    roles: ["owner"],
-    permissions: ["admin:full"],
-    created_at: "",
-    last_login_at: null,
-  });
+  qc.setQueryData(["auth", "me"], filesUser);
   const content = (
     <Routes>
       <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
@@ -165,7 +173,43 @@ describe("ServerFilesPage", () => {
   });
 
   afterEach(() => {
+    act(() => useAuthStore.setState({ user: null }));
     vi.restoreAllMocks();
+  });
+
+  it("downloads a file from the selected branch on click, not on drag", async () => {
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
+    const name = "notes : ü+.txt";
+    currentFileList.push({ name, path: `config/${name}`, is_dir: false, size: 12 });
+    renderPage("srv-1", ["/servers/srv-1/files?branch=dev%2Fconfig"]);
+
+    const row = await screen.findByRole("row", { name: /notes : ü\+\.txt/ });
+    const download = within(row).getByRole("button", { name: "Download" });
+    expect(row).not.toHaveAttribute("draggable");
+    expect(download).not.toHaveAttribute("draggable");
+    const dataTransfer = { setData: vi.fn() };
+    fireEvent.dragStart(download, { dataTransfer });
+    expect(dataTransfer.setData).not.toHaveBeenCalled();
+    expect(downloadServerFileMock).not.toHaveBeenCalled();
+
+    fireEvent.click(download);
+    expect(downloadServerFileMock).toHaveBeenCalledWith("srv-1", `config/${name}`, "dev/config");
+  });
+
+  it("keeps the selected runtime branch and logs scope when dragging a log", async () => {
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
+    listServerFilesMock.mockResolvedValue([{ name: "latest.log", path: "logs/latest.log", is_dir: false, size: 20 }]);
+    renderPage("srv-1", ["/servers/srv-1/files?tab=logs&branch=dev"]);
+
+    const row = await screen.findByTestId("log-row-logs/latest.log");
+    const dataTransfer = { setData: vi.fn() };
+    const download = within(row).getByRole("button", { name: "Download latest.log" });
+    expect(download).toHaveAttribute("draggable", "true");
+    fireEvent.dragStart(download, { dataTransfer });
+    expect(dataTransfer.setData).toHaveBeenCalledWith(
+      "DownloadURL",
+      `application/octet-stream:latest.log:${window.location.origin}/api/v1/servers/srv-1/files/download?path=logs%2Flatest.log&branch=dev&scope=logs`,
+    );
   });
 
   it("ISS-044: opening a file shows actual file content, not a JSON wrapper", async () => {
@@ -211,6 +255,72 @@ describe("ServerFilesPage", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("editor-unsaved-badge")).not.toBeInTheDocument();
     });
+  });
+
+  it.each(["close", "switch"])("preserves the original save target on editor %s", async (action) => {
+    let finish!: () => void;
+    writeServerFileContentMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    qc.setQueryData(["auth", "me"], filesUser);
+    function Navigation() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate(`/servers/${action === "switch" ? "srv-2" : "srv-1"}/files`)}>Leave editor</button>;
+    }
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?file=server.properties"]}>
+          <Navigation />
+          <Routes><Route path="/servers/:serverId/files" element={<ServerFilesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=first" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "server.properties", "motd=first"));
+    fireEvent.click(screen.getByText("Leave editor"));
+    const row = await screen.findByText("server.properties");
+    if (action === "switch") {
+      fireEvent.click(row);
+      fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=second" } });
+    }
+    await act(async () => finish());
+    expect(qc.getQueryData(queryKeys.files.content("srv-1", "server.properties"))).toMatchObject({ content: "motd=first" });
+    if (action === "switch") {
+      expect(screen.getByDisplayValue("motd=second")).toBeInTheDocument();
+      expect(screen.getByTestId("editor-unsaved-badge")).toBeInTheDocument();
+      expect(qc.getQueryData(queryKeys.files.content("srv-2", "server.properties"))).toMatchObject(mockFileContent);
+    } else {
+      expect(screen.queryByText("Editing: server.properties")).not.toBeInTheDocument();
+    }
+  });
+
+  it("preserves newer unsaved edits when an earlier save settles after reopening the same file", async () => {
+    let finish!: () => void;
+    writeServerFileContentMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    qc.setQueryData(["auth", "me"], filesUser);
+    function Navigation() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate("/servers/srv-1/files")}>Leave editor</button>;
+    }
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?file=server.properties"]}>
+          <Navigation />
+          <Routes><Route path="/servers/:serverId/files" element={<ServerFilesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=first" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "server.properties", "motd=first"));
+    fireEvent.click(screen.getByText("Leave editor"));
+    fireEvent.click(await screen.findByText("server.properties"));
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=second" } });
+    await act(async () => finish());
+    expect(qc.getQueryData(queryKeys.files.content("srv-1", "server.properties"))).toMatchObject({ content: "motd=first" });
+    expect(screen.getByDisplayValue("motd=second")).toBeInTheDocument();
+    expect(screen.getByTestId("editor-unsaved-badge")).toBeInTheDocument();
   });
 
   it("supports Ctrl+S save and unsaved-changes discard guard on Back/Cancel", async () => {
@@ -270,7 +380,13 @@ describe("ServerFilesPage", () => {
     await user.click(within(dialog).getByRole("button", { name: /create & edit/i }));
 
     await waitFor(() => {
-      expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "ops.json", "");
+      expect(writeServerFileContentMock).toHaveBeenCalledWith(
+        "srv-1",
+        "ops.json",
+        "",
+        undefined,
+        { createOnly: true },
+      );
     });
     expect(await screen.findByText("Editing: ops.json")).toBeInTheDocument();
   });
@@ -428,7 +544,13 @@ describe("ServerFilesPage", () => {
   });
 
   it("enforces readOnly on main branch and non-main Live State (hiding RCON & Save)", async () => {
-    const { unmount } = renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"]);
+    const { unmount } = renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
+      branch: "main",
+      setBranch: vi.fn(),
+      selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
+      gitBacked: true,
+      isMainProtected: true,
+    });
     const textarea = await screen.findByRole("textbox");
     expect(textarea).toHaveAttribute("readonly");
     expect(screen.getByTestId("editor-readonly-pill")).toBeInTheDocument();
@@ -438,7 +560,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?view=live-state&file=%2Fwhitelist.json&branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     );
     const liveTextarea = await screen.findByRole("textbox");
     expect(liveTextarea).toHaveAttribute("readonly");
@@ -446,11 +568,27 @@ describe("ServerFilesPage", () => {
     expect(screen.queryByRole("button", { name: "Save Live State" })).not.toBeInTheDocument();
   });
 
+  it("allows editing on main branch view when main is not protected", async () => {
+    renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
+      branch: "main",
+      setBranch: vi.fn(),
+      selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
+      gitBacked: true,
+      isMainProtected: false,
+    });
+    const textarea = await screen.findByRole("textbox");
+    expect(textarea).not.toHaveAttribute("readonly");
+    expect(screen.queryByTestId("editor-readonly-pill")).not.toBeInTheDocument();
+  });
+
   it("Live State view supports search filtering, formatBytes, parent '..' row, and skips standard readServerFileContent", async () => {
     const user = userEvent.setup();
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
     renderPage("srv-1", ["/servers/srv-1/files?view=live-state&path=%2Fplugins"]);
 
     expect(await screen.findByText("whitelist.json")).toBeInTheDocument();
+    const liveRow = screen.getByRole("row", { name: /whitelist\.json/ });
+    expect(within(liveRow).queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
     expect(screen.getAllByText("2.0 KB").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Read-Only Binary/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Navigate to parent directory" })).toBeInTheDocument();
@@ -636,19 +774,24 @@ describe("ServerFilesPage", () => {
 
     expect(await screen.findByText("Editing: bukkit.yml")).toBeInTheDocument();
 
-    // Clicking X on a clean file closes the file AND automatically exits Split View
+    // Clicking X on a clean file closes the file while preserving Split View explorer
     await user.click(screen.getByTestId("editor-close-btn"));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
-    expect(screen.queryByTestId("files-split-placeholder")).not.toBeInTheDocument();
-    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("files-split-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "true");
 
-    // Re-open Split View, make file dirty, click X -> ConfirmDialog guard, Discard exits Split View
-    await user.click(screen.getByTestId("files-split-view-toggle"));
+    // Open file in Split View, make it dirty, clicking the SAME file preserves dirty edits
     await user.click(screen.getByText("server.properties"));
     const dirtyEditor = await screen.findByLabelText("Code Editor");
     await user.type(dirtyEditor, "\nunsaved=true");
+    await user.click(
+      within(screen.getByTestId("files-split-left-pane")).getByText("server.properties"),
+    );
+    expect((screen.getByLabelText("Code Editor") as HTMLTextAreaElement).value).toContain("unsaved=true");
+
+    // Click X -> ConfirmDialog guard, Keep Editing retains editor, Discard returns to split placeholder
     await user.click(screen.getByTestId("editor-close-btn"));
 
     const closeDialog = await screen.findByRole("dialog");
@@ -660,11 +803,11 @@ describe("ServerFilesPage", () => {
     const confirmCloseDialog = await screen.findByRole("dialog");
     await user.click(within(confirmCloseDialog).getByRole("button", { name: "Discard" }));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
   });
 
-  it("closes open log and exits Split View when clicking X in LogFileViewer", async () => {
+  it("closes open log while preserving Split View explorer when clicking X in LogFileViewer", async () => {
     const user = userEvent.setup();
     listServerFilesMock.mockImplementation((_srv: string, _path?: string, _branch?: string, scope?: string) => {
       if (scope === "logs") {
@@ -704,17 +847,17 @@ describe("ServerFilesPage", () => {
 
     await user.click(screen.getByTestId("log-viewer-close-btn"));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
-    expect(screen.queryByTestId("files-split-placeholder")).not.toBeInTheDocument();
-    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("files-split-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("blocks drag-and-drop on main branch and Logs & Crashes while allowing working branch upload", async () => {
     const { unmount } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=main"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: true },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, isMainProtected: true },
     );
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
     const dropzoneMain = screen.getByTestId("files-dropzone");
@@ -729,7 +872,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     );
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
     const dropzoneDev = screen.getByTestId("files-dropzone");
@@ -742,6 +885,7 @@ describe("ServerFilesPage", () => {
   it("hides 5-class badges and Git jargon in Simple Mode while keeping them in Advanced Mode", async () => {
     currentFileList = [
       { name: "paper.jar", is_dir: false, size: 1024, path: "paper.jar", file_class: "A", editable: false },
+      { name: "onx-jars.lock.json", is_dir: false, size: 256, path: "onx-jars.lock.json", file_class: "A", editable: false },
       { name: "server.properties", is_dir: false, size: 512, path: "server.properties", file_class: "B", editable: true },
       { name: "whitelist.json", is_dir: false, size: 256, path: "whitelist.json", file_class: "C", editable: true },
       { name: "cache.tmp", is_dir: false, size: 128, path: "cache.tmp", file_class: "E", editable: true },
@@ -767,9 +911,11 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountSimple } = renderPage(
       "srv-1",
       ["/servers/srv-1/files"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: false, serverMode: "simple" },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
+    expect(screen.queryByText("Managed Binary")).not.toBeInTheDocument();
+    expect(screen.queryByText("Managed Lockfile")).not.toBeInTheDocument();
     expect(screen.queryByText("Class A")).not.toBeInTheDocument();
     expect(screen.queryByText("Class B")).not.toBeInTheDocument();
     expect(screen.queryByText("Class C")).not.toBeInTheDocument();
@@ -779,7 +925,7 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountSimpleLogs } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?tab=logs"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: false, serverMode: "simple" },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("Read-only view of live runtime logs.")).toBeInTheDocument();
     expect(screen.queryByText(/Git/i)).not.toBeInTheDocument();
@@ -789,10 +935,19 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountAdv } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
     expect(screen.getByText("Managed Binary")).toBeInTheDocument();
+    expect(screen.getByText("Managed Binary")).toHaveAttribute(
+      "title",
+      "Managed by ONX (read-only in Files)",
+    );
+    expect(screen.getByText("Managed Lockfile")).toBeInTheDocument();
+    expect(screen.getByText("Managed Lockfile")).toHaveAttribute(
+      "title",
+      "Managed by ONX (read-only in Files)",
+    );
     expect(screen.getAllByText("Live Data").length).toBeGreaterThan(0);
     expect(screen.getByText("Class E")).toBeInTheDocument();
     unmountAdv();
@@ -800,7 +955,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?tab=logs&branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" },
     );
     expect(await screen.findByText("Read-only view of live runtime logs (not tracked in Git)")).toBeInTheDocument();
   });
@@ -818,7 +973,7 @@ describe("ServerFilesPage", () => {
     });
 
     expect(separator).toHaveAttribute("aria-orientation", "vertical");
-    expect(separator).toHaveAttribute("aria-valuemin", "26");
+    expect(separator).toHaveAttribute("aria-valuemin", "38");
     expect(separator).toHaveAttribute("aria-valuemax", "68");
     expect(separator).toHaveAttribute("aria-valuenow", "43");
     expect(leftPane).toHaveStyle({ width: "43%" });
@@ -832,7 +987,7 @@ describe("ServerFilesPage", () => {
     fireEvent.keyDown(separator, { key: "ArrowLeft" });
     expect(separator).toHaveAttribute("aria-valuenow", "43");
 
-    // Pointer drag with clamping (beyond 68% max -> 68%, below 26% min -> 26%)
+    // Pointer drag with clamping (beyond 68% max -> 68%, below 38% min -> 38%)
     vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue({
       x: 0,
       y: 0,
@@ -850,8 +1005,9 @@ describe("ServerFilesPage", () => {
     expect(leftPane).toHaveStyle({ width: "68%" });
 
     fireEvent.pointerMove(window, { clientX: 100 });
-    expect(separator).toHaveAttribute("aria-valuenow", "26");
-    expect(leftPane).toHaveStyle({ width: "26%" });
+    expect(separator).toHaveAttribute("aria-valuenow", "38");
+    expect(leftPane).toHaveStyle({ width: "38%" });
+    expect(leftPane.className).toContain("min-w-[400px]");
 
     fireEvent.pointerMove(window, { clientX: 520 });
     fireEvent.pointerUp(window);
@@ -935,5 +1091,190 @@ describe("ServerFilesPage", () => {
     const liveTextarea = await screen.findByRole("textbox");
     expect(liveTextarea).toHaveAttribute("readonly");
     expect(screen.queryByRole("button", { name: "Save Live State" })).not.toBeInTheDocument();
+  });
+
+  it("allows Logs-only users to render and query Logs without being blocked by !canAccessFiles", async () => {
+    vi.spyOn(serversUtils, "useFleetPermissions").mockReturnValue({
+      canFiles: () => false,
+      canViewLogs: () => true,
+    } as unknown as ReturnType<typeof serversUtils.useFleetPermissions>);
+
+    listServerFilesMock.mockImplementation((_srv: string, _path?: string, _branch?: string, scope?: string) => {
+      if (scope === "logs") {
+        return Promise.resolve([
+          {
+            name: "latest.log",
+            path: "logs/latest.log",
+            is_dir: false,
+            size: 256,
+            modified_at: new Date().toISOString(),
+            editable: false,
+            log_category: "server_log",
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    renderPage("srv-1", ["/servers/srv-1/files"]);
+    expect(await screen.findByText("latest.log")).toBeInTheDocument();
+    expect(screen.queryByText("Access Denied")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("files-view-switcher")).not.toBeInTheDocument();
+  });
+
+  it("blocks New File collision in modal and reports partial bulk delete results honestly", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    // New File collision guard blocks overwriting existing server.properties
+    await user.click(await screen.findByRole("button", { name: /new file/i }));
+    const newDialog = await screen.findByRole("dialog");
+    await user.type(within(newDialog).getByLabelText("File name"), "server.properties");
+    await user.click(within(newDialog).getByRole("button", { name: /create & edit/i }));
+    expect(within(newDialog).getByText(/already exists/i)).toBeInTheDocument();
+    expect(writeServerFileContentMock).not.toHaveBeenCalled();
+    await user.click(within(newDialog).getByRole("button", { name: "Cancel" }));
+
+    // Partial bulk delete: server.properties succeeds, world fails -> world stays selected
+    deleteServerFileMock.mockImplementation((_srv: string, path: string) => {
+      if (path === "world") return Promise.reject(new Error("Directory locked"));
+      return Promise.resolve();
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: "Select all" }));
+    await user.click(screen.getByRole("button", { name: /delete selected \(2\)/i }));
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith(
+        "error",
+        "Partial delete completed",
+        expect.stringContaining("world"),
+      );
+    });
+    expect(screen.getByRole("checkbox", { name: "Select server.properties" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select world" })).toBeChecked();
+  });
+
+  it("jumps to the highlighted entry page, marks the row, and strips highlight from the URL", async () => {
+    currentFileList = [
+      ...Array.from({ length: 55 }, (_, i) => ({
+        name: `a-mod-${String(i).padStart(2, "0")}.jar`,
+        path: `mods/a-mod-${String(i).padStart(2, "0")}.jar`,
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      })),
+      {
+        name: "z-mod.jar",
+        path: "mods/z-mod.jar",
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      },
+    ];
+    let capturedSearch = "";
+    function LocationProbe() {
+      const { search } = useLocation();
+      useEffect(() => {
+        capturedSearch = search;
+      }, [search]);
+      return null;
+    }
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(["auth", "me"], filesUser);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?path=mods&highlight=z-mod.jar"]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const row = await screen.findByRole("row", { name: /z-mod\.jar/ });
+    expect(row).toHaveAttribute("data-highlighted", "true");
+    expect(within(row).getByTestId("files-highlight-indicator")).toBeInTheDocument();
+    expect(screen.queryByText("a-mod-00.jar")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedSearch).not.toContain("highlight=");
+      expect(capturedSearch).toContain("path=mods");
+    });
+  });
+
+  it("keeps the highlight pagination jump when a branch switch lands on a cached listing", async () => {
+    currentFileList = [
+      ...Array.from({ length: 55 }, (_, i) => ({
+        name: `a-mod-${String(i).padStart(2, "0")}.jar`,
+        path: `mods/a-mod-${String(i).padStart(2, "0")}.jar`,
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      })),
+      {
+        name: "z-mod.jar",
+        path: "mods/z-mod.jar",
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      },
+    ];
+    let capturedSearch = "";
+    function BranchSwitchProbe() {
+      const navigate = useNavigate();
+      const { search } = useLocation();
+      useEffect(() => {
+        capturedSearch = search;
+      }, [search]);
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/servers/srv-1/files?path=mods&branch=dev&highlight=z-mod.jar")
+          }
+        >
+          switch-branch-reveal
+        </button>
+      );
+    }
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(["auth", "me"], filesUser);
+    qc.setQueryData(queryKeys.files.list("srv-1", "mods", "dev"), [...currentFileList]);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?path=mods"]}>
+          <BranchSwitchProbe />
+          <ServerBranchContext.Provider
+            value={{ branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("a-mod-00.jar")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "switch-branch-reveal" }));
+
+    const row = await screen.findByRole("row", { name: /z-mod\.jar/ });
+    expect(row).toHaveAttribute("data-highlighted", "true");
+    expect(screen.queryByText("a-mod-00.jar")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedSearch).not.toContain("highlight=");
+      expect(capturedSearch).toContain("branch=dev");
+    });
   });
 });

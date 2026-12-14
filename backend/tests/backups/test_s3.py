@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -282,3 +283,134 @@ class TestStorageCapabilityProbe:
                     sys.modules[module_name] = saved
         assert module.fcntl is None
         assert isinstance(module.StorageCapabilityProbe.probe_path(tmp_path), bool)
+
+
+# --- S3 streaming read/write and multipart abort ---
+
+
+class _FakeS3Body:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.read_sizes: list[int] = []
+
+    async def __aenter__(self) -> _FakeS3Body:
+        return self
+
+    async def __aexit__(self, *_args: object) -> bool:
+        return False
+
+    async def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        if not self._chunks:
+            return b""
+        return self._chunks.pop(0)
+
+
+class _FakeS3Client:
+    def __init__(self, read_chunks: list[bytes] | None = None) -> None:
+        self._read_chunks = read_chunks or []
+        self.parts: list[dict[str, Any]] = []
+        self.completed_kwargs: dict[str, Any] | None = None
+        self.aborted = False
+        self.body: _FakeS3Body | None = None
+
+    async def create_multipart_upload(self, **_kwargs: Any) -> dict[str, Any]:
+        return {"UploadId": "u-1"}
+
+    async def upload_part(self, **kwargs: Any) -> dict[str, Any]:
+        self.parts.append({**kwargs, "Body": bytes(kwargs["Body"])})
+        return {"ETag": f"etag-{kwargs['PartNumber']}"}
+
+    async def complete_multipart_upload(self, **kwargs: Any) -> dict[str, Any]:
+        self.completed_kwargs = kwargs
+        return {}
+
+    async def abort_multipart_upload(self, **_kwargs: Any) -> dict[str, Any]:
+        self.aborted = True
+        return {}
+
+    async def get_object(self, **_kwargs: Any) -> dict[str, Any]:
+        self.body = _FakeS3Body(self._read_chunks)
+        return {"Body": self.body}
+
+
+class _FakeS3Session:
+    def __init__(self, client: _FakeS3Client) -> None:
+        self._client = client
+
+    def client(self, _name: str, endpoint_url: str | None = None) -> Any:
+        _ = endpoint_url
+        fake_client = self._client
+
+        class _Ctx:
+            async def __aenter__(self) -> _FakeS3Client:
+                return fake_client
+
+            async def __aexit__(self, *_args: object) -> bool:
+                return False
+
+        return _Ctx()
+
+
+class TestS3Streaming:
+    async def test_stream_write_multipart_buffers_and_completes(self) -> None:
+        client = _FakeS3Client()
+        storage = S3Storage(bucket="bkt", prefix="pre", session=_FakeS3Session(client))  # type: ignore[arg-type]
+
+        async def chunks() -> Any:
+            yield b"aa"
+            yield b"bbb"
+            yield b"c"
+
+        result = await storage.stream_write("obj.bin", chunks())
+
+        assert result.size_bytes == 6
+        assert result.checksum == hashlib.sha256(b"aabbbc").hexdigest()
+        assert len(client.parts) == 1
+        assert client.parts[0]["Body"] == b"aabbbc"
+        assert client.parts[0]["Key"] == "pre/obj.bin"
+        assert client.completed_kwargs is not None
+        assert client.completed_kwargs["MultipartUpload"] == {
+            "Parts": [{"PartNumber": 1, "ETag": "etag-1"}]
+        }
+        assert client.aborted is False
+
+    async def test_stream_write_flushes_large_buffer_as_parts(self) -> None:
+        client = _FakeS3Client()
+        storage = S3Storage(bucket="bkt", session=_FakeS3Session(client))  # type: ignore[arg-type]
+
+        async def chunks() -> Any:
+            yield b"x" * (8 * 1024 * 1024)
+            yield b"tail"
+
+        result = await storage.stream_write("big.bin", chunks())
+
+        assert result.size_bytes == 8 * 1024 * 1024 + 4
+        assert len(client.parts) == 2
+        assert client.parts[0]["Body"] == b"x" * (8 * 1024 * 1024)
+        assert client.parts[1]["Body"] == b"tail"
+        assert client.completed_kwargs is not None
+
+    async def test_stream_write_aborts_multipart_on_chunk_failure(self) -> None:
+        client = _FakeS3Client()
+        storage = S3Storage(bucket="bkt", session=_FakeS3Session(client))  # type: ignore[arg-type]
+
+        async def chunks() -> Any:
+            yield b"partial"
+            raise RuntimeError("source exploded")
+
+        with pytest.raises(RuntimeError, match="source exploded"):
+            await storage.stream_write("obj.bin", chunks())
+
+        assert client.aborted is True
+        assert client.completed_kwargs is None
+
+    async def test_stream_read_yields_chunks(self) -> None:
+        client = _FakeS3Client(read_chunks=[b"ab", b"cde", b"f"])
+        storage = S3Storage(bucket="bkt", session=_FakeS3Session(client))  # type: ignore[arg-type]
+
+        data = b"".join([chunk async for chunk in storage.stream_read("obj.bin", 65536)])
+
+        assert data == b"abcdef"
+        assert client.body is not None
+        assert client.body.read_sizes == [65536, 65536, 65536, 65536]

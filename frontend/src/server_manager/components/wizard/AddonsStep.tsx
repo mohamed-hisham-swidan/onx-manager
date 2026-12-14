@@ -10,8 +10,6 @@ interface AddonsStepProps {
   serverType: string;
   minecraftVersion: string;
   selectedAddons: SelectedWizardAddon[];
-  installModpack: boolean;
-  onToggleModpack: (enabled: boolean) => void;
   onChangeAddons: (addons: SelectedWizardAddon[]) => void;
   onNext: () => void;
   onSkip: () => void;
@@ -28,8 +26,6 @@ export function AddonsStep({
   serverType,
   minecraftVersion,
   selectedAddons,
-  installModpack,
-  onToggleModpack,
   onChangeAddons,
   onNext,
   onSkip,
@@ -134,7 +130,7 @@ export function AddonsStep({
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-lg font-semibold text-text-primary">
-            {isModded ? "Mods & Modpack (Optional)" : "Browse Plugins (Optional)"}
+            {isModded ? "Browse Mods (Optional)" : "Browse Plugins (Optional)"}
           </h3>
           <span className="rounded-full border border-border-default bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-text-secondary">
             {serverType} · MC {minecraftVersion || "latest"}
@@ -142,49 +138,10 @@ export function AddonsStep({
         </div>
         <p className="mt-1 text-xs text-text-muted">
           {isModded
-            ? "Attach a .mrpack / CurseForge modpack or pick individual Modrinth mods to install automatically after creating your server."
+            ? "Select Modrinth mods to download and install automatically once your server is created, or skip for now."
             : "Select Modrinth plugins to download and install automatically once your server is created, or skip for now."}
         </p>
       </div>
-
-      {isModded && (
-        <button
-          type="button"
-          data-testid="addons-modpack-toggle"
-          aria-pressed={installModpack}
-          onClick={() => onToggleModpack(!installModpack)}
-          className={`w-full text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-            installModpack
-              ? "border-accent-primary bg-accent-primary/10 ring-1 ring-accent-primary/30"
-              : "border-border-default bg-surface-card hover:bg-surface-hover"
-          }`}
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/15 text-accent-primary">
-                <Icon name="modrinth" size={18} />
-              </div>
-              <div className="min-w-0">
-                <div className="font-semibold text-sm text-text-primary">
-                  Install a Modpack (.mrpack / CurseForge)
-                </div>
-                <div className="text-xs text-text-muted">
-                  Opens the modpack installer right after your server is created.
-                </div>
-              </div>
-            </div>
-            <span
-              className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                installModpack
-                  ? "bg-accent-primary text-accent-contrast-text"
-                  : "border border-border-default bg-surface-page text-text-secondary"
-              }`}
-            >
-              {installModpack ? "Enabled" : "Optional"}
-            </span>
-          </div>
-        </button>
-      )}
 
       {selectedAddons.length > 0 && (
         <div

@@ -1,8 +1,11 @@
-import { useState, useEffect, useMemo, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { invalidateServerMutationQueries } from "@/services/queryClient";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { useCreateServer } from "@/server_manager/hooks/useServers";
 import { SoftwareStep } from "@/server_manager/components/wizard/SoftwareStep";
+import { ModpackStep } from "@/server_manager/components/wizard/ModpackStep";
 import { VersionStep } from "@/server_manager/components/wizard/VersionStep";
 import { ConfigStep } from "@/server_manager/components/wizard/ConfigStep";
 import { PropertiesStep } from "@/server_manager/components/wizard/PropertiesStep";
@@ -12,24 +15,61 @@ import {
   INITIAL_DATA,
   generateNextServerName,
   getWizardSteps,
+  type SelectedWizardModpack,
   type Step,
   type WizardData,
 } from "@/server_manager/components/wizard/types";
+import type { PreselectedModpackRouterState } from "@/server_manager/components/ModpackVersionModal";
 import { SoftwareInfo, type ProvisioningSnapshot } from "@/server_manager/types";
 import { Icon } from "@/components/ui/Icon";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
-import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
+import { useHostResources } from "@/server_manager/hooks/useHostResources";
+
+const MIN_RAM_MB = 512;
+const MODPACK_MIN_RAM_MB = 4096;
+const MODPACK_MAX_RAM_MB = 6144;
+
+type FinalizeStage = "commit" | "merge" | "delete" | "done";
+
+interface FinalizeJob {
+  serverId: string;
+  branchName: string;
+  stage: FinalizeStage;
+  commitMessage: string;
+  mergeMessage: string;
+  forceReason: string;
+  statusLabel: string;
+  titles: string[];
+  liveSync?: string;
+  liveSyncReason?: string;
+}
 
 export function CreateServerPage() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const queryClient = useQueryClient();
   const createServer = useCreateServer();
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const { data: hostBudget } = useHostResources();
 
-  const [step, setStep] = useState<Step>("software");
+  const preselectedModpack =
+    (location.state as { preselectedModpack?: PreselectedModpackRouterState } | null)
+      ?.preselectedModpack ?? null;
+
+  const [step, setStep] = useState<Step>(() => (preselectedModpack ? "config" : "software"));
   const [softwareList, setSoftwareList] = useState<SoftwareInfo[]>([]);
-  const [data, setData] = useState<WizardData>(INITIAL_DATA);
+  const [draft, setData] = useState<WizardData>(() =>
+    preselectedModpack
+      ? {
+          ...INITIAL_DATA,
+          serverType: preselectedModpack.loader,
+          minecraftVersion: preselectedModpack.minecraftVersion,
+          motd: preselectedModpack.title || INITIAL_DATA.motd,
+        }
+      : INITIAL_DATA,
+  );
   const [versionsRetryKey, setVersionsRetryKey] = useState(0);
   const [versionsState, setVersionsState] = useState<{
     key: string;
@@ -40,42 +80,73 @@ export function CreateServerPage() {
     versions: [],
     error: false,
   });
-  const expectedVersionsKey = `${data.serverType}:${versionsRetryKey}`;
-  const versionsLoading = Boolean(data.serverType) && versionsState.key !== expectedVersionsKey;
+  const expectedVersionsKey = `${draft.serverType}:${versionsRetryKey}`;
+  const versionsLoading = Boolean(draft.serverType) && versionsState.key !== expectedVersionsKey;
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
   const [createdSnapshot, setCreatedSnapshot] = useState<ProvisioningSnapshot | null>(null);
   const [dockerAvailable, setDockerAvailable] = useState<boolean | null>(null);
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
-  const [creationMode, setCreationMode] = useState<"standard" | "modpack">("standard");
+  const [creationMode, setCreationMode] = useState<"standard" | "modpack">(() =>
+    preselectedModpack ? "modpack" : "standard",
+  );
+  const [selectedModpack, setSelectedModpack] = useState<SelectedWizardModpack | null>(
+    () => preselectedModpack,
+  );
+  const [ramCustomized, setRamCustomized] = useState(false);
+  const modpackRamCeiling = hostBudget
+    ? Math.max(MIN_RAM_MB, Math.min(hostBudget.allocatable_ram_mb, hostBudget.available_ram_mb))
+    : MODPACK_MAX_RAM_MB;
+  const data = creationMode === "modpack" && !ramCustomized
+    ? {
+        ...draft,
+        minMemoryMb: Math.min(MODPACK_MIN_RAM_MB, modpackRamCeiling),
+        maxMemoryMb: Math.min(MODPACK_MAX_RAM_MB, modpackRamCeiling),
+      }
+    : draft;
+  const [modpackBranch, setModpackBranch] = useState<string | null>(null);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [modpackInstalled, setModpackInstalled] = useState(false);
+  const [modpackFinalizing, setModpackFinalizing] = useState(false);
+  const [modpackFinalizeError, setModpackFinalizeError] = useState<string | null>(null);
+  const [provisioningStatus, setProvisioningStatus] = useState<
+    "provisioning" | "completed" | "failed"
+  >("provisioning");
+  const hasAutoOpenedModpackRef = useRef<string | null>(null);
+  const hasInstalledAddonsRef = useRef<string | null>(null);
+  const modpackBranchRef = useRef<string | null>(null);
   const [installingAddons, setInstallingAddons] = useState(false);
+  const [addonFinalizing, setAddonFinalizing] = useState(false);
+  const [addonFinalizeError, setAddonFinalizeError] = useState<string | null>(null);
+  const [addonFinalizePending, setAddonFinalizePending] = useState(false);
+  const [addonFinalized, setAddonFinalized] = useState(false);
+  const [addonInstallSettled, setAddonInstallSettled] = useState(false);
+  const addonFinalizeRef = useRef<FinalizeJob | null>(null);
+  const modpackFinalizeRef = useRef<FinalizeJob | null>(null);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
   const [installedAddonTitles, setInstalledAddonTitles] = useState<string[]>([]);
   const [failedAddonTitles, setFailedAddonTitles] = useState<{ title: string; error: string }[]>([]);
   const nameTouchedRef = useRef(false);
 
-  const wizardSteps = useMemo(() => getWizardSteps(data.serverType), [data.serverType]);
+  const wizardSteps = useMemo(
+    () => getWizardSteps(data.serverType, creationMode),
+    [data.serverType, creationMode],
+  );
   const hasAddonsStep = wizardSteps.some((s) => s.key === "addons");
 
-  const visibleSoftwareList = useMemo(
-    () =>
-      creationMode === "modpack"
-        ? softwareList.filter((s) => isModpackSupportedLoader(s.type))
-        : softwareList,
-    [creationMode, softwareList]
-  );
-
-  const handleSelectCreationMode = (mode: "standard" | "modpack") => {
-    setCreationMode(mode);
-    if (
-      mode === "modpack" &&
-      data.serverType &&
-      !isModpackSupportedLoader(data.serverType)
-    ) {
-      setData((d) => ({ ...d, serverType: "", minecraftVersion: "", selectedAddons: [] }));
+  const handleSelectModpack = (pack: SelectedWizardModpack | null) => {
+    setSelectedModpack(pack);
+    if (!pack) {
+      setData((prev) => prev.motd === selectedModpack?.title ? { ...prev, motd: INITIAL_DATA.motd } : prev);
+      return;
     }
+    setData((prev) => ({
+      ...prev,
+      serverType: pack.loader,
+      minecraftVersion: pack.minecraftVersion,
+      motd: pack.title && pack.title !== selectedModpack?.title ? pack.title : prev.motd,
+      selectedAddons: [],
+    }));
   };
 
   useEffect(() => {
@@ -147,12 +218,17 @@ export function CreateServerPage() {
   }, [api, data.serverType, versionsRetryKey]);
 
   const portFetchedRef = useRef(false);
+  const portTouchedRef = useRef(false);
   useEffect(() => {
     if (step === "config" && !portFetchedRef.current) {
       portFetchedRef.current = true;
       api
         .getAvailablePort()
-        .then((r) => setData((d) => (d.port === 25565 ? { ...d, port: r.port } : d)))
+        .then((r) =>
+          setData((d) =>
+            !portTouchedRef.current && d.port === 25565 ? { ...d, port: r.port } : d,
+          ),
+        )
         .catch(() => {});
     }
   }, [api, step]);
@@ -161,16 +237,235 @@ export function CreateServerPage() {
     if ("name" in partial) {
       nameTouchedRef.current = true;
     }
+    if ("port" in partial) {
+      portTouchedRef.current = true;
+    }
+    if (!ramCustomized && ("minMemoryMb" in partial || "maxMemoryMb" in partial)) {
+      setRamCustomized(true);
+      setData((d) => ({
+        ...d,
+        minMemoryMb: data.minMemoryMb,
+        maxMemoryMb: data.maxMemoryMb,
+        ...partial,
+      }));
+      return;
+    }
     setData((d) => ({ ...d, ...partial }));
   };
+
+  // Advance one staged finalize job: commit the setup branch, merge it into
+  // main, then delete the setup branch. The job keeps its stage on failure so
+  // "Retry finalize" resumes where it stopped instead of starting over (a
+  // re-commit of an already-clean branch would be rejected, and a second
+  // merge of an already-merged branch must never happen). Delete failures
+  // are never swallowed: they keep the job at the delete stage for retry.
+  const advanceFinalizeJob = useCallback(
+    async (job: FinalizeJob) => {
+      if (job.stage === "commit") {
+        if (typeof api.createServerCommit === "function") {
+          try {
+            await api.createServerCommit(job.serverId, {
+              branch_name: job.branchName,
+              message: job.commitMessage,
+            });
+          } catch (commitErr) {
+            const msg = commitErr instanceof Error ? commitErr.message : "";
+            if (!/no changes to commit/i.test(msg)) throw commitErr;
+          }
+        }
+        job.stage = "merge";
+      }
+      if (job.stage === "merge") {
+        if (typeof api.mergeServerCommits !== "function") {
+          throw new Error(
+            "Merging into main is unavailable right now. Use Retry finalize to try again.",
+          );
+        }
+        const mergeRes = await api.mergeServerCommits(job.serverId, {
+          target_branch_name: "main",
+          source_branch_name: job.branchName,
+          message: job.mergeMessage,
+          force: true,
+          force_bypass_protection: true,
+          force_reason: job.forceReason,
+        });
+        job.liveSync = mergeRes?.live_sync;
+        job.liveSyncReason = mergeRes?.live_sync_reason;
+        if (job.liveSync === "pending") {
+          // Merged but not live yet: keep the job at the merge stage and do
+          // not delete the setup branch, so Retry finalize can re-run the
+          // merge and live deploy instead of stranding a half-applied setup.
+          throw new Error(
+            job.liveSyncReason
+              ? `Merged into main, but the changes are not live yet: ${job.liveSyncReason}`
+              : "Merged into main, but the changes are not live yet. Use Retry finalize to apply them before opening the server.",
+          );
+        }
+        job.stage = "delete";
+      }
+      if (job.stage === "delete") {
+        if (typeof api.deleteServerBranch === "function") {
+          await api.deleteServerBranch(job.serverId, job.branchName);
+        }
+        job.stage = "done";
+      }
+    },
+    [api],
+  );
+
+  const finalizeInitialAddons = useCallback(async (): Promise<boolean> => {
+    const job = addonFinalizeRef.current;
+    if (!job) return false;
+    setAddonFinalizing(true);
+    setAddonFinalizeError(null);
+    setAddonInstallStatus(job.statusLabel);
+    try {
+      await advanceFinalizeJob(job);
+      addonFinalizeRef.current = null;
+      setAddonFinalizePending(false);
+      setAddonFinalized(true);
+      if (job.titles.length > 0) {
+        setInstalledAddonTitles([...job.titles]);
+      }
+      void invalidateServerMutationQueries(queryClient, job.serverId);
+      return true;
+    } catch (finalizeErr) {
+      setAddonFinalizeError(
+        finalizeErr instanceof Error
+          ? finalizeErr.message
+          : "Failed to save your initial add-ons to main. Use Retry finalize to try again.",
+      );
+      return false;
+    } finally {
+      setAddonFinalizing(false);
+      setAddonInstallStatus(null);
+    }
+  }, [advanceFinalizeJob, queryClient]);
+
+  const installSelectedAddons = useCallback(
+    async (targetServerId: string, isCancelled?: () => boolean) => {
+      if (data.selectedAddons.length === 0 || !api.installFromMarketplace) return;
+      hasInstalledAddonsRef.current = targetServerId;
+      setInstallingAddons(true);
+      const installed: string[] = [];
+      const failed: { title: string; error: string }[] = [];
+
+      const useBranchWorkflow = data.mode === "advanced";
+      const setupBranch = "setup-initial-addons";
+      let branchReady = !useBranchWorkflow;
+
+      if (useBranchWorkflow) {
+        setAddonInstallStatus("Preparing add-ons workspace...");
+        try {
+          await api.createServerBranch(targetServerId, { name: setupBranch });
+          branchReady = true;
+        } catch (branchErr) {
+          const msg =
+            branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
+          for (const addon of data.selectedAddons) {
+            failed.push({ title: addon.title, error: msg });
+          }
+        }
+      }
+
+      if (branchReady) {
+        for (let i = 0; i < data.selectedAddons.length; i += 1) {
+          if (isCancelled?.()) return;
+          const addon = data.selectedAddons[i];
+          setAddonInstallStatus(
+            `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
+          );
+          try {
+            if (useBranchWorkflow) {
+              await api.installFromMarketplace(
+                targetServerId,
+                {
+                  project_id: addon.project_id,
+                  minecraft_version: data.minecraftVersion || undefined,
+                },
+                setupBranch,
+              );
+            } else {
+              await api.installFromMarketplace(targetServerId, {
+                project_id: addon.project_id,
+                minecraft_version: data.minecraftVersion || undefined,
+              });
+            }
+            installed.push(addon.title);
+          } catch (addonErr) {
+            failed.push({
+              title: addon.title,
+              error: addonErr instanceof Error ? addonErr.message : "Install failed",
+            });
+          }
+        }
+
+        if (useBranchWorkflow && installed.length > 0) {
+          const hasMods = data.selectedAddons.some((a) => a.project_type === "mod");
+          addonFinalizeRef.current = {
+            serverId: targetServerId,
+            branchName: setupBranch,
+            stage: "commit",
+            commitMessage: `chore(addons): install initial add-ons (${installed.join(", ")})`,
+            mergeMessage: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
+            forceReason: "Initial server creation add-on setup",
+            statusLabel: hasMods
+              ? "Saving & applying initial add-ons to main…"
+              : "Saving & applying initial plugins to main…",
+            titles: [...installed],
+          };
+          setAddonFinalizePending(true);
+          setFailedAddonTitles(failed);
+          await finalizeInitialAddons();
+        } else if (useBranchWorkflow) {
+          // Nothing installed: clean up the empty setup branch. If cleanup
+          // itself fails, keep a delete-stage job so retry can finish it.
+          addonFinalizeRef.current = {
+            serverId: targetServerId,
+            branchName: setupBranch,
+            stage: "delete",
+            commitMessage: "",
+            mergeMessage: "",
+            forceReason: "Initial server creation add-on setup",
+            statusLabel: "Saving & applying initial plugins to main…",
+            titles: [],
+          };
+          setAddonFinalizePending(true);
+          setFailedAddonTitles(failed);
+          await finalizeInitialAddons();
+        } else {
+          setInstalledAddonTitles(installed);
+          setFailedAddonTitles(failed);
+          if (installed.length > 0) {
+            void invalidateServerMutationQueries(queryClient, targetServerId);
+          }
+        }
+      } else {
+        setFailedAddonTitles(failed);
+      }
+
+      if (!isCancelled?.()) {
+        setAddonInstallSettled(true);
+        setInstallingAddons(false);
+        setAddonInstallStatus(null);
+      }
+    },
+    [api, data.minecraftVersion, data.mode, data.selectedAddons, finalizeInitialAddons, queryClient],
+  );
 
   const handleCreate = async () => {
     setError("");
     setInstalledAddonTitles([]);
     setFailedAddonTitles([]);
     setAddonInstallStatus(null);
+    setAddonFinalizeError(null);
+    setAddonFinalizePending(false);
+    setAddonFinalized(false);
+    setAddonInstallSettled(false);
+    addonFinalizeRef.current = null;
+    modpackFinalizeRef.current = null;
     try {
-      const minMem = Math.max(512, Number(data.minMemoryMb) || 1024);
+      const minMem = Math.max(MIN_RAM_MB, Number(data.minMemoryMb) || 1024);
       const maxMem = Math.max(minMem, Number(data.maxMemoryMb) || 2048);
       const result = await createServer.mutateAsync({
         name: data.name,
@@ -214,101 +509,44 @@ export function CreateServerPage() {
         });
       }
 
-      if (data.selectedAddons.length > 0 && api.installFromMarketplace) {
-        setInstallingAddons(true);
-        const installed: string[] = [];
-        const failed: { title: string; error: string }[] = [];
+      const initialProvStatus: "provisioning" | "completed" | "failed" =
+        !rawSnap || typeof rawSnap !== "object"
+          ? "completed"
+          : rawSnap.status === "completed"
+            ? "completed"
+            : rawSnap.status === "failed"
+              ? "failed"
+              : "provisioning";
 
-        const useBranchWorkflow = data.mode === "advanced";
-        const setupBranch = "setup-initial-addons";
-        let branchReady = !useBranchWorkflow;
-
-        if (useBranchWorkflow) {
-          setAddonInstallStatus("Preparing add-ons workspace...");
-          try {
-            await api.createServerBranch(newServerId, { name: setupBranch });
-            branchReady = true;
-          } catch (branchErr) {
-            const msg =
-              branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
-            for (const addon of data.selectedAddons) {
-              failed.push({ title: addon.title, error: msg });
-            }
-          }
-        }
-
-        if (branchReady) {
-          for (let i = 0; i < data.selectedAddons.length; i += 1) {
-            const addon = data.selectedAddons[i];
-            setAddonInstallStatus(
-              `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
-            );
-            try {
-              if (useBranchWorkflow) {
-                await api.installFromMarketplace(
-                  newServerId,
-                  {
-                    project_id: addon.project_id,
-                    minecraft_version: data.minecraftVersion || undefined,
-                  },
-                  setupBranch,
-                );
-              } else {
-                await api.installFromMarketplace(newServerId, {
-                  project_id: addon.project_id,
-                  minecraft_version: data.minecraftVersion || undefined,
-                });
-              }
-              installed.push(addon.title);
-            } catch (addonErr) {
-              failed.push({
-                title: addon.title,
-                error: addonErr instanceof Error ? addonErr.message : "Install failed",
-              });
-            }
-          }
-
-          if (useBranchWorkflow && installed.length > 0) {
-            setAddonInstallStatus("Saving add-ons to your server...");
-            try {
-              await api.createServerCommit(newServerId, {
-                branch_name: setupBranch,
-                message: `chore(addons): install initial add-ons (${installed.join(", ")})`,
-              });
-              await api.mergeServerCommits(newServerId, {
-                target_branch_name: "main",
-                source_branch_name: setupBranch,
-                message: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
-                force: true,
-                force_bypass_protection: true,
-                force_reason: "Initial server creation add-on setup",
-              });
-              await api.deleteServerBranch(newServerId, setupBranch).catch(() => {});
-            } catch (mergeErr) {
-              const mergeMsg =
-                mergeErr instanceof Error
-                  ? mergeErr.message
-                  : "Failed to save add-ons to your server";
-              for (const title of installed) {
-                failed.push({ title, error: mergeMsg });
-              }
-              installed.length = 0;
-            }
-          } else if (useBranchWorkflow && installed.length === 0) {
-            await api.deleteServerBranch(newServerId, setupBranch).catch(() => {});
-          }
-        }
-
-        setInstalledAddonTitles(installed);
-        setFailedAddonTitles(failed);
-        setInstallingAddons(false);
-        setAddonInstallStatus(null);
+      hasInstalledAddonsRef.current = null;
+      if (
+        initialProvStatus === "completed" &&
+        data.selectedAddons.length > 0 &&
+        typeof api.installFromMarketplace === "function"
+      ) {
+        await installSelectedAddons(newServerId);
       }
 
+      let preparedModpackBranch: string | null = null;
+      if (
+        creationMode === "modpack" &&
+        initialProvStatus === "completed" &&
+        data.mode === "advanced" &&
+        typeof api.createServerBranch === "function"
+      ) {
+        try {
+          await api.createServerBranch(newServerId, { name: "modpack-setup" });
+          preparedModpackBranch = "modpack-setup";
+        } catch {
+          preparedModpackBranch = null;
+        }
+      }
+      modpackBranchRef.current = preparedModpackBranch;
+      setModpackBranch(preparedModpackBranch);
+      setModpackInstalled(false);
+      hasAutoOpenedModpackRef.current = null;
+      setProvisioningStatus(initialProvStatus);
       setStep("done");
-      if (creationMode === "modpack") {
-        setIsModpackWizardOpen(true);
-      }
     } catch (e) {
       if (e instanceof ApiError) {
         if (e.code === "INFRASTRUCTURE_ERROR") {
@@ -344,8 +582,195 @@ export function CreateServerPage() {
     }
   };
 
+  // Install optional selected add-ons once async provisioning completes.
+  useEffect(() => {
+    if (
+      step !== "done" ||
+      !createdId ||
+      provisioningStatus !== "completed" ||
+      data.selectedAddons.length === 0 ||
+      typeof api.installFromMarketplace !== "function" ||
+      hasInstalledAddonsRef.current === createdId
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void installSelectedAddons(createdId, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [step, createdId, provisioningStatus, data.selectedAddons, api, installSelectedAddons]);
+
+  // Auto-open the modpack installer once async provisioning finishes.
+  useEffect(() => {
+    if (
+      step !== "done" ||
+      !createdId ||
+      creationMode !== "modpack" ||
+      modpackInstalled ||
+      provisioningStatus !== "completed" ||
+      hasAutoOpenedModpackRef.current === createdId
+    ) {
+      return;
+    }
+    hasAutoOpenedModpackRef.current = createdId;
+    let cancelled = false;
+    const ensureBranchAndOpen = async () => {
+      if (
+        data.mode === "advanced" &&
+        !modpackBranchRef.current &&
+        typeof api.createServerBranch === "function"
+      ) {
+        try {
+          await api.createServerBranch(createdId, { name: "modpack-setup" });
+          if (!cancelled) {
+            modpackBranchRef.current = "modpack-setup";
+            setModpackBranch("modpack-setup");
+          }
+        } catch {
+          // Proceed even if branch already exists or creation is unavailable.
+        }
+      }
+      if (!cancelled) {
+        setIsModpackWizardOpen(true);
+      }
+    };
+    void ensureBranchAndOpen();
+    return () => {
+      cancelled = true;
+    };
+  }, [step, createdId, creationMode, modpackInstalled, provisioningStatus, data.mode, api]);
+
+  const finalizeModpackBranch = async () => {
+    const branchName = modpackBranchRef.current;
+    if (!createdId || !branchName || data.mode !== "advanced") {
+      setModpackInstalled(true);
+      return;
+    }
+    if (!modpackFinalizeRef.current) {
+      modpackFinalizeRef.current = {
+        serverId: createdId,
+        branchName,
+        stage: "commit",
+        commitMessage: "Install initial modpack",
+        mergeMessage: "chore(modpack): merge initial modpack into main",
+        forceReason: "Initial server creation modpack setup",
+        statusLabel: "Saving & applying initial modpack to main…",
+        titles: [],
+      };
+    }
+    setModpackFinalizing(true);
+    setModpackFinalizeError(null);
+    try {
+      await advanceFinalizeJob(modpackFinalizeRef.current);
+      modpackFinalizeRef.current = null;
+      modpackBranchRef.current = null;
+      setModpackBranch(null);
+      setModpackInstalled(true);
+      void invalidateServerMutationQueries(queryClient, createdId);
+    } catch (finalizeErr) {
+      setModpackFinalizeError(
+        finalizeErr instanceof Error
+          ? finalizeErr.message
+          : "Failed to finalize your modpack onto main. Use Retry finalize to try again.",
+      );
+    } finally {
+      setModpackFinalizing(false);
+    }
+  };
+
+  const handleModpackInstalled = () => {
+    if (
+      data.mode === "advanced" &&
+      modpackBranchRef.current &&
+      typeof api.mergeServerCommits === "function"
+    ) {
+      void finalizeModpackBranch();
+      return;
+    }
+    setModpackInstalled(true);
+    if (createdId) {
+      void invalidateServerMutationQueries(queryClient, createdId);
+    }
+  };
+
+  const isModpackAwaitingInstall = creationMode === "modpack" && !modpackInstalled;
+  const isModpackWaitingProvisioning =
+    isModpackAwaitingInstall && provisioningStatus === "provisioning";
+
+  // Navigation to the console stays blocked until the initial add-ons (or
+  // modpack) have been committed, merged into main, deployed live, and the
+  // temporary setup branch deleted. A failed finalize keeps the block (and
+  // its Retry) in place instead of letting the user into a half-set-up server.
+  const needsAdvancedAddons =
+    data.mode === "advanced" &&
+    data.selectedAddons.length > 0 &&
+    typeof api.installFromMarketplace === "function";
+  const addonCreationBlocked =
+    needsAdvancedAddons &&
+    !addonFinalized &&
+    (addonFinalizePending || !addonInstallSettled);
+  const modpackCreationBlocked =
+    creationMode === "modpack" && data.mode === "advanced" && !modpackInstalled;
+  const creationBlocked = addonCreationBlocked || modpackCreationBlocked;
+  const showCreationChecklist = needsAdvancedAddons || creationMode === "modpack";
+
+  type CreationStageStatus = "done" | "active" | "pending" | "failed";
+  const creationStages: Array<{ label: string; status: CreationStageStatus }> = [
+    {
+      label: "Creating server",
+      status:
+        provisioningStatus === "failed"
+          ? "failed"
+          : provisioningStatus === "completed"
+            ? "done"
+            : "active",
+    },
+    {
+      label: "Installing selected plugins / mods",
+      status:
+        creationMode === "modpack"
+          ? modpackInstalled || modpackFinalizing || modpackFinalizeError
+            ? "done"
+            : provisioningStatus === "completed"
+              ? "active"
+              : "pending"
+          : addonFinalized || addonInstallSettled || installedAddonTitles.length > 0
+            ? "done"
+            : installingAddons && !addonFinalizing
+              ? "active"
+              : "pending",
+    },
+    {
+      label: "Applying changes to main",
+      status:
+        addonFinalizeError || modpackFinalizeError
+          ? "failed"
+          : addonFinalizing ||
+              modpackFinalizing ||
+              addonFinalizePending ||
+              (creationMode === "modpack" &&
+                data.mode === "advanced" &&
+                modpackFinalizeError)
+            ? "active"
+            : (needsAdvancedAddons && addonFinalized) ||
+                (creationMode === "modpack" && modpackInstalled)
+              ? "done"
+              : "pending",
+    },
+    {
+      label: "Ready",
+      status:
+        provisioningStatus === "completed" &&
+        !addonCreationBlocked &&
+        !(creationMode === "modpack" && !modpackInstalled)
+          ? "done"
+          : "pending",
+    },
+  ];
+
   return (
-    <div className="max-w-3xl mx-auto">
+    <div className="w-full min-w-0 max-w-3xl mx-auto">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text-primary">Create Server</h2>
         <button
@@ -423,70 +848,40 @@ export function CreateServerPage() {
       )}
 
       {step === "software" && (
-        <div className="space-y-4">
-          <div
-            data-testid="creation-mode-selector"
-            className="grid grid-cols-1 sm:grid-cols-2 gap-3"
-          >
-            <button
-              type="button"
-              data-testid="creation-mode-standard"
-              aria-pressed={creationMode === "standard"}
-              onClick={() => handleSelectCreationMode("standard")}
-              className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-                creationMode === "standard"
-                  ? "border-accent-primary bg-accent-primary/10"
-                  : "border-border-default bg-surface-card hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 font-semibold text-sm text-text-primary">
-                <Icon name="server" size={16} className="text-accent-primary" />
-                <span>Standard Server</span>
-              </div>
-              <p className="mt-1 text-xs text-text-muted">
-                Configure a new Minecraft server and pick any available server software manually.
-              </p>
-            </button>
-            <button
-              type="button"
-              data-testid="creation-mode-modpack"
-              aria-pressed={creationMode === "modpack"}
-              onClick={() => handleSelectCreationMode("modpack")}
-              className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-                creationMode === "modpack"
-                  ? "border-accent-primary bg-accent-primary/10"
-                  : "border-border-default bg-surface-card hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 font-semibold text-sm text-text-primary">
-                <Icon name="modrinth" size={16} className="text-accent-primary" />
-                <span>Install Modpack</span>
-              </div>
-              <p className="mt-1 text-xs text-text-muted">
-                Create a modded server, then upload and install a .mrpack or .zip modpack.
-              </p>
-            </button>
-          </div>
+        <SoftwareStep
+          softwareList={softwareList}
+          selected={data.serverType}
+          modpackSelected={creationMode === "modpack"}
+          onSelectModpack={() => {
+            setCreationMode("modpack");
+            setStep("modpack");
+          }}
+          onSelect={(t) => {
+            setCreationMode("standard");
+            handleSelectModpack(null);
+            const shouldRefetchSame =
+              data.serverType === t &&
+              (versionsState.error || versionsState.versions.length === 0);
+            if (shouldRefetchSame) {
+              setVersionsRetryKey((k) => k + 1);
+            }
+            update({
+              serverType: t,
+              minecraftVersion: "",
+              ...(data.serverType !== t ? { selectedAddons: [] } : {}),
+            });
+            setStep("version");
+          }}
+        />
+      )}
 
-          <SoftwareStep
-            softwareList={visibleSoftwareList}
-            selected={data.serverType}
-            onSelect={(t) => {
-              const shouldRefetchSame =
-                data.serverType === t &&
-                (versionsState.error || versionsState.versions.length === 0);
-              if (shouldRefetchSame) {
-                setVersionsRetryKey((k) => k + 1);
-              }
-              update({
-                serverType: t,
-                minecraftVersion: "",
-                ...(data.serverType !== t ? { selectedAddons: [] } : {}),
-              });
-              setStep("version");
-            }}
-          />
-        </div>
+      {step === "modpack" && (
+        <ModpackStep
+          selectedModpack={selectedModpack}
+          onSelectModpack={handleSelectModpack}
+          onNext={() => setStep("config")}
+          onBack={() => setStep("software")}
+        />
       )}
 
       {step === "version" && (
@@ -508,11 +903,12 @@ export function CreateServerPage() {
       {step === "config" && (
         <ConfigStep
           data={data}
+          hostBudget={hostBudget}
           dockerAvailable={dockerAvailable}
           advancedEnabled={advancedEnabled}
           onChange={update}
           onNext={() => setStep("properties")}
-          onBack={() => setStep("version")}
+          onBack={() => setStep(creationMode === "modpack" ? "modpack" : "version")}
         />
       )}
 
@@ -530,8 +926,6 @@ export function CreateServerPage() {
           serverType={data.serverType}
           minecraftVersion={data.minecraftVersion}
           selectedAddons={data.selectedAddons}
-          installModpack={creationMode === "modpack"}
-          onToggleModpack={(enabled) => setCreationMode(enabled ? "modpack" : "standard")}
           onChangeAddons={(selectedAddons) => update({ selectedAddons })}
           onNext={() => setStep("review")}
           onSkip={() => {
@@ -547,6 +941,7 @@ export function CreateServerPage() {
           data={data}
           creating={createServer.isPending || installingAddons}
           installModpack={creationMode === "modpack"}
+          selectedModpack={creationMode === "modpack" ? selectedModpack : null}
           statusMessage={addonInstallStatus}
           onCreate={handleCreate}
           onBack={() => setStep(hasAddonsStep ? "addons" : "properties")}
@@ -557,18 +952,34 @@ export function CreateServerPage() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-card px-5 py-4 shadow-xs">
             <div className="flex items-center gap-3">
-              <span className="flex h-8 w-8 items-center justify-center rounded-full bg-status-success-bg text-status-success">
-                <Icon name="check" size={18} />
+              <span
+                className={`flex h-8 w-8 items-center justify-center rounded-full ${
+                  isModpackWaitingProvisioning
+                    ? "bg-status-info-bg text-status-info"
+                    : "bg-status-success-bg text-status-success"
+                }`}
+              >
+                {isModpackWaitingProvisioning ? (
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+                ) : (
+                  <Icon name="check" size={18} />
+                )}
               </span>
               <div>
                 <h3 className="text-base font-semibold text-text-primary">
-                  {modpackInstalled ? "Server & Modpack Ready" : "Server Created"}
+                  {modpackInstalled
+                    ? "Server & Modpack Ready"
+                    : isModpackWaitingProvisioning
+                      ? "Setting Up Server…"
+                      : "Server Created"}
                 </h3>
                 <p className="text-xs text-text-muted">
                   {creationMode === "modpack"
                     ? modpackInstalled
                       ? `${data.name} is set up and your modpack has been installed.`
-                      : `${data.name} is ready. Upload and install your .mrpack or CurseForge modpack below.`
+                      : isModpackWaitingProvisioning
+                        ? `Finishing ${data.serverType} setup before installing your modpack.`
+                        : `${data.name} is ready. Install your selected modpack before starting the server.`
                     : installedAddonTitles.length > 0
                       ? `${data.name} is ready with ${installedAddonTitles.length} installed (${installedAddonTitles.join(", ")}).`
                       : `${data.name} setup summary and live progress.`}
@@ -576,16 +987,52 @@ export function CreateServerPage() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {creationMode === "modpack" && (
-                <button
-                  type="button"
-                  data-testid="open-modpack-installer-btn"
-                  onClick={() => setIsModpackWizardOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  <Icon name="download" size={14} />
-                  {modpackInstalled ? "Re-run Modpack Installer" : "Install Modpack"}
-                </button>
+              {creationMode === "modpack" && !modpackInstalled && provisioningStatus === "completed" && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="open-modpack-installer-btn"
+                    onClick={() => setIsModpackWizardOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors shadow-xs cursor-pointer"
+                  >
+                    <Icon name="download" size={14} />
+                    {selectedModpack ? "Install Selected Modpack" : "Install Modpack"}
+                  </button>
+                  {createdId && !modpackCreationBlocked && (
+                    <button
+                      type="button"
+                      data-testid="skip-modpack-open-console-btn"
+                      onClick={() => navigate(`/servers/${createdId}/console`)}
+                      className="px-3 py-2 rounded-lg text-xs font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+                    >
+                      Skip modpack &amp; open console
+                    </button>
+                  )}
+                </>
+              )}
+              {creationMode === "modpack" && modpackInstalled && (
+                <>
+                  {createdId && (
+                    <button
+                      type="button"
+                      data-testid="done-open-console-btn"
+                      onClick={() => navigate(`/servers/${createdId}/console`)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors shadow-xs cursor-pointer"
+                    >
+                      <Icon name="terminal" size={14} />
+                      Open Console
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="open-modpack-installer-btn"
+                    onClick={() => setIsModpackWizardOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <Icon name="download" size={14} />
+                    Re-run Modpack Installer
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -596,6 +1043,131 @@ export function CreateServerPage() {
               </button>
             </div>
           </div>
+
+          {showCreationChecklist && (
+            <div
+              data-testid="creation-progress-checklist"
+              className="rounded-xl border border-border-default bg-surface-card px-4 py-3"
+            >
+              <ol className="space-y-1.5">
+                {creationStages.map((stage) => (
+                  <li
+                    key={stage.label}
+                    data-testid={`creation-stage-${stage.label}`}
+                    data-status={stage.status}
+                    className="flex items-center gap-2.5 text-sm"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      {stage.status === "done" ? (
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-status-success-bg text-status-success">
+                          <Icon name="check" size={12} />
+                        </span>
+                      ) : stage.status === "active" ? (
+                        <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+                      ) : stage.status === "failed" ? (
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-status-danger-bg text-status-danger">
+                          <Icon name="x" size={12} />
+                        </span>
+                      ) : (
+                        <span className="h-1.5 w-1.5 rounded-full bg-text-muted/50" />
+                      )}
+                    </span>
+                    <span
+                      className={
+                        stage.status === "active" || stage.status === "failed"
+                          ? "font-medium text-text-primary"
+                          : stage.status === "done"
+                            ? "text-text-secondary"
+                            : "text-text-muted"
+                      }
+                    >
+                      {stage.label}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+
+          {isModpackWaitingProvisioning && (
+            <div
+              role="status"
+              data-testid="modpack-waiting-provisioning-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>
+                Setting up {data.serverType}… Modpack installer will open automatically once setup
+                finishes.
+              </span>
+            </div>
+          )}
+
+          {modpackFinalizing && (
+            <div
+              role="status"
+              data-testid="modpack-finalizing-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>Finalizing modpack onto main branch…</span>
+            </div>
+          )}
+
+          {modpackFinalizeError && (
+            <div
+              role="alert"
+              data-testid="modpack-finalize-error"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/30 bg-status-warning-bg px-4 py-3 text-left text-xs text-status-warning"
+            >
+              <span>
+                Your modpack is installed on a temporary branch, but it has not been merged into
+                main yet. {modpackFinalizeError}
+              </span>
+              <button
+                type="button"
+                data-testid="retry-modpack-finalize-btn"
+                onClick={() => void finalizeModpackBranch()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Retry finalize
+              </button>
+            </div>
+          )}
+
+          {addonFinalizing && (
+            <div
+              role="status"
+              data-testid="addons-finalizing-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>{addonInstallStatus ?? "Saving & applying initial plugins to main…"}</span>
+            </div>
+          )}
+
+          {addonFinalizeError && (
+            <div
+              role="alert"
+              data-testid="addons-finalize-error"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/30 bg-status-warning-bg px-4 py-3 text-left text-xs text-status-warning"
+            >
+              <span>
+                Your initial add-ons need one more step to finish setting up.{" "}
+                {addonFinalizeError}
+              </span>
+              {addonFinalizePending && (
+                <button
+                  type="button"
+                  data-testid="retry-addons-finalize-btn"
+                  onClick={() => void finalizeInitialAddons()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Retry finalize
+                </button>
+              )}
+            </div>
+          )}
 
           {failedAddonTitles.length > 0 && (
             <div
@@ -625,6 +1197,10 @@ export function CreateServerPage() {
               port={Number(data.port) || 25565}
               initialSnapshot={createdSnapshot}
               enablePollingFallback
+              hideCompletionActions={
+                creationBlocked || installingAddons || isModpackAwaitingInstall
+              }
+              onStatusChange={setProvisioningStatus}
               onOpenConsole={() => navigate(`/servers/${createdId}/console`)}
             />
           )}
@@ -632,9 +1208,18 @@ export function CreateServerPage() {
           {createdId && creationMode === "modpack" && (
             <ModpackInstallWizardModal
               serverId={createdId}
+              branch={modpackBranch ?? undefined}
+              serverMode={data.mode}
+              serverStatus="stopped"
+              initialFile={selectedModpack?.source === "file" ? selectedModpack.file : null}
+              initialModrinthVersion={
+                selectedModpack?.source === "modrinth"
+                  ? selectedModpack
+                  : null
+              }
               isOpen={isModpackWizardOpen}
               onClose={() => setIsModpackWizardOpen(false)}
-              onInstalled={() => setModpackInstalled(true)}
+              onInstalled={() => handleModpackInstalled()}
             />
           )}
         </div>

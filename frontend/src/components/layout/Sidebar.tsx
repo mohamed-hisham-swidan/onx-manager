@@ -1,4 +1,4 @@
-import React, { useContext, useRef, useEffect } from "react";
+import React, { useContext, useRef, useEffect, useState } from "react";
 import { NavLink, Link } from "react-router-dom";
 import { QueryClientContext } from "@tanstack/react-query";
 import { useUIStore } from "@/stores/uiStore";
@@ -37,6 +37,7 @@ const GLOBAL_NAV_ITEMS: { to: string; label: string; icon: IconName; end?: boole
   { to: "/backups", label: "Backups", icon: "backup" },
   { to: "/marketplace", label: "Marketplace", icon: "store" },
   { to: "/settings", label: "Settings", icon: "settings" },
+  { to: "/info", label: "Info", icon: "info" },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
@@ -54,6 +55,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
 
   const asideRef = useRef<HTMLElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? !window.matchMedia("(max-width: 1023px)").matches
+      : true,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(!e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const isSidebarVisible = isDesktop ? sidebarOpen : mobileSidebarOpen;
+
+  useEffect(() => {
+    const el = asideRef.current;
+    if (!el) return;
+    el.inert = !isSidebarVisible;
+  }, [isSidebarVisible]);
 
   useBodyScrollLock(mobileSidebarOpen);
 
@@ -112,7 +134,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
       {/* Mobile backdrop */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-30 bg-surface-overlay backdrop-blur-xs lg:hidden"
           onClick={() => setMobileSidebarOpen(false)}
           aria-hidden="true"
         />
@@ -121,6 +143,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
       <aside
         ref={asideRef}
         tabIndex={-1}
+        aria-hidden={!isSidebarVisible ? "true" : undefined}
         style={
           !isServerContext
             ? ({
@@ -171,7 +194,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
                       <ServerNavLink
                         to={withBranch(`/servers/${serverContext.serverId}/console`)}
                         label="Console"
-                        icon="dashboard"
+                        icon="terminal"
                         onNavigate={handleNavigate}
                       />
                     )}
@@ -207,7 +230,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
                         <ServerNavLink
                           to={withBranch(`/servers/${serverContext.serverId}/mods`)}
                           label="Mods"
-                          icon="plugin"
+                          icon="mod"
                           onNavigate={handleNavigate}
                         />
                       )}
@@ -233,7 +256,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
                     <ServerNavLink
                       to={withBranch(`/servers/${serverContext.serverId}/network`)}
                       label="Network & Exposure"
-                      icon="activity"
+                      icon="network"
                       onNavigate={handleNavigate}
                     />
                   )}

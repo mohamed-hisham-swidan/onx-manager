@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
@@ -83,51 +83,52 @@ export function OnlinePlayersCard({
     },
   });
 
-  const refreshRoster = useCallback(() => {
-    if (!isRunning || !canConsole || listMutation.isPending) return;
-    listMutation.mutate();
-  }, [isRunning, canConsole, listMutation]);
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const expanded = open && isRunning && canConsole;
+  useEffect(() => {
+    if (!expanded) return;
+    const outside = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [expanded]);
 
-  const activeRoster = isRunning ? roster : null;
-  const effectiveCount = isRunning ? (activeRoster?.online ?? livePlayersCount ?? 0) : 0;
-  const effectiveMax = activeRoster?.max ?? maxPlayers;
-
+  const activeRoster = expanded && !listMutation.isPending && !listMutation.isError ? roster : null;
+  const count = activeRoster?.online ?? livePlayersCount;
   return (
-    <div
-      data-testid="online-players-card"
-      className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-2.5"
-    >
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
-          <Icon name="users" size={14} className="text-accent-primary" />
-          <span>Players</span>
-        </h3>
-        <div className="flex items-center gap-2">
-          <span
-            data-testid="online-players-count"
-            className="font-mono text-xs font-bold tabular-nums text-text-primary"
-          >
-            {isRunning ? `${effectiveCount} / ${effectiveMax}` : "—"}
-          </span>
-          {isRunning && canConsole && (
-            <button
-              type="button"
-              data-testid="refresh-players-btn"
-              disabled={listMutation.isPending}
-              onClick={refreshRoster}
-              className="p-1 rounded-md text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors disabled:opacity-40 cursor-pointer"
-              title="Fetch online player list via RCON"
-              aria-label="Refresh online players"
-            >
-              <Icon name="restart" size={12} />
+    <div ref={root} data-testid="online-players-card" className="relative min-w-0"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && expanded) {
+          setOpen(false);
+          trigger.current?.focus();
+        }
+      }}>
+      <button type="button" ref={trigger} data-testid="refresh-players-btn"
+        disabled={!isRunning || !canConsole} aria-expanded={expanded}
+        className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-text-secondary enabled:cursor-pointer enabled:hover:bg-surface-hover"
+        onClick={() => {
+          if (!expanded && !listMutation.isPending) listMutation.mutate();
+          setOpen(!expanded);
+        }}>
+        <Icon name="users" size={14} /> Players
+        <span data-testid="online-players-count" className="font-mono font-semibold tabular-nums text-text-primary">
+          {isRunning && count != null ? `${count} / ${activeRoster?.max ?? maxPlayers}` : "—"}
+        </span>
+        {isRunning && canConsole && <Icon name={expanded ? "chevron-down" : "chevron-up"} size={12} />}
+      </button>
+      {expanded && (
+        <div role="region" aria-label="Online players" className="absolute bottom-full right-0 z-20 mb-2 w-64 max-w-[80vw] space-y-2 rounded-xl border border-border-default bg-surface-card p-3 text-xs text-text-secondary shadow-lg">
+          <div className="flex items-center justify-between">
+            <strong>Online players</strong>
+            <button type="button" aria-label="Refresh online players" className="rounded p-1 hover:bg-surface-hover" disabled={listMutation.isPending} onClick={() => listMutation.mutate()}>
+              <Icon name="restart" size={14} />
             </button>
-          )}
-        </div>
-      </div>
-
-      {!isRunning ? (
-        <p className="text-xs text-text-muted">Server offline</p>
-      ) : activeRoster && activeRoster.names.length > 0 ? (
+          </div>
+          {listMutation.isPending ? <p>Loading roster…</p> : !activeRoster ? <p>Roster unavailable</p>
+            : activeRoster.names.length > 0 ? (
         <ul className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
           {activeRoster.names.map((player) => (
             <li
@@ -162,25 +163,8 @@ export function OnlinePlayersCard({
             </li>
           ))}
         </ul>
-      ) : effectiveCount > 0 ? (
-        <div className="flex items-center justify-between gap-2 text-xs text-text-muted">
-          <span>
-            {effectiveCount} {effectiveCount === 1 ? "player" : "players"} connected
-          </span>
-          {canConsole && (
-            <button
-              type="button"
-              data-testid="load-players-list-btn"
-              disabled={listMutation.isPending}
-              onClick={refreshRoster}
-              className="text-accent-primary hover:underline font-medium cursor-pointer disabled:opacity-50"
-            >
-              {listMutation.isPending ? "Loading..." : "Show roster"}
-            </button>
-          )}
+          ) : <p>{activeRoster.online ? "Player names unavailable" : "No players online"}</p>}
         </div>
-      ) : (
-        <p className="text-xs text-text-muted">No players online</p>
       )}
 
       <ConfirmDialog

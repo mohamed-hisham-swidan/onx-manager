@@ -15,7 +15,7 @@ class GetSystemStatusQuery(Query):
 
 
 class GetSystemStatusHandler(QueryHandler[GetSystemStatusQuery]):
-    async def handle(self, query: GetSystemStatusQuery) -> dict:
+    async def handle(self, _query: GetSystemStatusQuery) -> dict:
         async with UnitOfWork() as uow:
             if is_local_profile_and_loopback_bound():
                 provisioned = await ensure_local_admin_provisioned(uow.session)
@@ -36,4 +36,5 @@ class GetSystemStatusHandler(QueryHandler[GetSystemStatusQuery]):
                 "user_count": user_count,
                 "version": get_app_version(),
                 "password_configured": state.password_configured,
+                "require_local_capability": state.require_local_capability,
             }

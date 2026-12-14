@@ -8,20 +8,20 @@ import os
 import subprocess
 import uuid
 from collections.abc import AsyncIterator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
-from httpx import AsyncClient
-from sqlalchemy import create_engine
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from httpx import AsyncClient, Response
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 from app.api.errors import conflict_error_handler
+from app.api.v1.routers.versioning import list_dynamic_class_c
 from app.core.config import AppSettings
 from app.core.exceptions import (
     ConflictError,
@@ -30,7 +30,8 @@ from app.core.exceptions import (
     SecretFileInGitForbiddenError,
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
-from app.core.persistence.db import database
+from app.core.persistence.base import Base
+from app.core.persistence.db import create_async_engine, create_engine, database
 from app.modules.server.infrastructure import providers as provmod
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application.commands import merge_commits as merge_commits_mod
@@ -51,6 +52,7 @@ from app.modules.versioning.domain.lockfile import (
 )
 from app.modules.versioning.domain.value_objects import BranchStatus
 from app.modules.versioning.infrastructure.dynamic_class_c import (
+    DynamicClassCEntry,
     DynamicClassCService,
     canonical_config_ast_sha256,
 )
@@ -259,6 +261,7 @@ async def advanced_http_env(
     root = tmp_path / "servers" / SERVER_ID
     root.mkdir(parents=True, exist_ok=True)
     (root / "server.properties").write_text("motd=Hello\n", encoding="utf-8")
+    (root / "world").mkdir(parents=True, exist_ok=True)
     (root / "config").mkdir(exist_ok=True)
     (root / "config" / "app.yml").write_text("enabled: true\n", encoding="utf-8")
     (root / "whitelist.json").write_text("[]\n", encoding="utf-8")
@@ -292,8 +295,343 @@ async def advanced_http_env(
 
 
 # ---------------------------------------------------------------------------
+# Branch compare / merge preview: core version, lockfile plugins, settings
+# ---------------------------------------------------------------------------
+
+_CORE_A = b"purpur-core-1.21.4-bytes"
+_CORE_B = b"purpur-core-1.21.11-bytes"
+_PLUGIN_A = b"essentials-plugin-v1-bytes"
+_PLUGIN_B = b"essentials-plugin-v2-bytes"
+
+
+def _purpur_lockfile(
+    *,
+    mc: str,
+    loader_version: str,
+    core_sha: str,
+    plugin_sha: str,
+) -> LockfileV21:
+    import hashlib
+
+    def _size_for(sha: str) -> int:
+        for blob in (_CORE_A, _CORE_B, _PLUGIN_A, _PLUGIN_B):
+            if hashlib.sha256(blob).hexdigest() == sha:
+                return len(blob)
+        return 24
+
+    return LockfileV21(
+        format=2,
+        mc=mc,
+        loader=LoaderRef(id="purpur", version=loader_version),
+        base_overrides={},
+        files=(
+            LockfileFile(
+                path="server.jar",
+                sha256=core_sha,
+                size=_size_for(core_sha),
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+            LockfileFile(
+                path="plugins/Essentials.jar",
+                sha256=plugin_sha,
+                size=_size_for(plugin_sha),
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+async def versioned_compare_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]]]:
+    """Advanced Purpur server: main on 1.21.4, test branch ready to upgrade."""
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+    monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+    monkeypatch.setenv("ONX_MASTER_KEK", "01" * 32)
+
+    await seed_system_state()
+    root = tmp_path / "servers" / SERVER_ID
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "server.properties").write_text("motd=Main Server\n", encoding="utf-8")
+    (root / "world").mkdir(parents=True, exist_ok=True)
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "app.yml").write_text("enabled: true\n", encoding="utf-8")
+
+    await seed_server(
+        SERVER_ID,
+        "Compare Server",
+        root,
+        mode="advanced",
+        server_type="purpur",
+        minecraft_version="1.21.4",
+        port=29965,
+        status="STOPPED",
+    )
+    await _set_server_fields(SERVER_ID, provider="docker", deployment_host="127.0.0.1")
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+    digests = {
+        "core_a": cas.put_bytes(_CORE_A),
+        "core_b": cas.put_bytes(_CORE_B),
+        "plugin_a": cas.put_bytes(_PLUGIN_A),
+        "plugin_b": cas.put_bytes(_PLUGIN_B),
+    }
+    main_lock = _purpur_lockfile(
+        mc="1.21.4",
+        loader_version="2310",
+        core_sha=digests["core_a"],
+        plugin_sha=digests["plugin_a"],
+    )
+    GitRepositoryService(layout).initialize(SERVER_ID, root, main_lock)
+    LockfileService(layout).write(SERVER_ID, main_lock)
+    # Live tree matches deployed main (core JAR + plugin present on disk).
+    (root / "server.jar").write_bytes(_CORE_A)
+    (root / "plugins").mkdir(exist_ok=True)
+    (root / "plugins" / "Essentials.jar").write_bytes(_PLUGIN_A)
+    GitBranchService(layout).create_branch(SERVER_ID, root, "test")
+    header = await seed_admin_header()
+
+    async with open_test_client() as client:
+        yield client, root, root / ".onx" / "worktrees" / "test", header, digests
+
+
+def _commit_branch_upgrade(
+    *,
+    root: Path,
+    branch_name: str,
+    lockfile: LockfileV21,
+    properties_text: str | None = None,
+    runtime_settings_text: str | None = None,
+) -> str:
+    from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
+
+    layout = ensure_host_state_layout()
+    worktree = root / ".onx" / "worktrees" / branch_name
+    (worktree / "onx-jars.lock.json").write_bytes(dump_lockfile(lockfile))
+    if properties_text is not None:
+        (worktree / "server.properties").write_text(properties_text, encoding="utf-8")
+    if runtime_settings_text is not None:
+        runtime_path = worktree / "config" / "onx-runtime.json"
+        runtime_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_text(runtime_settings_text, encoding="utf-8")
+    result = GitSaveCommitService(layout).save(
+        SERVER_ID,
+        root,
+        branch_name,
+        f"Upgrade {branch_name} to {lockfile.mc}",
+        strict_config_parse=False,
+    )
+    return result.commit_id
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_branch_compare_reports_version_lockfile_plugins_and_settings(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+) -> None:
+    client, root, _wt, header, digests = versioned_compare_env
+    layout = ensure_host_state_layout()
+    git_branches = GitBranchService(layout)
+    main_before = git_branches.get_branch(SERVER_ID, root, "main")
+    assert main_before is not None
+
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_b"],
+    )
+    _commit_branch_upgrade(
+        root=root,
+        branch_name="test",
+        lockfile=upgraded,
+        properties_text="motd=Upgraded Test Server\n",
+        runtime_settings_text='{"max_memory_mb": 4096}\n',
+    )
+
+    # The upgrade commit landed on test only; main is untouched.
+    main_after = git_branches.get_branch(SERVER_ID, root, "main")
+    assert main_after is not None and main_after.sha == main_before.sha
+
+    res = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/diff",
+        params={"from": "main", "to": "test"},
+        headers=header,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["has_changes"] is True
+    assert body["version_changed"] is True
+    assert body["core_jar_changed"] is True
+    assert body["source_version"] == "Purpur 1.21.4"
+    assert body["target_version"] == "Purpur 1.21.11"
+    assert body["runtime_changes"] == "Purpur 1.21.4 → Purpur 1.21.11"
+    assert body["minecraft_version"] == {"from": "1.21.4", "to": "1.21.11"}
+    # Only the plugin entry counts as a plugin/mod change; the core JAR
+    # change is reported through version/core fields instead.
+    assert body["plugins_mods_changed"] == 1
+    assert "plugins/Essentials.jar" in body["mods"]["modified"]
+    assert body["settings_changed"] is True
+    assert body["settings_changed_count"] == 2
+    assert body["config_files_changed"] == 2
+    assert body["commits_ahead"] >= 1
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_branch_compare_version_only_change_still_reports_changes(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+) -> None:
+    client, root, _wt, header, digests = versioned_compare_env
+    layout = ensure_host_state_layout()
+    GitBranchService(layout).create_branch(SERVER_ID, root, "coreonly")
+
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_a"],
+    )
+    _commit_branch_upgrade(root=root, branch_name="coreonly", lockfile=upgraded)
+
+    res = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/diff",
+        params={"from": "main", "to": "coreonly"},
+        headers=header,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["version_changed"] is True
+    assert body["core_jar_changed"] is True
+    assert body["target_version"] == "Purpur 1.21.11"
+    assert body["plugins_mods_changed"] == 0
+    assert body["config_files_changed"] == 0
+    assert body["settings_changed"] is False
+    assert body["has_changes"] is True
+    assert body["commits_ahead"] >= 1
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:  # noqa: ARG002
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    client, root, _wt, header, digests = versioned_compare_env
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_b"],
+    )
+    _commit_branch_upgrade(
+        root=root,
+        branch_name="test",
+        lockfile=upgraded,
+        properties_text="motd=Merged Upgraded Server\n",
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "test",
+            "message": "Merge upgraded test into main",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+
+    # DB identity synced from the merged main lockfile.
+    async with database.session_factory() as session:
+        srv = await session.get(ServerModel, SERVER_ID)
+        assert srv is not None
+        assert srv.minecraft_version == "1.21.11"
+        assert str(srv.server_type).lower().endswith("purpur")
+
+    # Deployed lockfile and live files carry the new core JAR and plugins.
+    layout = ensure_host_state_layout()
+    deadline = asyncio.get_event_loop().time() + 30.0
+    live_core = root / "server.jar"
+    live_plugin = root / "plugins" / "Essentials.jar"
+    while asyncio.get_event_loop().time() < deadline:
+        deployed = LockfileService(layout).read(SERVER_ID)
+        if (
+            deployed is not None
+            and deployed.mc == "1.21.11"
+            and live_core.is_file()
+            and live_core.read_bytes() == _CORE_B
+            and live_plugin.is_file()
+            and live_plugin.read_bytes() == _PLUGIN_B
+        ):
+            break
+        await asyncio.sleep(0.05)
+    deployed = LockfileService(layout).read(SERVER_ID)
+    assert deployed is not None and deployed.mc == "1.21.11"
+    assert live_core.is_file() and live_core.read_bytes() == _CORE_B
+    assert live_plugin.is_file() and live_plugin.read_bytes() == _PLUGIN_B
+
+
+# ---------------------------------------------------------------------------
 # 1. Pure merge engine (diff3, AST, arrays, lockfile, multi-doc, fallbacks)
 # ---------------------------------------------------------------------------
+
+
+def test_version_reader_diff_never_returns_free_form_values() -> None:
+    from app.modules.versioning.application.queries.diff_commits import _property_changes
+
+    patch = (
+        "@@ -1,3 +1,4 @@\n-view-distance=8\n+view-distance=12\n+online-mode=true\n"
+        "+motd=private\n+rcon.password=private\n+max-players=20 # private\n"
+    )
+    assert _property_changes(patch) == [
+        "-view-distance=8", "+view-distance=12", "+online-mode=true"
+    ]
 
 
 def test_yaml_and_toml_diff3_first_preserves_comments_when_ast_matches() -> None:
@@ -515,13 +853,10 @@ def test_lockfile_three_way_merge_conflict_and_corrupt_fallback() -> None:
 
     corrupt = b"not-a-lockfile\n"
     corrupt_outcome = merge_lockfile_bytes("onx-jars.lock.json", base, corrupt, base)
-    assert corrupt_outcome.conflicts == ()
-    assert corrupt_outcome.content == corrupt
-    assert corrupt_outcome.used_strategy == "ours-fallback"
-    assert corrupt_outcome.warnings == (
-        "'onx-jars.lock.json': structured parse failed during merge; "
-        "kept target ('ours') bytes untouched",
-    )
+    assert corrupt_outcome.content is None
+    assert len(corrupt_outcome.conflicts) == 1
+    assert corrupt_outcome.conflicts[0].reason == "lockfile-parse-failed"
+    assert corrupt_outcome.used_strategy == "lockfile"
 
     clean = merge_lockfile_bytes(
         "onx-jars.lock.json",
@@ -816,6 +1151,7 @@ def test_dynamic_class_c_service_requires_layout() -> None:
 
 
 def test_dynamic_class_c_promotion_exemption_auto_demote_and_reset(tmp_path: Path) -> None:
+    asyncio.run(seed_server("srv1", "Dynamic", tmp_path / "server"))
     layout = _make_layout(tmp_path)
     svc = DynamicClassCService(layout, session_factory=database._session_factory)
     try:
@@ -860,7 +1196,12 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
 
     async def _init_mem() -> None:
         async with async_engine.begin() as conn:
-            await conn.run_sync(ServerDynamicClassCModel.__table__.create)
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(
+                ServerModel.__table__.insert().values(
+                    id="s-async", name="Async", minecraft_version="1.21.1"
+                )
+            )
 
     asyncio.run(_init_mem())
     mem_sf = async_sessionmaker(bind=async_engine, expire_on_commit=False)
@@ -887,6 +1228,16 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
         try:
             assert standalone._is_async is False
             assert standalone.list_paths("s-standalone") == frozenset()
+            engine = create_engine(f"sqlite:///{layout.root / 'class-c-vault.db'}")
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        ServerModel.__table__.insert().values(
+                            id="s-standalone", name="Standalone", minecraft_version="1.21.1"
+                        )
+                    )
+            finally:
+                engine.dispose()
             assert (
                 standalone.evaluate_file(
                     "s-standalone", "config/foo.yml", live_bytes=live, baseline_bytes=base
@@ -915,6 +1266,88 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
     # Multi-document YAML canonical AST hashing
     ok, sha = canonical_config_ast_sha256("x.yml", b"a: 1\n---\nb: 2\n")
     assert ok is True and sha is not None
+
+
+class _FakeDynamicClassCService:
+    """Stand-in for DynamicClassCService returning fixed real entries."""
+
+    entries: dict[str, list[DynamicClassCEntry]] = {}
+    seen_layout: object = None
+    seen_server_id: str | None = None
+
+    def __init__(self, layout: object) -> None:
+        type(self).seen_layout = layout
+
+    def list_entries(self, server_id: str) -> list[DynamicClassCEntry]:
+        type(self).seen_server_id = server_id
+        return list(type(self).entries.get(server_id, []))
+
+
+def _patch_dynamic_class_c_list(
+    monkeypatch: pytest.MonkeyPatch,
+    entries: list[DynamicClassCEntry],
+) -> SimpleNamespace:
+    layout = SimpleNamespace(name="fake-layout")
+    _FakeDynamicClassCService.entries = {"srv-dcc": entries}
+    _FakeDynamicClassCService.seen_layout = None
+    _FakeDynamicClassCService.seen_server_id = None
+    monkeypatch.setattr(
+        "app.core.host_state.resolve_host_state_layout", lambda: layout
+    )
+    monkeypatch.setattr(
+        "app.modules.versioning.infrastructure.dynamic_class_c.DynamicClassCService",
+        _FakeDynamicClassCService,
+    )
+    return layout
+
+
+@pytest.mark.asyncio
+async def test_list_dynamic_class_c_populated_entry_without_main_commit_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    promoted_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    entry = DynamicClassCEntry(
+        id="entry-1",
+        server_id="srv-dcc",
+        relpath="config/foo.yml",
+        reason="ast_diverged",
+        baseline_ast_sha256="a" * 64,
+        live_ast_sha256="b" * 64,
+        promoted_at=promoted_at,
+        updated_at=promoted_at,
+    )
+    # The actual infrastructure entry has no main_commit_sha attribute;
+    # the endpoint must not dereference it (response field defaults to None).
+    assert not hasattr(entry, "main_commit_sha")
+    assert not hasattr(entry, "ast_node_summary")
+    layout = _patch_dynamic_class_c_list(monkeypatch, [entry])
+
+    result = await list_dynamic_class_c(
+        server_id="srv-dcc", _current_user={"sub": "tester"}
+    )
+
+    assert _FakeDynamicClassCService.seen_layout is layout
+    assert _FakeDynamicClassCService.seen_server_id == "srv-dcc"
+    assert len(result) == 1
+    assert result[0].server_id == "srv-dcc"
+    assert result[0].relpath == "config/foo.yml"
+    assert result[0].promoted_at == "2026-01-02T03:04:05+00:00"
+    assert result[0].main_commit_sha is None
+    assert result[0].ast_Node_summary is None
+
+
+@pytest.mark.asyncio
+async def test_list_dynamic_class_c_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_dynamic_class_c_list(monkeypatch, [])
+
+    result = await list_dynamic_class_c(
+        server_id="srv-dcc", _current_user={"sub": "tester"}
+    )
+
+    assert _FakeDynamicClassCService.seen_server_id == "srv-dcc"
+    assert result == []
 
 
 # ---------------------------------------------------------------------------
@@ -1074,6 +1507,250 @@ def test_git_merge_skips_dynamic_class_c_paths_with_warning(
     ) in result.warnings
 
 
+def _commit_bytes(worktree: Path, relpath: str, content: bytes, message: str) -> str:
+    path = worktree / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    _wt_git(worktree, "add", "--", relpath)
+    _wt_git(worktree, "commit", "-m", message)
+    return _wt_git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+
+@POSIX_ONLY
+def test_git_merge_jar_changed_on_one_side_uses_oid_fast_path_and_keeps_bytes(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    jar_v1 = b"PK\x03\x04sample-jar-v1\x00\xff"
+    jar_v2 = b"PK\x03\x04sample-jar-v2\x00\xfe"
+    main_head = _commit_bytes(main_wt, "plugins/sample.jar", jar_v1, "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jarfeat", start_point="main"
+    )
+    feature_head = _commit_bytes(jar_branch.worktree_path, "plugins/sample.jar", jar_v2, "jar v2")
+
+    jar_v1_oid = _git(repo_git, "rev-parse", f"{main_head}:plugins/sample.jar").stdout.strip()
+    jar_v2_oid = _git(repo_git, "rev-parse", f"{feature_head}:plugins/sample.jar").stdout.strip()
+    config_oid = _git(repo_git, "rev-parse", f"{main_head}:config/app.yml").stdout.strip()
+
+    svc = GitMergeService(layout)
+    cat_blob_oids: list[str] = []
+    original_run_git = svc._run_git
+
+    def _spy_run_git(args, **kwargs):  # type: ignore[no-untyped-def]
+        if "cat-file" in args and "blob" in args:
+            cat_blob_oids.append(str(args[-1]))
+        return original_run_git(args, **kwargs)
+
+    svc._run_git = _spy_run_git  # type: ignore[method-assign]
+    result = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="merge one-sided jar",
+    )
+    assert (main_wt / "plugins" / "sample.jar").read_bytes() == jar_v2
+    assert jar_v1_oid not in cat_blob_oids
+    assert jar_v2_oid not in cat_blob_oids
+    assert config_oid not in cat_blob_oids
+    assert "plugins/sample.jar" in result.changed_files
+
+
+@POSIX_ONLY
+def test_git_merge_jar_changed_on_both_sides_conflicts_without_corruption(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    jar_v1 = b"PK\x03\x04v1\x00"
+    jar_v2 = b"PK\x03\x04v2-main\x00"
+    jar_v3 = b"PK\x03\x04v3-feature\x00"
+    _commit_bytes(main_wt, "plugins/sample.jar", jar_v1, "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jarboth", start_point="main"
+    )
+    main_head = _commit_bytes(main_wt, "plugins/sample.jar", jar_v2, "jar v2 on main")
+    feature_head = _commit_bytes(jar_branch.worktree_path, "plugins/sample.jar", jar_v3, "jar v3")
+    before_refs = _refs(repo_git)
+
+    with pytest.raises(MergeConflictError) as excinfo:
+        GitMergeService(layout).merge(
+            server_id="srv-1",
+            server_root=root,
+            target_branch_name="main",
+            parent_commit_ids=[main_head, feature_head],
+            message="conflicting jar merge",
+        )
+    conflict_paths = {c["path"]: c["reason"] for c in excinfo.value.details["conflicts"]}
+    assert conflict_paths.get("plugins/sample.jar") == "binary-conflict"
+    assert _refs(repo_git) == before_refs
+    assert (main_wt / "plugins" / "sample.jar").read_bytes() == jar_v2
+
+
+@POSIX_ONLY
+def test_git_merge_jar_delete_modify_conflicts(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    _commit_bytes(main_wt, "plugins/sample.jar", b"PK\x03\x04v1\x00", "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jardel", start_point="main"
+    )
+    _wt_git(main_wt, "rm", "plugins/sample.jar")
+    _wt_git(main_wt, "commit", "-m", "delete jar on main")
+    main_head = _wt_git(main_wt, "rev-parse", "HEAD").stdout.strip()
+    feature_head = _commit_bytes(
+        jar_branch.worktree_path, "plugins/sample.jar", b"PK\x03\x04v2\x00", "modify jar"
+    )
+
+    with pytest.raises(MergeConflictError) as excinfo:
+        GitMergeService(layout).merge(
+            server_id="srv-1",
+            server_root=root,
+            target_branch_name="main",
+            parent_commit_ids=[main_head, feature_head],
+            message="delete modify jar",
+        )
+    conflict_paths = {c["path"]: c["reason"] for c in excinfo.value.details["conflicts"]}
+    assert conflict_paths.get("plugins/sample.jar") == "binary-conflict"
+
+
+@POSIX_ONLY
+def test_git_merge_retry_returns_existing_commit_without_duplicate(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    main_head = _commit_file(main_wt, "config/app.yml", "a: 5\nb: 2\n", "main edit")
+    feature_head = _commit_file(feature_wt, "config/app.yml", "a: 1\nb: 20\n", "feature edit")
+    svc = GitMergeService(layout)
+    first = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge",
+    )
+    retried = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge",
+    )
+    assert retried.commit_id == first.commit_id
+    assert _git(repo_git, "rev-parse", "refs/heads/main").stdout.strip() == first.commit_id
+
+
+def test_lockfile_serialization_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.modules.versioning.infrastructure import merge_engine as merge_engine_mod
+
+    def _boom(_lf):  # type: ignore[no-untyped-def]
+        raise ValueError("cannot serialize")
+
+    monkeypatch.setattr(merge_engine_mod, "dump_lockfile", _boom)
+    outcome = merge_lockfile_bytes(
+        "onx-jars.lock.json",
+        _lockfile_bytes(),
+        _lockfile_bytes(mc="1.20.5"),
+        _lockfile_bytes(version="500"),
+    )
+    assert outcome.content is None
+    assert len(outcome.conflicts) == 1
+    assert outcome.conflicts[0].reason == "lockfile-serialization-failed"
+
+
+@pytest.mark.asyncio
+async def test_native_merge_db_cas_failure_rolls_back_git_ref() -> None:
+    branch = ServerBranch(
+        id="branch-1",
+        server_id="srv-1",
+        name="release",
+        head_commit_id="a" * 40,
+        status=BranchStatus.ACTIVE,
+        is_protected=True,
+        protection_policy=BranchProtectionPolicy(
+            allow_direct_commit=False, allow_force_bypass=True
+        ),
+    )
+    handler, command, server, context, versioning_repo = _native_handler_context(
+        target_branch_name="release",
+        protected_branch=branch,
+    )
+    versioning_repo.advance_branch_head_optimistic.return_value = False
+    with (
+        patch.object(merge_commits_mod, "DynamicClassCService") as dyn_cls,
+        patch.object(merge_commits_mod, "GitMergeService") as merge_cls,
+    ):
+        dyn_cls.return_value.list_paths.return_value = frozenset()
+        merge_cls.return_value.merge.return_value = _fake_merge_result("release")
+        merge_cls.return_value.resolve_commit_ref.return_value = None
+        merge_cls.return_value.existing_merge_result.return_value = None
+        with pytest.raises(ConflictError, match="Concurrent merge detected"):
+            await handler._execute_native_git(
+                command, server, context, versioning_repo, AsyncMock(), []
+            )
+    rollback_call = merge_cls.return_value.rollback_ref.call_args
+    assert rollback_call is not None
+    assert rollback_call.kwargs["from_sha"] == "c" * 40
+    assert rollback_call.kwargs["to_sha"] == "a" * 40
+
+
+@pytest.mark.asyncio
+async def test_db_only_merge_accepts_branch_name_parents() -> None:
+    from app.modules.versioning.domain.value_objects import CommitManifest
+
+    manifest = CommitManifest(server_type="paper", minecraft_version="1.20.4")
+    main_commit = SimpleNamespace(
+        id="head-main", server_id="srv-1", manifest=manifest, world_snapshot_id=None
+    )
+    feat_commit = SimpleNamespace(
+        id="head-feat", server_id="srv-1", manifest=manifest, world_snapshot_id=None
+    )
+    commits = {"head-main": main_commit, "head-feat": feat_commit}
+    branches = {
+        "main": SimpleNamespace(
+            id="br-main",
+            name="main",
+            status=BranchStatus.ACTIVE,
+            is_protected=False,
+            protection_policy=BranchProtectionPolicy(),
+            head_commit_id="head-main",
+        ),
+        "feat": SimpleNamespace(
+            id="br-feat",
+            name="feat",
+            status=BranchStatus.ACTIVE,
+            is_protected=False,
+            protection_policy=BranchProtectionPolicy(),
+            head_commit_id="head-feat",
+        ),
+    }
+    versioning_repo = AsyncMock()
+    versioning_repo.get_branch_by_name.side_effect = lambda _sid, name: branches.get(name)
+    versioning_repo.get_commit.side_effect = lambda cid: commits.get(cid)
+    versioning_repo.get_commit_parents.return_value = []
+    versioning_repo.advance_branch_head_optimistic.return_value = True
+    server_repo = AsyncMock()
+    server_repo.get.return_value = SimpleNamespace(server_type="paper", minecraft_version="1.20.4")
+    command = MergeCommitsCommand(
+        server_id="srv-1",
+        target_branch_name="main",
+        parent_commit_ids=["main", "feat"],
+        message="merge by branch names",
+    )
+    handler = MergeCommitsHandler()
+    with patch.object(merge_commits_mod, "git_branch_context", return_value=None):
+        result = await handler._execute(command, server_repo, versioning_repo, AsyncMock(), [])
+    assert result.success is True
+    assert result.details["parent_commit_ids"] == ["head-main", "head-feat"]
+    saved_commit = versioning_repo.save_commit.await_args.args[0]
+    assert saved_commit.parent_commit_ids == ["head-main", "head-feat"]
+
+
 # ---------------------------------------------------------------------------
 # 6. Advanced versioning HTTP routes & live state (POSIX-only)
 # ---------------------------------------------------------------------------
@@ -1205,6 +1882,8 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _root, _worktree, header = advanced_http_env
+    from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
+    from app.modules.versioning.infrastructure import runtime_adapters
 
     class _FakeDockerRuntime:
         """Hermetic ServerRuntimePort stub exercising real export, swap, journal & pins."""
@@ -1220,10 +1899,13 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
         def prepare_start(self, journal_id: str) -> None:
             self._allow_journal_id = journal_id
 
-        def is_running(self) -> bool:
-            return self._running
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
 
-        def stop(self) -> bool:
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
             self._running = False
             return True
 
@@ -1240,15 +1922,30 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
         def ready(self) -> bool:
             return self._running
 
-    from app.modules.versioning.infrastructure import runtime_adapters
-
     monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
 
-    res = await client.post(
-        f"/api/v1/servers/{SERVER_ID}/versioning/refresh",
-        json={"retention_policy": "until_confirm"},
-        headers=header,
-    )
+    async def deploy() -> Response:
+        endpoint = f"/api/v1/servers/{SERVER_ID}/versioning/refresh"
+        preview = await client.get(f"{endpoint}/preview", headers=header)
+        assert preview.status_code == 200, preview.text
+        review = preview.json()
+        return await client.post(
+            endpoint,
+            json={
+                "retention_policy": "until_confirm",
+                "edit_selection": {
+                    "preview_id": review["preview_id"],
+                    "choices": {
+                        item["path"]: "saved"
+                        for item in review["entries"]
+                        if item["action"] == "conflict"
+                    },
+                },
+            },
+            headers=header,
+        )
+
+    res = await deploy()
     assert res.status_code == 200, res.text
     journal_id = res.json()["journal_id"]
 
@@ -1270,11 +1967,7 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
     assert res.status_code == 200, res.text
 
     # Second refresh then confirm upgrade
-    res = await client.post(
-        f"/api/v1/servers/{SERVER_ID}/versioning/refresh",
-        json={"retention_policy": "until_confirm"},
-        headers=header,
-    )
+    res = await deploy()
     assert res.status_code == 200, res.text
     journal_id2 = res.json()["journal_id"]
 
@@ -1662,3 +2355,907 @@ async def test_secrets_extract_replace_metadata_and_delete_e2e(
             headers=header,
         )
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_cv20_merge_conflicts_persisted_in_matrix_json_and_response() -> None:
+    from app.api.v1.routers.modpacks_upgrades import _upgrade_to_response
+
+    now = datetime.now(UTC)
+    conflict_item = {
+        "path": "config/server.yml",
+        "key_path": "difficulty",
+        "reason": "both_modified",
+        "base": "normal",
+        "ours": "hard",
+        "theirs": "peaceful",
+    }
+    row = SimpleNamespace(
+        id="upg-c1",
+        server_id="srv1",
+        kind="server_upgrade",
+        mode="advanced",
+        status="needs_resolution",
+        source_mc="1.20.4",
+        target_mc="1.21.4",
+        source_loader_id="fabric",
+        source_loader_version="0.15.11",
+        target_loader_id="fabric",
+        target_loader_version="0.16.10",
+        target_lec_key=None,
+        upgrade_branch="upgrade-1.21.4",
+        operation_id=None,
+        journal_id=None,
+        previous_main_sha=None,
+        target_main_sha=None,
+        pre_upgrade_backup_id=None,
+        class_c_snapshot_id=None,
+        data_template_id=None,
+        plan_json=None,
+        matrix_json={
+            "branch_policy": {"source_branch": "main", "in_place": False, "targets_main": True},
+            "merge_conflicts": [conflict_item],
+            "health_gate_skipped": True,
+        },
+        manual_blockers_json=None,
+        pinned_until_confirm=False,
+        health_gate_passed=False,
+        error_code=None,
+        error_message=None,
+        confirmed_at=None,
+        rolled_back_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    resp = _upgrade_to_response(row)
+    assert resp.merge_conflicts == [conflict_item]
+    assert resp.matrix is not None and resp.matrix["merge_conflicts"] == [conflict_item]
+    # health_gate_skipped yields health_gate_passed=None
+    assert resp.health_gate_passed is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Post-merge live icon & identity sync (POSIX-only)
+# ---------------------------------------------------------------------------
+
+
+def _png_bytes(label: bytes) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + label
+
+
+async def _read_server_row(server_id: str) -> ServerModel:
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        row = await session.get(ServerModel, server_id)
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+def _commit_feat_identity(
+    worktree: Path, *, icon: bytes, server_name: str, lockfile: bytes | None = None
+) -> None:
+    _commit_file(
+        worktree,
+        "server.properties",
+        f"motd=Hello\nserver-name={server_name}\n",
+        "feat identity",
+    )
+    (worktree / "server-icon.png").write_bytes(icon)
+    _wt_git(worktree, "add", "--", "server-icon.png")
+    _wt_git(worktree, "commit", "-m", "feat icon")
+    if lockfile is not None:
+        (worktree / "onx-jars.lock.json").write_bytes(lockfile)
+        _wt_git(worktree, "add", "--", "onx-jars.lock.json")
+        _wt_git(worktree, "commit", "-m", "feat lockfile")
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_syncs_icon_and_server_identity(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    feat = GitBranchService(layout).get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    icon = _png_bytes(b"merged-main-icon")
+    _commit_feat_identity(
+        feat.worktree_path,
+        icon=icon,
+        server_name="Merged Name",
+        lockfile=_lockfile_bytes(mc="1.20.5", version="500"),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat identity",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    assert (root / "server-icon.png").read_bytes() == icon
+    row = await _read_server_row(SERVER_ID)
+    assert row.name == "Merged Name"
+    assert row.minecraft_version == "1.20.5"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_commit_manifest_uses_merged_lockfile_version(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+
+    from app.modules.versioning.infrastructure.models import ServerCommitModel
+
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    feat = GitBranchService(layout).get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    _commit_feat_identity(
+        feat.worktree_path,
+        icon=_png_bytes(b"manifest-version-icon"),
+        server_name="Manifest Version Server",
+        lockfile=_lockfile_bytes(mc="1.21.11", version="2329"),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat newer version",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    main_after = GitBranchService(layout).get_branch(SERVER_ID, root, "main")
+    assert main_after is not None and main_after.sha
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        commit_row = await session.get(ServerCommitModel, main_after.sha)
+        assert commit_row is not None
+        manifest = commit_row.manifest_json or {}
+    assert manifest["minecraft_version"] == "1.21.11"
+    assert manifest["server_type"] == "paper"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_while_stopped_applies_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(entries=(), preview_id="0" * 64)
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat while stopped",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied"
+    assert body["server_running"] is False
+    assert body["operation_id"] == "op-live-1"
+
+    fake_refresh.assert_awaited_once()
+    dispatched_body = fake_refresh.await_args.args[1]
+    assert dispatched_body.background is True
+    assert dispatched_body.run_health_gate is False
+    assert dispatched_body.target_main_sha == body["commit_id"]
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_while_running_defers_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    await _set_server_fields(SERVER_ID, status="RUNNING")
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    fake_preview = AsyncMock(return_value=SimpleNamespace(entries=(), preview_id="0" * 64))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(versioning_router, "preview_server_edit", fake_preview)
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat while running",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is True
+    fake_refresh.assert_not_awaited()
+    fake_preview.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_with_preview_conflict_defers_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(SimpleNamespace(action="conflict"),),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat with conflict preview",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is False
+    fake_refresh.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_non_main_does_not_sync_live_icon_or_identity(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    branch_svc = GitBranchService(layout)
+    release = branch_svc.create_branch(SERVER_ID, root, "release", "main")
+    feat = branch_svc.get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    icon = _png_bytes(b"release-only-icon")
+    _commit_feat_identity(feat.worktree_path, icon=icon, server_name="Release Name")
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "release",
+            "source_branch_name": "feat",
+            "message": "merge feat into release",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    assert (release.worktree_path / "server-icon.png").read_bytes() == icon
+    assert not (root / "server-icon.png").exists()
+    row = await _read_server_row(SERVER_ID)
+    assert row.name == "Merge HTTP Server"
+
+
+@POSIX_ONLY
+async def test_git_merge_never_touches_per_branch_exposure_rows(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    """Merging branches must not copy, overwrite, or disrupt exposure config."""
+    from app.core.persistence.unit_of_work import UnitOfWork
+    from app.modules.exposure.domain.aggregate import ServerExposure
+    from app.modules.exposure.domain.value_objects import (
+        DesiredState,
+        ExposureMethod,
+        ExposureStatus,
+    )
+    from app.modules.exposure.infrastructure.repository import SQLServerExposureRepository
+
+    layout, root, _repo_git, _main_sha, _feature_sha, feature_wt = git_env
+    await seed_server("srv-1", "Merge Exposure Server", root, port=25565, mode="advanced")
+
+    async with UnitOfWork() as uow:
+        repo = SQLServerExposureRepository(uow.session)
+        main_exp = ServerExposure(
+            server_id="srv-1",
+            branch_name="main",
+            method=ExposureMethod.PLAYIT,
+            id="exp-main-1",
+        )
+        main_exp.enable(server_port=25565, target_id="tgt-main-1")
+        main_exp.targets[0].mark_active("main.ply.gg:25565")
+        await repo.save(main_exp)
+
+        feature_exp = ServerExposure(
+            server_id="srv-1",
+            branch_name="feature",
+            method=ExposureMethod.PORT_FORWARD,
+            id="exp-feature-1",
+        )
+        feature_exp.enable(server_port=25600, target_id="tgt-feature-1")
+        feature_exp.targets[0].mark_pending_start("Saved — tunnel will activate automatically.")
+        feature_exp.set_aggregate_status(ExposureStatus.PENDING_START)
+        await repo.save(feature_exp)
+        await uow.commit()
+
+    main_wt = root / ".onx" / "worktrees" / "main"
+    main_head = _commit_file(main_wt, "config/app.yml", "a: 5\nb: 2\n", "main edit")
+    feature_head = _commit_file(feature_wt, "config/app.yml", "a: 1\nb: 20\n", "feature edit")
+    result = GitMergeService(layout).merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge with exposures intact",
+    )
+    assert len(result.commit_id) == 40
+
+    async with UnitOfWork() as uow:
+        repo = SQLServerExposureRepository(uow.session)
+        main_after = await repo.get("srv-1", branch_name="main")
+        feature_after = await repo.get("srv-1", branch_name="feature")
+        assert main_after is not None and feature_after is not None
+        assert main_after.method == ExposureMethod.PLAYIT
+        assert main_after.desired_state == DesiredState.ENABLED
+        assert main_after.targets[0].local_port == 25565
+        assert main_after.targets[0].public_address == "main.ply.gg:25565"
+        assert feature_after.method == ExposureMethod.PORT_FORWARD
+        assert feature_after.desired_state == DesiredState.ENABLED
+        assert feature_after.targets[0].local_port == 25600
+        assert feature_after.targets[0].status == ExposureStatus.PENDING_START
+
+
+def _unrecorded_baseline_preview(
+    tmp_path: Path,
+) -> tuple[Path, Path, str, Path]:
+    """Repo initialized from live files, with no recorded deployment marker."""
+    layout = _make_layout(tmp_path)
+    root = tmp_path / "servers" / "srv-unrecorded"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "app.yml").write_text("a: 1\nb: 2\n", encoding="utf-8")
+    (root / "server.properties").write_text("motd=Hello\n", encoding="utf-8")
+    init = GitRepositoryService(layout).initialize(
+        "srv-unrecorded", root, _empty_lockfile()
+    )
+    return layout, root, init.main_sha, init.repo_path
+
+
+@POSIX_ONLY
+def test_preview_without_recorded_deployment_skips_identical_and_applies_new_plugin(
+    tmp_path: Path,
+) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, _main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    main_wt = root / ".onx" / "worktrees" / "main"
+    (main_wt / "plugins").mkdir(exist_ok=True)
+    (main_wt / "plugins" / "new-plugin.jar").write_bytes(b"new-plugin-bytes")
+    _wt_git(main_wt, "add", "--", "plugins/new-plugin.jar")
+    _wt_git(main_wt, "commit", "-m", "add plugin")
+    saved_sha = _wt_git(main_wt, "rev-parse", "HEAD").stdout.strip()
+
+    (root / "banned-ips.json").write_text("[]\n", encoding="utf-8")
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=saved_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert not any(row.action == "conflict" for row in preview.entries)
+    assert "config/app.yml" not in by_path
+    assert "server.properties" not in by_path
+    assert by_path["plugins/new-plugin.jar"].action == "saved"
+    assert by_path["banned-ips.json"].action == "carry"
+
+
+@POSIX_ONLY
+def test_preview_without_recorded_deployment_carries_server_generated_drift(
+    tmp_path: Path,
+) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    (root / "config" / "app.yml").write_text(
+        "a: 1\nb: 2\n# generated on boot\n", encoding="utf-8"
+    )
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=main_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert "config/app.yml" in by_path
+    assert by_path["config/app.yml"].action == "carry"
+    assert not any(row.action == "conflict" for row in preview.entries)
+
+
+@POSIX_ONLY
+def test_preview_without_recorded_deployment_keeps_genuine_conflict(tmp_path: Path) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, _main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    main_wt = root / ".onx" / "worktrees" / "main"
+    saved_sha = _commit_file(main_wt, "config/app.yml", "a: 10\nb: 2\n", "saved edit")
+    (root / "config" / "app.yml").write_text("a: 99\nb: 2\n", encoding="utf-8")
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=saved_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert by_path["config/app.yml"].action == "conflict"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_with_conflicts_reports_live_sync_reason(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(
+                    SimpleNamespace(action="conflict", path="config/a.yml"),
+                    SimpleNamespace(action="carry", path="bukkit.yml"),
+                    SimpleNamespace(action="conflict", path="config/b.yml"),
+                ),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat with two conflicts",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is False
+    assert "2" in body["live_sync_reason"]
+    assert "conflict" in body["live_sync_reason"]
+    assert body["conflicting_files"] == ["config/a.yml", "config/b.yml"]
+    fake_refresh.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_live_sync_exception_surfaces_structured_reason(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    _client, _root, _worktree, _header = advanced_http_env
+    cache_error = RuntimeError("Required artifacts are missing from the local cache: server.jar")
+    cache_error.code = "CACHE_MISSING"  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(side_effect=cache_error),
+    )
+    result = await versioning_router._dispatch_live_sync_after_main_merge(
+        server_id=SERVER_ID,
+        commit_id="0" * 40,
+        current_user={},
+        command_bus=AsyncMock(),  # type: ignore[arg-type]
+        event_bus=None,
+    )
+    assert result["live_sync"] == "pending"
+    assert result["live_sync_error_code"] == "CACHE_MISSING"
+    assert "CACHE_MISSING" in result["live_sync_reason"]
+    assert "Required artifacts are missing" in result["live_sync_reason"]
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_stopped_with_only_non_conflicting_entries_applies(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-2"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(
+                    SimpleNamespace(action="carry", path="bukkit.yml"),
+                    SimpleNamespace(action="regenerate", path="cache/mojang.jar"),
+                    SimpleNamespace(action="saved", path="plugins/new.jar"),
+                ),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat offline with additions only",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied"
+    assert "live_sync_reason" not in body
+    fake_refresh.assert_awaited_once()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh stopped server: setup-branch plugin install -> commit -> merge lands live.
+
+    Mirrors the Create Server wizard's Advanced-mode initial add-ons flow:
+    a plugin is ingested into CAS and recorded in the setup branch worktree
+    lockfile, the setup branch is committed, then merged into ``main``. The
+    merge must report ``live_sync == "applied"`` and the JAR must be present
+    in the live ``plugins/`` directory with no pending-sync warning state.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    client, root, _worktree, header = advanced_http_env
+    # Hermetic stopped-runtime stub (same pattern as the refresh e2e above):
+    # the real Docker adapter must never be probed from tests.
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+
+    branch = GitBranchService(layout).create_branch(SERVER_ID, root, "setup-initial-addons")
+    assert branch.worktree_path is not None
+
+    jar = b"initial-plugin-jar-bytes"
+    digest = cas.put_bytes(jar)
+    entry = LockfileFile(
+        path="plugins/InitialPlugin.jar",
+        sha256=digest,
+        size=len(jar),
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.MODRINTH,
+        project_id="pl-initial",
+        version_id="ver-initial-1",
+    )
+    worktree_lock = parse_lockfile((branch.worktree_path / "onx-jars.lock.json").read_bytes())
+    updated = _dc_replace(worktree_lock, files=worktree_lock.files + (entry,))
+    (branch.worktree_path / "onx-jars.lock.json").write_bytes(dump_lockfile(updated))
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits",
+        json={
+            "message": "Install initial plugins",
+            "branch_name": "setup-initial-addons",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "setup-initial-addons",
+            "message": "Install initial plugins",
+            "force": True,
+            "force_bypass_protection": True,
+            "force_reason": "Initial server creation add-on setup",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+    assert body["server_running"] is False
+
+    live_jar = root / "plugins" / "InitialPlugin.jar"
+    import time as _time
+
+    deadline = _time.monotonic() + 30.0
+    while _time.monotonic() < deadline:
+        if live_jar.is_file() and live_jar.read_bytes() == jar:
+            break
+        await asyncio.sleep(0.05)
+    assert live_jar.is_file(), "initial plugin JAR never landed in live plugins/"
+    assert live_jar.read_bytes() == jar
+
+    main_lock = LockfileService(layout).read(SERVER_ID)
+    assert main_lock is not None
+    _lock_deadline = _time.monotonic() + 30.0
+    while _time.monotonic() < _lock_deadline and not any(
+        f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
+    ):
+        await asyncio.sleep(0.05)
+        main_lock = LockfileService(layout).read(SERVER_ID)
+        assert main_lock is not None
+    assert any(
+        f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
+    )
+
+    # No pending-sync state: deployed preview against merged main is clean.
+    preview = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/refresh/preview",
+        headers=header,
+    )
+    assert preview.status_code == 200, preview.text
+    assert not any(e["action"] == "conflict" for e in preview.json()["entries"])
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_handler_created_server_addons_merge_always_applies_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server created by the real create handler merges add-ons live.
+
+    Uses the actual ``CreateServerHandler`` provisioning path (including
+    every file it writes on disk) with async provisioning, then installs an
+    initial plugin on a setup branch, commits, and merges into ``main``.
+    The merge must report ``live_sync == "applied"``.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from app.core.event_bus import EventBus
+    from app.core.persistence.db import database as _db
+    from app.modules.server.application.commands.create_server import (
+        CreateServerCommand,
+        CreateServerHandler,
+    )
+    from app.modules.server.infrastructure.providers import provider_factory
+    from app.modules.server.infrastructure.repository import SQLServerRepository
+    from app.modules.shared.value_objects import ServerId as _ServerId
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    client, _root, _worktree, header = advanced_http_env
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    class _FakeProvider:
+        async def ping(self) -> bool:
+            return True
+
+        async def ensure_image(self, _image: str) -> None:
+            return None
+
+    monkeypatch.setattr(provider_factory, "get", lambda _name: _FakeProvider())
+
+    async def _download(*_args: object, **kwargs: object) -> str:
+        deployment = kwargs["deployment"]
+        target = Path(deployment.jar_path())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"hermetic-server-jar")
+        return str(target)
+
+    monkeypatch.setattr(
+        "app.modules.server.application.services.jar_service.download_server_jar",
+        _download,
+    )
+
+    created = await CreateServerHandler(EventBus()).handle(
+        CreateServerCommand(
+            name="Handler Created Advanced",
+            server_type="paper",
+            minecraft_version="1.20.4",
+            provider="docker",
+            mode="advanced",
+            async_provisioning=True,
+        )
+    )
+    assert created.success, created
+    new_id = created.data["server_id"]
+
+    # Wait for background provisioning to finish (status leaves PROVISIONING).
+    deadline = asyncio.get_running_loop().time() + 60.0
+    server_root: Path | None = None
+    last_status = ""
+    while asyncio.get_running_loop().time() < deadline:
+        async with _db.session_factory() as session:
+            srv = await SQLServerRepository(session).get(_ServerId(new_id))
+        assert srv is not None
+        last_status = srv.status.value if hasattr(srv.status, "value") else str(srv.status)
+        if last_status == "created":
+            server_root = Path(srv.deployment.server_directory())
+            break
+        await asyncio.sleep(0.05)
+    assert server_root is not None, f"provisioning never finished, last status={last_status}"
+    assert server_root.is_dir()
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+    branch = GitBranchService(layout).create_branch(new_id, server_root, "setup-initial-addons")
+    assert branch.worktree_path is not None
+
+    jar = b"handler-created-plugin-jar"
+    digest = cas.put_bytes(jar)
+    entry = LockfileFile(
+        path="plugins/HandlerPlugin.jar",
+        sha256=digest,
+        size=len(jar),
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.MODRINTH,
+        project_id="pl-handler",
+        version_id="ver-handler-1",
+    )
+    worktree_lock = parse_lockfile((branch.worktree_path / "onx-jars.lock.json").read_bytes())
+    updated = _dc_replace(worktree_lock, files=worktree_lock.files + (entry,))
+    (branch.worktree_path / "onx-jars.lock.json").write_bytes(dump_lockfile(updated))
+
+    res = await client.post(
+        f"/api/v1/servers/{new_id}/versioning/commits",
+        json={"message": "Install initial plugins", "branch_name": "setup-initial-addons"},
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    res = await client.post(
+        f"/api/v1/servers/{new_id}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "setup-initial-addons",
+            "message": "Install initial plugins",
+            "force": True,
+            "force_bypass_protection": True,
+            "force_reason": "Initial server creation add-on setup",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+
+    live_jar = server_root / "plugins" / "HandlerPlugin.jar"
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while asyncio.get_running_loop().time() < deadline:
+        if live_jar.is_file() and live_jar.read_bytes() == jar:
+            break
+        await asyncio.sleep(0.05)
+    assert live_jar.is_file(), "handler-created server plugin JAR never landed live"
+    assert live_jar.read_bytes() == jar
+
+    preview = await client.get(
+        f"/api/v1/servers/{new_id}/versioning/refresh/preview",
+        headers=header,
+    )
+    assert preview.status_code == 200, preview.text
+    assert not any(e["action"] == "conflict" for e in preview.json()["entries"])

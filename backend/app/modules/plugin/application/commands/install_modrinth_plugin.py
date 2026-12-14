@@ -31,7 +31,10 @@ from app.modules.plugin.infrastructure.addon_fs import (
     get_addon_dir_name,
     sanitize_addon_filename,
 )
-from app.modules.plugin.infrastructure.jar_metadata_parser import validate_addon_jar
+from app.modules.plugin.infrastructure.jar_metadata_parser import (
+    check_jar_java_compatibility,
+    validate_addon_jar,
+)
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
 from app.modules.plugin.infrastructure.providers.base import PluginFile, PluginVersionInfo
 from app.modules.plugin.infrastructure.repository import SQLPluginRepository
@@ -107,76 +110,10 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
                     error_code="NO_COMPATIBLE_VERSION",
                 )
 
-            version = selection.selected
-            plugin_file = _pick_primary_file(version)
-
-            raw_filename = plugin_file.filename
-            if (
-                not raw_filename
-                or ".." in raw_filename
-                or "/" in raw_filename
-                or "\\" in raw_filename
-            ):
-                return CommandResult(
-                    success=False,
-                    error=(
-                        f"Invalid plugin filename '{raw_filename}': "
-                        "path traversal or separator detected"
-                    ),
-                    error_code="INVALID_FILENAME",
-                )
-
             addon_dir_name = get_addon_dir_name(server_type)
             plugin_dir = os.path.join(server.deployment.server_directory(), addon_dir_name)
-            try:
-                target_path = sanitize_addon_filename(raw_filename, plugin_dir)
-            except InvalidValueError as e:
-                return CommandResult(
-                    success=False,
-                    error=f"Invalid plugin filename '{raw_filename}': {e.message}",
-                    error_code="INVALID_FILENAME",
-                )
-
-            safe_filename = target_path.name
             if not self._fs.exists(plugin_dir):
                 self._fs.ensure_dir(plugin_dir)
-            dest = str(target_path)
-
-            resolved_plugin_dir = os.path.abspath(plugin_dir)
-            resolved_dest = os.path.abspath(dest)
-            if os.path.commonpath([resolved_plugin_dir, resolved_dest]) != resolved_plugin_dir:
-                return CommandResult(
-                    success=False,
-                    error=f"Invalid destination path '{safe_filename}'",
-                    error_code="INVALID_FILENAME",
-                )
-
-            disabled_dest = f"{dest}.disabled"
-            repo: PluginRepository = SQLPluginRepository(uow.session)
-            existing_rows = [
-                p
-                for p in await repo.list_all_by_server(server_id)
-                if p.filename == safe_filename
-            ]
-            pending_rows = [p for p in existing_rows if p.pending_deletion]
-            if pending_rows and len(pending_rows) == len(existing_rows):
-                # Re-installing a plugin that was queued for deletion on a stopped server:
-                # remove the stale file and pending DB rows cleanly.
-                for stale_path in (dest, disabled_dest):
-                    if self._fs.exists(stale_path):
-                        self._fs.delete(stale_path)
-                for p in pending_rows:
-                    await repo.delete(p.plugin_id)
-
-            if self._fs.exists(dest) or self._fs.exists(disabled_dest):
-                return CommandResult(
-                    success=False,
-                    error=(
-                        f"A file named '{safe_filename}' already exists "
-                        f"in the {addon_dir_name} folder."
-                    ),
-                    error_code="FILE_CONFLICT",
-                )
 
             project_info = None
             try:
@@ -191,7 +128,7 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
             ):
                 mod_title = (
                     (getattr(project_info, "title", None) or "").strip()
-                    or version.name
+                    or selection.selected.name
                     or command.project_id
                 )
                 return CommandResult(
@@ -203,72 +140,224 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
                     error_code="CLIENT_ONLY_MOD",
                 )
 
-            try:
-                if not plugin_file.sha1 and not plugin_file.sha512:
-                    raise CorruptedDownloadError(
-                        plugin_file.url,
-                        "catalog supplied neither sha1 nor sha512 checksum for verification",
-                    )
-                content = await provider.download(
-                    plugin_file.url,
-                    expected_sha1=plugin_file.sha1 or None,
-                    expected_sha512=plugin_file.sha512 or None,
-                )
-            except (DownloadError, DownloadTimeoutError, CorruptedDownloadError) as e:
-                return CommandResult(
-                    success=False,
-                    error=f"Failed to download plugin: {e}",
-                    error_code="DOWNLOAD_FAILED",
-                )
-
-            try:
-                meta = validate_addon_jar(
-                    plugin_file.filename,
-                    content,
-                    server_type=server_type,
-                )
-            except (InvalidJarError, InvalidPluginJarError) as e:
-                return CommandResult(
-                    success=False,
-                    error=(
-                        f"Downloaded addon '{plugin_file.filename}' is incompatible with "
-                        f"'{server_type}': {e.message}"
-                    ),
-                    error_code="NO_COMPATIBLE_VERSION",
-                )
-
             allowed_loaders = compatible_loaders_for_server(server_type)
-            meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
-            if (
-                meta_loader
-                and server_type.strip().lower() in LOADER_COMPATIBILITY
-                and allowed_loaders
-                and meta_loader not in allowed_loaders
-            ):
+            tried_version_ids: set[str] = set()
+            skipped_java_build: tuple[str, int, int] | None = None
+            all_candidates = list(selection.available)
+            current_selection = selection
+            version = current_selection.selected
+            assert version is not None
+            max_java_fallback_attempts = 1 if command.version_id else 5
+
+            plugin_file: PluginFile | None = None
+            safe_filename = ""
+            dest = ""
+            disabled_dest = ""
+            content = b""
+            meta = None
+            meta_loader: str | None = None
+            repo: PluginRepository = SQLPluginRepository(uow.session)
+            all_server_plugins = await repo.list_all_by_server(server_id)
+
+            for _attempt in range(max_java_fallback_attempts):
+                assert version is not None
+                tried_version_ids.add(version.version_id)
+                plugin_file = _pick_primary_file(version)
+
+                raw_filename = plugin_file.filename
+                if (
+                    not raw_filename
+                    or ".." in raw_filename
+                    or "/" in raw_filename
+                    or "\\" in raw_filename
+                ):
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"Invalid plugin filename '{raw_filename}': "
+                            "path traversal or separator detected"
+                        ),
+                        error_code="INVALID_FILENAME",
+                    )
+
+                try:
+                    target_path = sanitize_addon_filename(raw_filename, plugin_dir)
+                except InvalidValueError as e:
+                    return CommandResult(
+                        success=False,
+                        error=f"Invalid plugin filename '{raw_filename}': {e.message}",
+                        error_code="INVALID_FILENAME",
+                    )
+
+                safe_filename = target_path.name
+                dest = str(target_path)
+
+                resolved_plugin_dir = os.path.abspath(plugin_dir)
+                resolved_dest = os.path.abspath(dest)
+                if os.path.commonpath([resolved_plugin_dir, resolved_dest]) != resolved_plugin_dir:
+                    return CommandResult(
+                        success=False,
+                        error=f"Invalid destination path '{safe_filename}'",
+                        error_code="INVALID_FILENAME",
+                    )
+
+                disabled_dest = f"{dest}.disabled"
+                existing_rows = [p for p in all_server_plugins if p.filename == safe_filename]
+                pending_rows = [p for p in existing_rows if p.pending_deletion]
+                if pending_rows and len(pending_rows) == len(existing_rows):
+                    # Re-installing a plugin that was queued for deletion on a stopped server:
+                    # remove the stale file and pending DB rows cleanly.
+                    for stale_path in (dest, disabled_dest):
+                        if self._fs.exists(stale_path):
+                            self._fs.delete(stale_path)
+                    for p in pending_rows:
+                        await repo.delete(p.plugin_id)
+
+                if self._fs.exists(dest) or self._fs.exists(disabled_dest):
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"A file named '{safe_filename}' already exists "
+                            f"in the {addon_dir_name} folder."
+                        ),
+                        error_code="FILE_CONFLICT",
+                    )
+
+                try:
+                    if not plugin_file.sha1 and not plugin_file.sha512:
+                        raise CorruptedDownloadError(
+                            plugin_file.url,
+                            "catalog supplied neither sha1 nor sha512 checksum for verification",
+                        )
+                    content = await provider.download(
+                        plugin_file.url,
+                        expected_sha1=plugin_file.sha1 or None,
+                        expected_sha512=plugin_file.sha512 or None,
+                    )
+                except (DownloadError, DownloadTimeoutError, CorruptedDownloadError) as e:
+                    return CommandResult(
+                        success=False,
+                        error=f"Failed to download plugin: {e}",
+                        error_code="DOWNLOAD_FAILED",
+                    )
+
+                try:
+                    meta = validate_addon_jar(
+                        plugin_file.filename,
+                        content,
+                        server_type=server_type,
+                    )
+                except (InvalidJarError, InvalidPluginJarError) as e:
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"Downloaded addon '{plugin_file.filename}' is incompatible with "
+                            f"'{server_type}': {e.message}"
+                        ),
+                        error_code="NO_COMPATIBLE_VERSION",
+                    )
+
+                meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
+                if (
+                    meta_loader
+                    and server_type.strip().lower() in LOADER_COMPATIBILITY
+                    and allowed_loaders
+                    and meta_loader not in allowed_loaders
+                ):
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"Downloaded addon '{plugin_file.filename}' targets loader "
+                            f"'{meta_loader}', which is incompatible with '{server_type}'."
+                        ),
+                        error_code="NO_COMPATIBLE_VERSION",
+                    )
+
+                if meta.is_client_only:
+                    mod_title = (
+                        (getattr(project_info, "title", None) or "").strip()
+                        or meta.name
+                        or meta.mod_id
+                        or safe_filename
+                    )
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"{mod_title} is a client-only mod and cannot be installed "
+                            "on a dedicated server"
+                        ),
+                        error_code="CLIENT_ONLY_MOD",
+                    )
+
+                java_ok, target_java, _java_reason = check_jar_java_compatibility(
+                    meta.required_java_version,
+                    minecraft_version=minecraft_version,
+                )
+                if java_ok:
+                    break
+
+                assert meta.required_java_version is not None and target_java is not None
+                if skipped_java_build is None:
+                    skipped_java_build = (
+                        version.version_number,
+                        meta.required_java_version,
+                        target_java,
+                    )
+
+                if command.version_id:
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"Version '{version.version_number}' ({safe_filename}) requires "
+                            f"Java {meta.required_java_version}, but this server runs "
+                            f"Java {target_java} (Minecraft {minecraft_version})."
+                        ),
+                        error_code="NO_COMPATIBLE_VERSION",
+                    )
+
+                remaining = [v for v in all_candidates if v.version_id not in tried_version_ids]
+                next_sel = (
+                    select_best_version(server_type, minecraft_version, remaining)
+                    if remaining
+                    else None
+                )
+                if next_sel is None or next_sel.selected is None:
+                    first_ver, first_req_java, first_srv_java = skipped_java_build
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            f"No compatible build found for Java {first_srv_java} "
+                            f"(Minecraft {minecraft_version}): build '{first_ver}' requires "
+                            f"Java {first_req_java}, but this server runs Java {first_srv_java}."
+                        ),
+                        error_code="NO_COMPATIBLE_VERSION",
+                    )
+                current_selection = next_sel
+                version = next_sel.selected
+            else:
+                assert skipped_java_build is not None
+                first_ver, first_req_java, first_srv_java = skipped_java_build
                 return CommandResult(
                     success=False,
                     error=(
-                        f"Downloaded addon '{plugin_file.filename}' targets loader "
-                        f"'{meta_loader}', which is incompatible with '{server_type}'."
+                        f"No compatible build found for Java {first_srv_java} "
+                        f"(Minecraft {minecraft_version}): build '{first_ver}' requires "
+                        f"Java {first_req_java}, but this server runs Java {first_srv_java}."
                     ),
                     error_code="NO_COMPATIBLE_VERSION",
                 )
 
-            if meta.is_client_only:
-                mod_title = (
-                    (getattr(project_info, "title", None) or "").strip()
-                    or meta.name
-                    or meta.mod_id
-                    or safe_filename
+            assert plugin_file is not None and version is not None
+            effective_notice = current_selection.notice
+            effective_notice_kind = current_selection.notice_kind
+            if skipped_java_build is not None:
+                skipped_ver, skipped_req_java, target_srv_java = skipped_java_build
+                effective_notice = (
+                    f"Skipped {skipped_ver} (requires Java {skipped_req_java}, server runs "
+                    f"Java {target_srv_java}) — installed compatible version "
+                    f"{version.version_number}."
                 )
-                return CommandResult(
-                    success=False,
-                    error=(
-                        f"{mod_title} is a client-only mod and cannot be installed "
-                        "on a dedicated server"
-                    ),
-                    error_code="CLIENT_ONLY_MOD",
-                )
+                effective_notice_kind = "java_fallback"
 
             try:
                 self._fs.ensure_dir(plugin_dir)
@@ -360,8 +449,8 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
             "version": version.version_number,
             "filename": safe_filename,
             "source": provider.name,
-            "notice": selection.notice,
-            "notice_kind": selection.notice_kind,
+            "notice": effective_notice,
+            "notice_kind": effective_notice_kind,
             "loader": loader,
             "mod_id": mod_id,
             "warning": warning,

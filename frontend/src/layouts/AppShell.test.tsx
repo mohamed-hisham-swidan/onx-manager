@@ -73,32 +73,65 @@ describe("AppShell", () => {
     expect(innerWrapper.className).toContain("min-h-0");
   });
 
-  it("auto-collapses desktop sidebar and pushes main content when a right panel opens, then restores sidebar on close", () => {
+  it("never reserves right-panel space or collapses the sidebar for centered dialogs", () => {
     useUIStore.setState({
       sidebarOpen: true,
-      sidebarSavedBeforeRightPanel: null,
-      changeVersionOpen: false,
     });
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     renderShell();
     const main = document.getElementById("main-content");
     expect(useUIStore.getState().sidebarOpen).toBe(true);
     expect(main?.className).not.toContain("lg:pr-[508px]");
+    expect(main?.className).not.toContain("xl:pr-[568px]");
+  });
 
-    // Simulate opening Change Version panel
-    act(() => {
-      useUIStore.getState().setChangeVersionOpen(true);
+  it("does not self-reference --sidebar-width and keeps workspace unreflowed when OperationDetailsModal opens", () => {
+    useUIStore.setState({
+      sidebarOpen: true,
     });
-    expect(useUIStore.getState().sidebarOpen).toBe(false);
-    expect(document.getElementById("main-content")?.className).toContain("lg:pr-[508px]");
-    expect(document.getElementById("main-content")?.className).toContain("xl:pr-[568px]");
+    useOperationStore.setState({
+      activeDetailsId: null,
+      operations: {
+        "op-1": {
+          id: "op-1",
+          type: "BACKUP_CREATE",
+          status: "RUNNING",
+          target_type: "server",
+          target_id: "srv-1",
+          actor_id: null,
+          idempotency_key: null,
+          current_step_id: "BACKUP",
+          last_event_seq: 1,
+          failure_code: null,
+          error_message: null,
+          cancellation_requested: false,
+          timeout_seconds: 600,
+          created_at: new Date().toISOString(),
+          started_at: new Date().toISOString(),
+          finished_at: null,
+          elapsed_ms: 1000,
+          steps: [],
+          metadata: {},
+        },
+      },
+    });
 
-    // Closing right panel restores sidebarOpen
+    const { container } = renderShell();
+    const shellRoot = container.firstElementChild as HTMLElement;
+    expect(shellRoot.style.getPropertyValue("--sidebar-width")).toBe("");
+
     act(() => {
-      useUIStore.getState().setChangeVersionOpen(false);
+      useOperationStore.getState().openDetails("op-1");
     });
+
     expect(useUIStore.getState().sidebarOpen).toBe(true);
     expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
+    expect(screen.getByTestId("operation-details-modal")).toBeInTheDocument();
+    expect(screen.queryByTestId("operation-drawer")).not.toBeInTheDocument();
+
+    act(() => {
+      useOperationStore.getState().closeDetails();
+    });
   });
 });

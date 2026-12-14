@@ -9,7 +9,6 @@ from sqlalchemy.ext.asyncio import create_async_engine
 import app.modules.auth.infrastructure.audit  # noqa
 import app.modules.auth.infrastructure.models  # noqa
 import app.modules.backup.infrastructure.models  # noqa
-import app.modules.event_store.models  # noqa
 import app.modules.exposure.infrastructure.models  # noqa
 import app.modules.health.infrastructure.models  # noqa
 import app.modules.monitoring.infrastructure.models  # noqa

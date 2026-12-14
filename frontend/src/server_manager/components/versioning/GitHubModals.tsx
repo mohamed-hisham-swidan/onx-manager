@@ -30,7 +30,7 @@ const primaryButtonClass =
 const dangerButtonClass =
   "inline-flex items-center gap-1.5 rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-1.5 text-xs font-semibold text-status-danger hover:bg-status-danger/10 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed";
 const errorAlertClass =
-  "rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger";
+  "notice-danger";
 const badgeClass =
   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold";
 
@@ -234,7 +234,7 @@ function OneTimeWebhookSecretPanel({
       <div
         role="status"
         data-testid="one-time-webhook-secret-banner"
-        className="space-y-3 rounded-lg border border-status-warning-border bg-status-warning-bg p-4 text-xs text-status-warning"
+        className="notice-warning space-y-3"
       >
         <div className="flex items-start gap-2">
           <Icon name="alert" size={16} className="mt-0.5 shrink-0" />
@@ -1181,6 +1181,7 @@ export interface GitHubWebhookDeliveriesModalProps {
   serverId: string;
   webhookEnabled: boolean;
   webhookPath: string | null;
+  canEdit?: boolean;
   onRedelivered?: (result: GitHubWebhookIngestResponse) => void;
   onClose: () => void;
 }
@@ -1190,6 +1191,7 @@ export function GitHubWebhookDeliveriesModal({
   serverId,
   webhookEnabled,
   webhookPath,
+  canEdit = true,
   onRedelivered,
   onClose,
 }: GitHubWebhookDeliveriesModalProps) {
@@ -1216,6 +1218,7 @@ export function GitHubWebhookDeliveriesModal({
           serverId={serverId}
           webhookEnabled={webhookEnabled}
           webhookPath={webhookPath}
+          canEdit={canEdit}
           onRedelivered={onRedelivered}
           onRedeliveringChange={setRedeliveringId}
           onClose={onClose}
@@ -1229,6 +1232,7 @@ interface GitHubWebhookDeliveriesBodyProps {
   serverId: string;
   webhookEnabled: boolean;
   webhookPath: string | null;
+  canEdit: boolean;
   onRedelivered?: (result: GitHubWebhookIngestResponse) => void;
   onRedeliveringChange: (deliveryId: string | null) => void;
   onClose: () => void;
@@ -1257,6 +1261,7 @@ function GitHubWebhookDeliveriesBody({
   serverId,
   webhookEnabled,
   webhookPath,
+  canEdit,
   onRedelivered,
   onRedeliveringChange,
   onClose: _onClose,
@@ -1466,22 +1471,24 @@ function GitHubWebhookDeliveriesBody({
                     Operation: {delivery.operation_id}
                   </span>
                 )}
-                <button
-                  type="button"
-                  aria-label={`Redeliver ${delivery.delivery_id}`}
-                  onClick={() => handleRedeliver(delivery)}
-                  disabled={redeliveringId !== null}
-                  className={`${secondaryButtonClass} ml-auto`}
-                >
-                  <Icon name="restart" size={12} />
-                  {redeliveringId === delivery.delivery_id
-                    ? "Redelivering..."
-                    : "Redeliver"}
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    aria-label={`Redeliver ${delivery.delivery_id}`}
+                    onClick={() => handleRedeliver(delivery)}
+                    disabled={redeliveringId !== null}
+                    className={`${secondaryButtonClass} ml-auto`}
+                  >
+                    <Icon name="restart" size={12} />
+                    {redeliveringId === delivery.delivery_id
+                      ? "Redelivering..."
+                      : "Redeliver"}
+                  </button>
+                )}
               </div>
 
               {delivery.error_message && (
-                <p className="rounded border border-status-danger-border bg-status-danger-bg p-2 text-[11px] text-status-danger">
+                <p role="alert" className="notice-danger text-[11px]">
                   {delivery.error_message}
                 </p>
               )}

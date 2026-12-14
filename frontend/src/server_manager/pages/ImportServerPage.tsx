@@ -1,8 +1,7 @@
 import { useState, useRef, type DragEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { createAuthenticatedApi } from "@/services/api";
-import type { ScanResult, ServerMode } from "@/server_manager/types";
-import { ServerModeChooser } from "@/server_manager/components/wizard/ServerModeChooser";
+import type { ScanResult } from "@/server_manager/types";
 import { Icon } from "@/components/ui/Icon";
 
 function formatBytes(bytes: number): string {
@@ -24,7 +23,6 @@ export function ImportServerPage() {
   const [isDragging, setIsDragging] = useState(false);
 
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
-  const [mode, setMode] = useState<ServerMode>("simple");
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
@@ -78,6 +76,7 @@ export function ImportServerPage() {
       const result = await api.uploadImportZip(selectedFile, (percent) => {
         setUploadProgress(percent);
       });
+      setManualMcVersion("");
       setScanResult(result);
       setStep("review");
     } catch (e) {
@@ -87,9 +86,21 @@ export function ImportServerPage() {
     }
   };
 
+  const [manualMcVersion, setManualMcVersion] = useState("");
+  const isUnknownVersion =
+    !scanResult?.minecraft_version ||
+    scanResult.minecraft_version.trim().toLowerCase() === "unknown";
+  const resolvedMcVersion = isUnknownVersion
+    ? manualMcVersion.trim()
+    : (scanResult?.minecraft_version ?? "").trim();
+
   const handleImport = async () => {
     if (!scanResult || !scanResult.import_id) {
       setError("Missing import identifier from scan results.");
+      return;
+    }
+    if (!resolvedMcVersion || resolvedMcVersion.toLowerCase() === "unknown") {
+      setError("Please enter the server's Minecraft version before importing.");
       return;
     }
     setError("");
@@ -99,7 +110,7 @@ export function ImportServerPage() {
         import_id: scanResult.import_id,
         name: scanResult.name,
         server_type: scanResult.server_type,
-        minecraft_version: scanResult.minecraft_version || "1.20.4",
+        minecraft_version: resolvedMcVersion,
         port: scanResult.properties.port,
         motd: scanResult.properties.motd,
         max_players: scanResult.properties.max_players,
@@ -112,7 +123,7 @@ export function ImportServerPage() {
         whitelist: scanResult.properties.whitelist,
         view_distance: scanResult.properties.view_distance,
         simulation_distance: scanResult.properties.simulation_distance,
-        mode,
+        mode: "simple",
       });
       setCreatedId(result.server_id as string);
       setStep("done");
@@ -128,8 +139,10 @@ export function ImportServerPage() {
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text-primary">Import Server</h2>
         <button
+          type="button"
+          disabled={importing}
           onClick={() => navigate("/servers")}
-          className="text-sm text-text-muted hover:text-text-primary"
+          className="text-sm text-text-muted hover:text-text-primary disabled:opacity-40 disabled:cursor-not-allowed"
         >
           &larr; Back to Servers
         </button>
@@ -182,14 +195,12 @@ export function ImportServerPage() {
                   }}
                   className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus ${
                     isDragging
-                      ? "border-accent-primary bg-status-info-bg"
-                      : "border-border-default hover:border-border-strong bg-surface-muted/50"
+                      ? "border-accent-primary bg-accent-primary/10 ring-2 ring-accent-primary/25"
+                      : "border-border-default hover:border-border-strong hover:bg-surface-hover/50 bg-surface-muted/50"
                   }`}
                 >
                   <div className="mx-auto w-12 h-12 mb-3 flex items-center justify-center rounded-full bg-surface-muted text-text-muted">
-                    <svg className="w-6 h-6 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-                    </svg>
+                    <Icon name="upload" size={24} />
                   </div>
                   <p className="text-sm font-medium text-text-primary">
                     Drag and drop your server .zip archive here, or <span className="text-accent-primary underline">browse</span>
@@ -203,9 +214,7 @@ export function ImportServerPage() {
                   <div className="flex items-center justify-between">
                     <div className="flex items-center space-x-3 truncate">
                       <div className="w-10 h-10 rounded-lg bg-status-info-bg flex items-center justify-center shrink-0">
-                        <svg className="w-5 h-5 text-status-info" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                        </svg>
+                        <Icon name="file" size={20} className="text-status-info" />
                       </div>
                       <div className="truncate">
                         <p className="text-sm font-medium text-text-primary truncate">
@@ -222,6 +231,9 @@ export function ImportServerPage() {
                         onClick={() => {
                           setSelectedFile(null);
                           setUploadProgress(0);
+                          if (fileInputRef.current) {
+                            fileInputRef.current.value = "";
+                          }
                         }}
                         className="text-xs text-status-danger hover:underline shrink-0 ml-3"
                       >
@@ -284,9 +296,23 @@ export function ImportServerPage() {
               <span className="text-text-muted">Software</span>
               <span className="text-text-primary font-medium capitalize">{scanResult.server_type}</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between items-center gap-3">
               <span className="text-text-muted">Version</span>
-              <span className="text-text-primary font-medium">{scanResult.minecraft_version || "Unknown"}</span>
+              {isUnknownVersion ? (
+                <input
+                  type="text"
+                  aria-label="Minecraft Version"
+                  value={manualMcVersion}
+                  onChange={(e) => {
+                    setError("");
+                    setManualMcVersion(e.target.value);
+                  }}
+                  placeholder="Enter MC version (e.g. 1.21.4)"
+                  className="rounded-lg border border-status-warning-border bg-surface-page px-2.5 py-1 text-xs font-mono text-text-primary focus:border-border-focus focus:outline-hidden"
+                />
+              ) : (
+                <span className="text-text-primary font-medium">{scanResult.minecraft_version}</span>
+              )}
             </div>
             <div className="flex justify-between">
               <span className="text-text-muted">Path</span>
@@ -308,7 +334,9 @@ export function ImportServerPage() {
             </div>
           </div>
 
-          <ServerModeChooser value={mode} onChange={setMode} />
+          <p className="text-sm text-text-muted">
+            Imports create Simple servers. Git versioning can be enabled after import on supported hosts.
+          </p>
 
           {scanResult.plugins.length > 0 && (
             <div>
@@ -372,7 +400,7 @@ export function ImportServerPage() {
           <Icon name="check" size={36} className="mx-auto mb-4 text-status-success" />
           <h3 className="text-lg font-semibold text-text-primary mb-2">Server Imported</h3>
           <p className="text-sm text-text-muted mb-6">
-            {scanResult?.name} has been imported. The original files were not modified.
+            {scanResult?.name} has been imported, but has not been started. The original files were not modified.
           </p>
           <div className="flex justify-center space-x-3">
             <button

@@ -1,5 +1,7 @@
 import { Link, useNavigate } from "react-router-dom";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
@@ -18,6 +20,8 @@ import {
 
 export interface ServerListTableProps {
   servers: ServerResponse[];
+  backupLabel: (id: string) => string | undefined;
+  canExpose: (id: string) => boolean;
   metricsByServerId: Record<string, ServerLiveTelemetry>;
   deletingIds: Record<string, boolean>;
   deleteTargetId: string | null;
@@ -26,6 +30,7 @@ export interface ServerListTableProps {
   now: number;
   copiedAddressId: string | null;
   canPower: (serverId: string) => boolean;
+  canFiles?: (serverId: string) => boolean;
   canDelete: boolean;
   onStart: (server: ServerResponse, e?: React.MouseEvent) => void;
   onStop: (server: ServerResponse, e?: React.MouseEvent) => void;
@@ -37,6 +42,8 @@ export interface ServerListTableProps {
 
 export function ServerListTable({
   servers,
+  backupLabel,
+  canExpose,
   metricsByServerId,
   deletingIds,
   deleteTargetId,
@@ -45,6 +52,7 @@ export function ServerListTable({
   now,
   copiedAddressId,
   canPower,
+  canFiles,
   canDelete,
   onStart,
   onStop,
@@ -57,18 +65,18 @@ export function ServerListTable({
 
   return (
     <div className="overflow-x-auto rounded-2xl border border-border-subtle bg-surface-card shadow-2xs">
-      <table className="w-full text-sm text-text-primary border-collapse">
-        <thead>
-          <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold uppercase tracking-wider text-text-secondary">
-            <th scope="col" className="px-4 py-3 text-left">Server</th>
-            <th scope="col" className="hidden px-4 py-3 text-left sm:table-cell">Software</th>
-            <th scope="col" className="hidden px-4 py-3 text-left md:table-cell">Join Address</th>
-            <th scope="col" className="hidden px-4 py-3 text-left lg:table-cell">Telemetry</th>
-            <th scope="col" className="px-4 py-3 text-left">Status</th>
-            <th scope="col" className="px-4 py-3 text-right">Actions</th>
+      <table className="w-full text-sm text-text-primary border-collapse max-md:block">
+        <thead className="max-md:sr-only">
+          <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold text-text-secondary">
+            <th scope="col" className="px-3 py-3 text-left">Server</th>
+            <th scope="col" className="hidden px-3 py-3 text-left md:table-cell">Software</th>
+            <th scope="col" className="hidden px-3 py-3 text-left md:table-cell">Join Address</th>
+            <th scope="col" className="hidden px-3 py-3 text-left lg:table-cell">Telemetry</th>
+            <th scope="col" className="px-3 py-3 text-left">Status</th>
+            <th scope="col" className="px-3 py-3 text-right">Actions</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-border-subtle">
+        <tbody className="divide-y divide-border-subtle max-md:block">
           {servers.map((s) => {
             const isDeleting =
               Boolean(deletingIds[s.server_id]) || deleteTargetId === s.server_id;
@@ -96,14 +104,14 @@ export function ServerListTable({
                   if (isDeleting) return;
                   navigate(`/servers/${s.server_id}/console`);
                 }}
-                className={`transition-colors ${
+                className={`max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] transition-colors ${
                   isDeleting
                     ? "opacity-60 pointer-events-none"
                     : "hover:bg-surface-hover/50 cursor-pointer"
                 }`}
               >
                 {/* Server Identity (+ mobile metadata fallback) */}
-                <td className="px-4 py-3">
+                <td className="px-3 py-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <ServerIcon
                       serverId={s.server_id}
@@ -114,7 +122,7 @@ export function ServerListTable({
                       size={40}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Link
                           to={`/servers/${s.server_id}/console`}
                           title={s.name}
@@ -122,12 +130,12 @@ export function ServerListTable({
                             e.stopPropagation();
                             if (isDeleting) e.preventDefault();
                           }}
-                          className="truncate font-semibold text-text-primary hover:text-text-accent hover:underline"
+                          className="break-words font-semibold text-text-primary hover:text-text-accent hover:underline"
                         >
                           {s.name}
                         </Link>
-                        {s.active_branch && s.active_branch !== "main" && (
-                          <span className="hidden sm:inline-flex items-center gap-1 rounded bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-text-accent">
+                        {s.active_branch && (
+                          <span className="max-w-24 truncate rounded bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-text-accent">
                             {s.active_branch}
                           </span>
                         )}
@@ -137,9 +145,19 @@ export function ServerListTable({
                           {cleanMotd}
                         </p>
                       )}
+                      {backupLabel(s.server_id) && (
+                        <Link to={`/servers/${s.server_id}/backups`} onClick={(event) => event.stopPropagation()}
+                          className="block text-[11px] text-text-muted hover:text-text-accent hover:underline">
+                          {backupLabel(s.server_id)}
+                        </Link>
+                      )}
+                      {isRunning && <p className="mt-1 text-[11px] text-text-secondary lg:hidden">
+                        {telemetry?.players ?? "—"} players · {telemetry?.tps?.toFixed(1) ?? "—"} TPS · {formatMemoryMb(telemetry?.ramUsedMb)} RAM · {telemetry?.cpuPercent?.toFixed(1) ?? "—"}% CPU
+                      </p>}
                       {/* Mobile-only summary so loader, version, and address remain visible */}
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:hidden">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 md:hidden">
                         <LoaderBadge loader={s.server_type} />
+                        <span className="text-[11px] text-text-muted">{serverModeLabel(serverMode)}</span>
                         <span className="font-mono text-[11px] text-text-secondary">
                           {s.minecraft_version}
                         </span>
@@ -147,9 +165,9 @@ export function ServerListTable({
                           type="button"
                           onClick={(e) => onCopyAddress(address, s.server_id, e)}
                           aria-label={`Copy join address ${address}`}
-                          className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-primary"
+                          className="inline-flex max-w-full items-center gap-1 rounded border border-border-subtle bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-primary"
                         >
-                          <span>{address}</span>
+                          <span className="truncate">{address}</span>
                         </button>
                       </div>
                     </div>
@@ -157,7 +175,7 @@ export function ServerListTable({
                 </td>
 
                 {/* Software / Version / Mode */}
-                <td className="hidden px-4 py-3 text-text-secondary sm:table-cell">
+                <td className="hidden px-3 py-3 text-text-secondary md:table-cell">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <LoaderBadge loader={s.server_type} />
                     <span className="font-mono text-xs">{s.minecraft_version}</span>
@@ -168,7 +186,7 @@ export function ServerListTable({
                 </td>
 
                 {/* Copyable Join Address */}
-                <td className="hidden px-4 py-3 md:table-cell" onClick={(e) => e.stopPropagation()}>
+                <td className="hidden px-3 py-3 md:table-cell" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     onClick={(e) => onCopyAddress(address, s.server_id, e)}
@@ -187,26 +205,25 @@ export function ServerListTable({
                 </td>
 
                 {/* Live Telemetry or Static Specs */}
-                <td className="hidden px-4 py-3 lg:table-cell">
+                <td className="hidden px-3 py-3 lg:table-cell">
                   {isRunning ? (
-                    <div className="space-y-1 font-mono text-xs tabular-nums">
+                    <div className="space-y-1 whitespace-nowrap text-xs tabular-nums">
                       <div className="flex items-center gap-2.5 text-text-primary">
                         <span>
-                          {telemetry?.players ?? 0}/{s.max_players || 20} players
+                          {telemetry?.players ?? "—"}/{s.max_players || 20} players
                         </span>
                         <span className="text-text-muted">·</span>
                         <span>
                           {telemetry?.tps != null ? `${telemetry.tps.toFixed(1)} TPS` : "— TPS"}
                         </span>
                       </div>
+                      <div className="text-[11px] text-text-muted">
+                        RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "—"}
+                        {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
+                      </div>
                       <div className="flex items-center gap-2 text-[11px] text-text-muted">
                         <span>
-                          RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "0.0 GB"}
-                          {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
-                        </span>
-                        <span>·</span>
-                        <span>
-                          CPU {telemetry?.cpuPercent != null ? `${telemetry.cpuPercent.toFixed(1)}%` : "0.0%"}
+                          CPU {telemetry?.cpuPercent != null ? `${telemetry.cpuPercent.toFixed(1)}%` : "—"}
                         </span>
                         {uptimeText && (
                           <>
@@ -217,15 +234,15 @@ export function ServerListTable({
                       </div>
                     </div>
                   ) : (
-                    <div className="font-mono text-xs text-text-muted capitalize">
-                      {s.gamemode || "survival"} · {s.max_players || 20} slots ·{" "}
-                      {ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}
+                    <div className="space-y-1 whitespace-nowrap text-xs text-text-muted capitalize">
+                      <div>{s.gamemode || "survival"} · {s.max_players || 20} slots</div>
+                      <div>RAM {ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}</div>
                     </div>
                   )}
                 </td>
 
                 {/* Status / Provisioning */}
-                <td className="px-4 py-3">
+                <td className="px-3 py-3">
                   <div className="flex flex-col items-start gap-1">
                     <StatusBadge status={s.status} />
                     {isProvisioning && (
@@ -238,18 +255,18 @@ export function ServerListTable({
                     )}
                     {s.status === "provisioning_failed" && s.provisioning_error && (
                       <span
-                        title={s.provisioning_error}
+                        title={notice(s.provisioning_error, "Check the install settings and retry.")}
                         className="max-w-[180px] truncate text-[11px] text-status-danger"
                       >
-                        {s.provisioning_error}
+                        {notice(s.provisioning_error, "Check the install settings and retry.")}
                       </span>
                     )}
                   </div>
                 </td>
 
                 {/* Actions */}
-                <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-center justify-end gap-1">
+                <td className="px-3 py-3 max-md:col-span-2 max-md:pt-0" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex flex-wrap items-center justify-end gap-1 md:min-w-36">
                     {allowPower && ["stopped", "created", "crashed"].includes(s.status) && (
                       <button
                         type="button"
@@ -257,7 +274,7 @@ export function ServerListTable({
                         disabled={isBusy || isCooldown}
                         aria-label={`Start ${s.name}`}
                         title="Start"
-                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated px-3 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50"
                       >
                         <Icon name="play" size={12} />
                         <span>{isBusy || isCooldown ? "Starting..." : "Start"}</span>
@@ -291,16 +308,19 @@ export function ServerListTable({
                             <Icon name="restart" size={16} />
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={(e) => onStop(s, e)}
+                        <InlineConfirmButton
+                          label="Stop"
+                          confirmLabel="Sure?"
+                          variant="ghost"
+                          size="sm"
+                          icon="stop"
+                          iconOnly
+                          stopPropagation
                           disabled={isBusy}
-                          aria-label={`Stop ${s.name}`}
+                          ariaLabel={`Stop ${s.name}`}
                           title="Stop"
-                          className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-                        >
-                          <Icon name="stop" size={16} />
-                        </button>
+                          onConfirm={() => onStop(s)}
+                        />
                       </>
                     )}
 
@@ -323,6 +343,46 @@ export function ServerListTable({
                       className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
                     >
                       <Icon name="console" size={16} />
+                    </Link>
+
+                    {(!canFiles || canFiles(s.server_id)) && (
+                      <Link
+                        to={`/servers/${s.server_id}/files`}
+                        onClick={(e) => {
+                          if (isDeleting) e.preventDefault();
+                        }}
+                        title="Browse Files"
+                        aria-label={`Browse Files ${s.name}`}
+                        className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                      >
+                        <Icon name="files" size={16} />
+                      </Link>
+                    )}
+
+                    {canExpose(s.server_id) && <Link to={`/servers/${s.server_id}/network`} title="Exposure" aria-label={`Exposure ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"><Icon name="network" size={16} /></Link>}
+                    <Link
+                      to={`/servers/${s.server_id}/backups`}
+                      onClick={(e) => {
+                        if (isDeleting) e.preventDefault();
+                      }}
+                      title="View Backups"
+                      aria-label={`View Backups ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                    >
+                      <Icon name="backup" size={16} />
+                    </Link>
+
+                    <Link
+                      to={`/servers/${s.server_id}/settings`}
+                      onClick={(e) => {
+                        if (isDeleting) e.preventDefault();
+                      }}
+                      title="Server Settings"
+                      aria-label={`Server Settings ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                    >
+                      <Icon name="settings" size={16} />
                     </Link>
 
                     {canDelete && (

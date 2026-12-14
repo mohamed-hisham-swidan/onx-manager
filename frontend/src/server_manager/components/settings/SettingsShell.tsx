@@ -1,5 +1,6 @@
 import React, { useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import {
   SETTINGS_NAV_ITEMS,
   type SettingsNavItem,
@@ -115,10 +116,22 @@ export function SettingsShell({
   };
 
   return (
-    <div className="mx-auto w-full max-w-6xl xl:max-w-[78rem] 2xl:max-w-[86rem] px-6 py-6 lg:px-8">
+    <div className="w-full">
+      <PageHeader
+        title="Settings"
+        icon="settings"
+        badge={version && (
+          <span
+            data-testid="settings-version-pill"
+            className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-medium text-text-muted"
+          >
+            v{version.replace(/^v/i, "")}
+          </span>
+        )}
+      />
       <div className="flex flex-col md:flex-row md:items-stretch gap-6 lg:gap-8">
         {/* Mobile Top Sticky Pill Bar */}
-        <div className="md:hidden sticky top-0 z-20 -mx-6 px-6 py-2.5 bg-surface-page/95 backdrop-blur-xs border-b border-border-subtle">
+        <div className="md:hidden sticky top-14 z-20 py-2 bg-surface-page/95 backdrop-blur-xs border-b border-border-subtle">
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="tablist" aria-label="Settings sections">
             {visibleItems.map((item, idx) => {
               const isActive = activeTab === item.id;
@@ -172,18 +185,6 @@ export function SettingsShell({
         {/* Desktop & Tablet Left Rail (full-height border-r divider, sticky inner nav) */}
         <aside className="hidden md:block md:w-52 lg:w-60 shrink-0 md:border-r md:border-border-subtle md:pr-6">
           <div className="md:sticky md:top-6 flex flex-col gap-6">
-            <div className="flex items-center justify-between gap-2 px-2">
-              <h1 className="text-lg font-semibold tracking-tight text-text-primary">Settings</h1>
-              {version ? (
-                <span
-                  data-testid="settings-version-pill"
-                  className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-medium text-text-muted"
-                >
-                  v{version.replace(/^v/i, "")}
-                </span>
-              ) : null}
-            </div>
-
             <nav
               role="tablist"
               aria-label="Settings navigation"
@@ -246,7 +247,7 @@ export function SettingsShell({
           id="settings-tabpanel"
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab}`}
-          className="min-w-0 flex-1 max-w-4xl 2xl:max-w-5xl"
+          className="min-w-0 flex-1"
         >
           {children}
         </div>

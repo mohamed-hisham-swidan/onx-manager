@@ -1,4 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
+import type { MarketplaceFacets } from "@/types";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -43,6 +44,8 @@ export const queryKeys = {
         sort = "relevance",
         gameVersion?: string,
         compatibleOnly = false,
+        branch?: string,
+        facets?: MarketplaceFacets,
       ) =>
         [
           "plugins",
@@ -55,7 +58,9 @@ export const queryKeys = {
           loader ?? "all",
           sort,
           gameVersion ?? "all",
+          facets,
           compatibleOnly,
+          branch ?? null,
         ] as const,
       // Global (no server_id) marketplace search — distinct from the server-scoped `search` key to avoid cache collisions.
       global: (
@@ -65,6 +70,7 @@ export const queryKeys = {
         loader?: string,
         sort = "relevance",
         gameVersion?: string,
+        facets?: MarketplaceFacets,
       ) =>
         [
           "plugins",
@@ -76,10 +82,12 @@ export const queryKeys = {
           loader ?? "all",
           sort,
           gameVersion ?? "all",
+          facets,
         ] as const,
       project: (projectId: string) => ["plugins", "marketplace", "project", projectId] as const,
       projectVersions: (projectId: string, offset = 0) => ["plugins", "marketplace", "project-versions", projectId, offset] as const,
-      versions: (serverId: string, projectId: string, offset = 0) => ["plugins", "marketplace", "versions", serverId, projectId, offset] as const,
+      versions: (serverId: string, projectId: string, offset = 0, branch?: string) =>
+        ["plugins", "marketplace", "versions", serverId, projectId, offset, branch ?? null] as const,
     },
   },
   auth: {
@@ -92,7 +100,10 @@ export const queryKeys = {
     detail: (id: string) => ["users", "detail", id] as const,
   },
   monitoring: {
-    metrics: (serverId?: string) => ["monitoring", "metrics", serverId] as const,
+    metrics: (serverId?: string, branch?: string) =>
+      branch && branch !== "main"
+        ? ["monitoring", "metrics", serverId, branch] as const
+        : ["monitoring", "metrics", serverId] as const,
   },
   health: {
     daemon: () => ["health", "daemon"] as const,
@@ -163,6 +174,7 @@ export const queryKeys = {
     curseforgeIntegration: () =>
       ["settings", "integrations", "curseforge"] as const,
     lecEntries: () => ["lec", "entries"] as const,
+    cacheUsage: () => ["lec", "usage"] as const,
     serverSettings: (serverId: string) =>
       ["servers", "p55-settings", serverId] as const,
     upgrades: (serverId: string) =>
@@ -174,3 +186,47 @@ export const queryKeys = {
     versions: (softwareType: string) => ["software", "versions", softwareType] as const,
   },
 };
+
+/**
+ * Shared cache invalidation helper for server-mutating lifecycle operations
+ * (Modpack install, Change Version / Safe Upgrade, Live Refresh, Rollback).
+ */
+export async function invalidateServerMutationQueries(
+  client: QueryClient | null | undefined,
+  serverId: string,
+  branch?: string | null,
+): Promise<void> {
+  if (!client || !serverId) return;
+  const tasks: Array<Promise<unknown>> = [
+    client.invalidateQueries({ queryKey: queryKeys.servers.all }),
+    client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
+    client.invalidateQueries({ queryKey: ["plugins", "list", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) }),
+    client.invalidateQueries({ queryKey: ["versioning", "branch-runtime", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.commits(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.refresh(serverId) }),
+    client.invalidateQueries({ queryKey: ["versioning", "live-changes", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.files.all }),
+    client.invalidateQueries({ queryKey: ["operations", "list"] }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.upgrades(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
+    client.invalidateQueries({ queryKey: queryKeys.activity.server(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.backups.all }),
+  ];
+
+  if (branch && branch !== "main") {
+    tasks.push(
+      client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId, branch) }),
+      client.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+      client.invalidateQueries({
+        queryKey: queryKeys.versioning.branchRuntime(serverId, branch),
+      }),
+      client.invalidateQueries({
+        queryKey: queryKeys.versioning.liveChanges(serverId, branch),
+      }),
+    );
+  }
+
+  await Promise.all(tasks);
+}

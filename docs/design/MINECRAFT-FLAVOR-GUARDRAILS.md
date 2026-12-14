@@ -21,23 +21,22 @@ To ensure zero intellectual property risk and maintain professional software sta
 
 | Category | Strictly Forbidden Assets | Permitted Alternatives |
 |---|---|---|
-| **Logos & Marks** | Mojang AB logo, Microsoft logo, Minecraft logo, Minecraft Java/Bedrock edition badges. | Original ONX Manager vortex swirl wordmark. |
+| **Logos & Marks** | Mojang AB logo, Microsoft logo, Minecraft logo, Minecraft Java/Bedrock edition badges. | The original ONX Manager [X-and-ring mark and wordmark](BRAND.md#1-brand-mark--wordmark). |
 | **Mob & Character Art** | Creeper faces, Steve, Alex, Zombies, Endermen, Pigs, or any mob silhouette or face. | Abstract multi-tier server towers, isometric node clusters. |
 | **Item & Tool Textures** | Swords, pickaxes, axes, shovels, bows, potions, chests, redstone dust, ingots. | Semantic domain icons (terminal console, Git branch, puzzle block, directory folder). |
 | **Block Textures** | Grass block tops/sides, dirt, cobblestone, bedrock, obsidian, crafting table textures. | Geometric isometric cubes shaded with mathematically derived light angles. |
-| **Typography** | Pixelated bitmap fonts mimicking the Minecraft in-game typography (e.g. "Minecraftia", Mojangles). | Clean modern system typography (`font-sans`, `font-mono`: JetBrains Mono / Cascadia Code). |
+| **Typography** | Pixelated bitmap fonts mimicking the Minecraft in-game typography (e.g. "Minecraftia", Mojangles). | Clean system typography (`font-sans` and `font-mono`); no custom monospace font is bundled. |
 | **Audio** | Any in-game sound effects (level up, chest opening, anvil, hurt sound). | Completely silent operation; feedback via toasts and motion. |
 
 ---
 
 ## 3. Approved Graphic Standards
 
-### 3.1 Abstract Isometric Voxel Banners
-All decorative banners (e.g., `VoxelBanner.tsx` on the Dashboard and Auth pages) must follow these rules:
-- Built strictly from SVG `<polygon>` or `<rect>` coordinates using standard isometric projections:
-  - Top face: Diamond polygon with direct highlight lighting.
-  - Left face: 30-degree sheared polygon with ambient fill.
-  - Right face: 30-degree sheared polygon with shadowed fill.
+### 3.1 Abstract Isometric Voxel Artwork
+Abstract voxel artwork, where used, relies on the brand mark and domain icons rather than decorative banners. Use polygons or rectangles for the primary geometry; supporting SVG primitives may add edges or shadows:
+- Top face: Diamond polygon with direct highlight lighting.
+- Left face: 30-degree sheared polygon with ambient fill.
+- Right face: 30-degree sheared polygon with shadowed fill.
 - Uses semantic CSS variables or theme-derived color ramps (`accent-primary`, `surface-card`, `border-subtle`).
 - Zero raster PNG/JPEG images.
 
@@ -45,9 +44,9 @@ All decorative banners (e.g., `VoxelBanner.tsx` on the Dashboard and Auth pages)
 Domain icons in `Icon.tsx` evoke server operations through stylized, abstract modular motifs:
 - **Server**: Multi-layer blade server chassis with isometric status indicator LEDs.
 - **World**: Wireframe isometric globe grid denoting map and terrain storage.
-- **Plugin**: Interlocking square socket unit denoting extensible API modules.
-- **Mod**: Hexagonal module denoting client/server engine bytecode hooks.
-- **Backup**: Hardened polygonal shield safeguarding archival data snapshots.
+- **Plugin**: Interlocking link or socket motif for extensions.
+- **Mod**: Abstract geometric module for modifications.
+- **Backup**: Archive motif for retained snapshots.
 - **Console**: Monospace terminal bracket with interactive chevron cursor.
 
 ---
@@ -60,5 +59,5 @@ Every public surface of ONX Manager must present the standard legal disclaimer:
 
 ### Placement Requirements:
 1. **Sidebar Navigation**: Rendered at the bottom of the navigation drawer in `frontend/src/components/layout/Sidebar.tsx`.
-2. **Authentication Screens**: Centered in muted text at the footer of `LoginPage.tsx` and `RegisterPage.tsx`.
+2. **Authentication Screens**: Place the disclaimer in a muted footer; Login and Register do not yet render it.
 3. **Documentation & README**: Clearly stated in the project introductory documentation.

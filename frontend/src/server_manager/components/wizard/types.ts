@@ -1,7 +1,35 @@
 import type { ServerMode } from "../../types";
 import { isModpackSupportedLoader, isPluginLoader } from "@/server_manager/utils/loaderCapabilities";
 
-export type Step = "software" | "version" | "config" | "properties" | "addons" | "review" | "done";
+export type Step =
+  | "software"
+  | "modpack"
+  | "version"
+  | "config"
+  | "properties"
+  | "addons"
+  | "review"
+  | "done";
+
+export type SelectedWizardModpack =
+  | {
+      source: "modrinth";
+      projectId: string;
+      versionId: string;
+      title: string;
+      versionNumber: string;
+      iconUrl: string | null;
+      loader: string;
+      minecraftVersion: string;
+    }
+  | {
+      source: "file";
+      file: File;
+      title: string;
+      format: "mrpack" | "curseforge" | "unknown";
+      loader: string;
+      minecraftVersion: string;
+    };
 
 export interface SelectedWizardAddon {
   project_id: string;
@@ -21,13 +49,25 @@ export const STEPS: { key: Step; label: string }[] = [
   { key: "review", label: "Review" },
 ];
 
-export function getWizardSteps(serverType: string): { key: Step; label: string }[] {
+export function getWizardSteps(
+  serverType: string,
+  creationMode: "standard" | "modpack" = "standard",
+): { key: Step; label: string }[] {
+  if (creationMode === "modpack") {
+    return [
+      { key: "software", label: "Software" },
+      { key: "modpack", label: "Modpack" },
+      { key: "config", label: "Configuration" },
+      { key: "properties", label: "Properties" },
+      { key: "review", label: "Review" },
+    ];
+  }
   const modded = isModpackSupportedLoader(serverType);
   const pluginBased = isPluginLoader(serverType);
   if (!modded && !pluginBased) {
     return STEPS;
   }
-  const addonsLabel = modded ? "Mods & Modpack" : "Plugins";
+  const addonsLabel = modded ? "Mods" : "Plugins";
   return [
     { key: "software", label: "Software" },
     { key: "version", label: "Version" },

@@ -17,6 +17,7 @@ class GetServerConsoleQuery(Query):
     server_id: str
     tail: int = 100
     fallback_to_disk: bool = True
+    since_start: bool = False
 
 
 class ConsoleReadModel:
@@ -147,7 +148,10 @@ class GetServerConsoleHandler(QueryHandler[GetServerConsoleQuery]):
                 from app.modules.server.domain.value_objects import (
                     default_provider_for_platform,
                 )
-                from app.modules.server.infrastructure.providers import provider_factory
+                from app.modules.server.infrastructure.providers import (
+                    DockerProvider,
+                    provider_factory,
+                )
                 from app.modules.server.infrastructure.providers.base import ServerHandle
 
                 provider_type = server.runtime.provider or default_provider_for_platform()
@@ -159,7 +163,10 @@ class GetServerConsoleHandler(QueryHandler[GetServerConsoleQuery]):
                     external_id=server.runtime.external_id,
                 )
                 try:
-                    lines = await provider.console(handle, tail=query.tail)
+                    if query.since_start and isinstance(provider, DockerProvider):
+                        lines = await provider.session_console(handle)
+                    else:
+                        lines = await provider.console(handle, tail=query.tail)
                     if lines:
                         return ConsoleReadModel(server_id=query.server_id, lines=lines)
                     if is_active_runtime:

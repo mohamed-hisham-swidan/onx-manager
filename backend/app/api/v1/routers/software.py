@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_current_user
@@ -12,7 +14,7 @@ __all__ = ["router"]
 
 
 @router.get("")
-async def list_software(_current_user: dict = Depends(get_current_user)) -> list[dict]:
+async def list_software(_current_user: Annotated[dict, Depends(get_current_user)]) -> list[dict]:
     return [
         {
             "type": key,
@@ -28,7 +30,7 @@ async def list_software(_current_user: dict = Depends(get_current_user)) -> list
 @router.get("/{software_type}/versions")
 async def list_versions(
     software_type: str,
-    _current_user: dict = Depends(get_current_user),
+    _current_user: Annotated[dict, Depends(get_current_user)],
 ) -> list[str]:
     fetcher = VERSION_FETCHERS.get(software_type)
     if fetcher is None:

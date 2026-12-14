@@ -53,7 +53,8 @@ _VERSION_TYPE_RANK: dict[str, int] = {
 _MOD_FAMILY_LOADERS = frozenset({"neoforge", "forge", "fabric", "quilt"})
 
 _LOADER_PREFIX_RE = re.compile(
-    r"^(?:(?:purpur|paper|spigot|bukkit|folia|fabric|quilt|forge|neoforge|velocity|bungeecord|bungee|waterfall|minestom)[-_+ ]+)+",
+    r"^(?:(?:purpur|paper|spigot|bukkit|folia|fabric|quilt|forge|neoforge|"
+    r"velocity|bungeecord|bungee|waterfall|minestom)[-_+ ]+)+",
     re.IGNORECASE,
 )
 
@@ -241,7 +242,9 @@ def _normalize_semver_tuple(version_number: str) -> tuple[int, ...]:
 
 def _is_prerelease_string(version_number: str) -> bool:
     low = (version_number or "").strip().lower()
-    return bool(re.search(r"(?:^|[-._+])(alpha|beta|rc|dev|snapshot|pre|canary)(?:[-._+\d]|$)", low))
+    return bool(
+        re.search(r"(?:^|[-._+])(alpha|beta|rc|dev|snapshot|pre|canary)(?:[-._+\d]|$)", low)
+    )
 
 
 def _effective_version_type_rank(version: PluginVersionInfo) -> int:
@@ -305,7 +308,7 @@ def _best_in(
     server_type: str = "",
     minecraft_version: str = "",
 ) -> PluginVersionInfo:
-    """Pick the highest-ranked version (exact MC, release > beta > alpha, newest date, highest semver)."""
+    """Rank by exact MC match, release > beta > alpha, newest date, then highest semver."""
     return max(
         group,
         key=lambda v: _version_sort_key(

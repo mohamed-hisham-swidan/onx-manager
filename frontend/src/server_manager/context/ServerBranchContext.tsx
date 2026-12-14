@@ -6,10 +6,14 @@ export interface ServerBranchContextValue {
   branch: string;
   /** Select a branch; updates the header selector and branch-scoped pages. */
   setBranch: (branch: string) => void;
+  selectedDataTemplateId: string;
+  setSelectedDataTemplateId: (id: string) => void;
   /** True when the server has a native Git repository with branch worktrees. */
   gitBacked: boolean;
   /** Resolved server mode ('simple' | 'advanced'), if provided by ServerShell. */
   serverMode?: ServerMode;
+  /** Real protection flag of the `main` branch, when known. */
+  isMainProtected?: boolean;
 }
 
 export const ServerBranchContext =

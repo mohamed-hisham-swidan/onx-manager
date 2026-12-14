@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Check tracked public Markdown using only Git and the Python standard library.
+
+Bounded grammar: single-line inline links/images and reference definitions,
+full/collapsed/defined shortcut references, quoted HTML URL/ID attributes,
+ATX/Setext headings, and matching backtick/tilde code fences. Relative URLs
+are repository paths, not rendered-site routes. Remote URLs are not crawled.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tomllib
+import unicodedata
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+ADR_INDEX = "docs/decisions/README.md"
+FACTS = "docs/README.md"
+PRIVATE = re.compile(r"(?<![\w.-])(?:\.(?:onyx|onx|ai)(?:[/\\]|%2f|%5c)|AGENTS\.md\b)", re.I)
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+LABEL = r"(?:[^\[\]\\]|\\.|\[[^\[\]]*\])*"
+DEST = r"(?:<([^<>]*)>|((?:[^\s()<>\\]|\\.|\([^()]*\))*))"
+TITLE = r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?"
+INLINE = re.compile(rf"(?<!\\)\[({LABEL})\]\(\s*{DEST}{TITLE}\s*\)")
+DEFINITION = re.compile(rf" {{0,3}}\[([^\]]+)\]:\s*{DEST}{TITLE}\s*$")
+REFERENCE = re.compile(rf"(?<!\\)\[({LABEL})\](?:\[([^\]]*)\])?(?!\()")
+TAG = re.compile(r"<[a-z][\w-]*(?:\s[^<>]*)?/?>", re.I)
+ATTRIBUTE = re.compile(r"\s(href|src|id|name)\s*=\s*(['\"])(.*?)\2", re.I)
+ATX = re.compile(r" {0,3}#{1,6}(?:\s+|$)(.*)")
+SETEXT = re.compile(r" {0,3}(?:=+|-+)\s*$")
+LINE_HINT = re.compile(r"L([1-9]\d*)(?:-L?([1-9]\d*))?$")
+ADR_ROW = re.compile(r"\| (\d{4}) \| \[([^\]]+)\]\(([^)]+)\) \| ([^|]+) \| ([^|]+) \|")
+
+
+@dataclass(frozen=True)
+class Markdown:
+    links: list[tuple[int, str]]
+    anchors: set[str]
+
+
+def visible_lines(text: str) -> Iterator[tuple[int, str, str]]:
+    fence = ""
+    for number, line in enumerate(text.splitlines(), 1):
+        line = re.sub(r"^(?: {0,3}> ?)+", "", line)
+        marker = FENCE.fullmatch(line)
+        if fence:
+            if (
+                marker
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip()
+            ):
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        yield number, line, CODE.sub(lambda match: " " * len(match[0]), line)
+
+
+def slug(heading: str) -> str:
+    heading = CODE.sub(lambda match: match[0].strip("`"), heading)
+    heading = INLINE.sub(r"\1", heading)
+    heading = REFERENCE.sub(r"\1", heading)
+    heading = html.unescape(TAG.sub("", heading)).strip().lower()
+    return "".join(
+        "-" if char == " " else char
+        for char in heading
+        if char in " -_" or unicodedata.category(char)[0] in "LMN"
+    )
+
+
+def reference_key(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
+def markdown(text: str) -> Markdown:
+    links: list[tuple[int, str]] = []
+    refs: dict[str, str] = {}
+    uses: list[tuple[int, str, bool]] = []
+    anchors: set[str] = set()
+    generated: set[str] = set()
+    suffixes: dict[str, int] = {}
+    previous_number, previous = 0, ""
+    for number, raw, line in visible_lines(text):
+        heading = ATX.fullmatch(raw)
+        title = re.sub(r"\s+#+\s*$", "", heading[1]) if heading else None
+        if title is None and SETEXT.fullmatch(line) and previous_number == number - 1:
+            title = previous or None
+        if title is not None:
+            base = anchor = slug(title)
+            count = suffixes.get(base, 0)
+            while anchor in generated:
+                count += 1
+                anchor = f"{base}-{count}"
+            suffixes[base] = count
+            generated.add(anchor)
+        previous_number = number
+        previous = (
+            raw.strip() if line.strip() and not heading and not SETEXT.fullmatch(line) else ""
+        )
+
+        # Match markup on the raw line so code in a link label still works.
+        # A match beginning inside a code span has no visible opening delimiter.
+        definition = DEFINITION.fullmatch(raw)
+        if definition and line.lstrip().startswith("["):
+            dest = definition[2] if definition[2] is not None else definition[3]
+            refs.setdefault(reference_key(definition[1]), dest)
+            links.append((number, dest))
+            continue
+        remaining = list(line)
+        for match in INLINE.finditer(raw):
+            if line[match.start()] == "[":
+                links.append((number, match[2] if match[2] is not None else match[3]))
+                for image in INLINE.finditer(match[1]):
+                    if image.start() and match[1][image.start() - 1] == "!":
+                        links.append((number, image[2] if image[2] is not None else image[3]))
+                remaining[match.start():match.end()] = " " * len(match[0])
+        for match in REFERENCE.finditer("".join(remaining)):
+            uses.append((number, reference_key(match[2] or match[1]), match[2] is not None))
+        for tag in TAG.finditer(line):
+            for attr in ATTRIBUTE.finditer(tag[0]):
+                name, value = attr[1].lower(), attr[3]
+                if name in {"id", "name"}:
+                    anchors.add(html.unescape(value))
+                else:
+                    links.append((number, value))
+    for number, key, explicit in uses:
+        if key in refs:
+            links.append((number, refs[key]))
+        elif explicit:
+            links.append((number, f"[undefined reference: {key}]"))
+    return Markdown(links, anchors | generated)
+
+
+def tracked_paths(root: Path) -> set[str]:
+    raw = subprocess.check_output(["git", "ls-files", "-z", "--"], cwd=root)
+    return {os.fsdecode(path) for path in raw.split(b"\0") if path}
+
+
+def read(root: Path, path: str) -> str:
+    return (root / path).read_text(encoding="utf-8")
+
+
+def check_links(root: Path, tracked: set[str], docs: dict[str, str]) -> Iterator[str]:
+    directories = {str(parent) for path in tracked for parent in PurePosixPath(path).parents}
+    parsed = {path: markdown(text) for path, text in docs.items()}
+    line_counts: dict[str, int] = {}
+    for path, doc in parsed.items():
+        for number, line in enumerate(docs[path].splitlines(), 1):
+            if PRIVATE.search(unquote(line)):
+                yield f"{path}:{number}: local-only path in public documentation"
+        for number, dest in doc.links:
+            dest = html.unescape(re.sub(r"\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])", r"\1", dest))
+            prefix = f"{path}:{number}: {dest!r}: "
+            if dest.startswith("[undefined reference:"):
+                yield f"{path}:{number}: {dest}"
+                continue
+            try:
+                url = urlsplit(dest)
+            except ValueError:
+                yield prefix + "invalid URL"
+                continue
+            if url.scheme or url.netloc or dest.startswith("//"):
+                continue
+            local = unquote(url.path)
+            if local.startswith("/"):
+                target = posixpath.normpath(local.lstrip("/"))
+            elif local:
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), local))
+            else:
+                target = path
+            if target not in tracked and target not in directories:
+                yield prefix + "target is not tracked (paths are case-sensitive)"
+                continue
+            fragment = unquote(url.fragment)
+            if not fragment:
+                continue
+            if target in parsed and fragment in parsed[target].anchors:
+                continue
+            hint = LINE_HINT.fullmatch(fragment)
+            if hint and target in tracked:
+                if target not in line_counts:
+                    line_counts[target] = len((root / target).read_bytes().splitlines())
+                start, end = int(hint[1]), int(hint[2] or hint[1])
+                if start <= end <= line_counts[target]:
+                    continue
+            yield prefix + "unknown anchor or invalid line range"
+
+
+def check_adrs(docs: dict[str, str]) -> Iterator[str]:
+    index = docs.get(ADR_INDEX, "")
+    files: dict[str, str] = {}
+    for path in docs:
+        match = re.fullmatch(r"docs/decisions/(\d{4})-[^/]+\.md", path)
+        if match:
+            if match[1] in files:
+                yield f"{path}:1: duplicate ADR ID {match[1]}"
+            files[match[1]] = path
+    rows = [
+        (number, ADR_ROW.fullmatch(line)) for number, line in enumerate(index.splitlines(), 1)
+        if re.match(r"\s*\|\s*\d{4}\b", line)
+    ]
+    expected = [f"{number:04}" for number in range(1, 24)]
+    if sorted(files) != expected or [row[1] if row else None for _, row in rows] != expected:
+        yield f"{ADR_INDEX}:1: expected one ADR file and sequential row per ID 0001–0023"
+    for number, row in rows:
+        if row is None or row[1] not in files:
+            continue
+        ident, title, target, date, status = row.groups()
+        path = files[ident]
+        text = docs[path]
+        if (
+            target != posixpath.basename(path)
+            or not text.startswith(f"# ADR-{ident}: {title}\n")
+            or not re.search(rf"^\*\*Status(?:\*\*:|:\*\*) {re.escape(status)}$", text, re.M)
+            or not re.search(rf"^\*\*Date(?:\*\*:|:\*\*) {re.escape(date)}$", text, re.M)
+        ):
+            yield f"{ADR_INDEX}:{number}: title, path, date or status does not match {path}"
+    index_links = [dest for _, dest in markdown(index).links if re.match(r"(?:\./)?\d{4}-", dest)]
+    if sorted(index_links) != sorted(posixpath.basename(path) for path in files.values()):
+        yield f"{ADR_INDEX}:1: each numbered ADR must be linked exactly once"
+    for hub in (FACTS, "docs/architecture/ARCHITECTURE.md"):
+        expected_link = posixpath.relpath(ADR_INDEX, posixpath.dirname(hub))
+        if not any(dest == expected_link for _, dest in markdown(docs.get(hub, "")).links):
+            yield f"{hub}:1: missing link to ADR index ({expected_link})"
+
+
+def check_facts(root: Path, doc: str) -> Iterator[str]:
+    project = tomllib.loads(read(root, "backend/pyproject.toml"))["project"]
+    desktop = json.loads(read(root, "desktop/package-lock.json"))["packages"]
+    frontend = json.loads(read(root, "frontend/package-lock.json"))["packages"]
+    db = re.search(
+        r'^RELEASE_MINIMUM_DB_REVISION = "(\w+)"$',
+        read(root, "backend/app/core/persistence/db_revision.py"), re.M,
+    )
+    routes = re.findall(
+        r'^  "([A-Z]+) /[^"\n]+":', read(root, "contracts/permissions.yaml"), re.M,
+    )
+    installer = read(root, "install.sh")
+    service = re.search(
+        r'\binstall -m 0644 "\$TMP_UNIT" /etc/systemd/system/([^\s]+\.service)',
+        installer,
+    )
+    cli = re.search(r'echo "Usage: ([\w-]+) \{[^}]+\}"', installer)
+    if not db or not routes or not service or not cli:
+        yield f"{FACTS}:1: could not derive database, route or native installer facts from source"
+        return
+    facts = {
+        "Development version": project["version"],
+        "DB revision floor": db[1],
+        "HTTP routes": str(sum(method != "WS" for method in routes)),
+        "WebSocket routes": str(routes.count("WS")),
+        "Desktop Electron (locked)": desktop["node_modules/electron"]["version"],
+        "Backend Python requirement": project["requires-python"],
+        "Frontend jsdom Node engine": frontend["node_modules/jsdom"]["engines"]["node"],
+        "Native Linux service": service[1],
+        "Native CLI": cli[1],
+    }
+    for label, value in facts.items():
+        pattern = re.compile(rf"^\| {re.escape(label)} \|.*$", re.M)
+        rows = list(pattern.finditer(doc))
+        if len(rows) != 1 or rows[0][0] != f"| {label} | `{value.replace('|', r'\|')}` |":
+            number = doc.count("\n", 0, rows[0].start()) + 1 if rows else 1
+            yield f"{FACTS}:{number}: expected {label}: {value}"
+
+
+def main() -> int:
+    tracked = tracked_paths(ROOT)
+    docs = {path: read(ROOT, path) for path in sorted(tracked) if path.lower().endswith(".md")}
+    issues = [
+        *check_links(ROOT, tracked, docs),
+        *check_adrs(docs),
+        *check_facts(ROOT, docs.get(FACTS, "")),
+    ]
+    if issues:
+        print("\n".join(issues), file=sys.stderr)
+        return 1
+    print(f"OK: {len(docs)} tracked Markdown files; links, ADR index and source facts in sync")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

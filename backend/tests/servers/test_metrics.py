@@ -68,7 +68,7 @@ from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.shared.value_objects import MinecraftVersion, ServerId
 from app.tasks.definitions import metrics_collector as metrics_task_mod
 from app.websocket.serializers import WSMessage
-from tests.helpers import bearer_header, open_test_client
+from tests.helpers import open_test_client, seed_owner_header
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -803,11 +803,7 @@ class TestDatetimeTimezoneSerialization:
             await SQLAlertRuleRepository(session).save(rule)
             await session.commit()
 
-        headers = bearer_header(
-            "admin_user",
-            roles=["admin", "owner"],
-            permissions=["admin:full", "global.settings"],
-        )
+        headers = await seed_owner_header("admin_user")
         async with open_test_client() as client:
             detail = (await client.get(f"/api/v1/servers/{sid}", headers=headers)).json()
             assert detail["created_at"].endswith("Z")
@@ -836,6 +832,7 @@ class TestDatetimeTimezoneSerialization:
                     "name": "tz-backup-job",
                     "cron_expression": "0 2 * * *",
                     "task_name": "backup",
+                    "params": {"server_id": str(sid)},
                     "enabled": True,
                 },
                 headers=headers,

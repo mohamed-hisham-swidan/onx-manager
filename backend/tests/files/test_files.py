@@ -191,10 +191,10 @@ class TestFilesApiCrudAndLimits:
         await seed_membership("m_dev", "srv-perm", "u_dev", "dev")
         await seed_membership("m_view", "srv-perm", "u_viewer", "viewer")
 
-        owner_h = await seed_api_key("u_owner", [])
-        dev_h = await seed_api_key("u_dev", [])
-        viewer_h = await seed_api_key("u_viewer", [])
-        outsider_h = await seed_api_key("u_outsider", [])
+        owner_h = await seed_api_key("u_owner", ["server:write"])
+        dev_h = await seed_api_key("u_dev", ["server:write"])
+        viewer_h = await seed_api_key("u_viewer", ["server:read"])
+        outsider_h = await seed_api_key("u_outsider", ["server:read"])
 
         async with open_test_client() as client:
             assert (await client.get("/api/v1/servers/srv-perm/files")).status_code == 401
@@ -229,6 +229,40 @@ class TestFilesApiCrudAndLimits:
                         headers=allowed_h,
                     )
                 ).status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_create_only_rejects_existing_file_without_overwriting(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "srv_create_only"
+        root.mkdir()
+        (root / "existing.yml").write_text("original: true\n", encoding="utf-8")
+
+        await seed_user("u_co", "u_co", role="admin")
+        await seed_server("srv-co", "CreateOnly Server", root)
+        headers = await seed_api_key("u_co", ["admin:full"])
+
+        async with open_test_client() as client:
+            # Creating an existing file with create_only=True must return 409 and preserve bytes
+            conflict = await client.put(
+                "/api/v1/servers/srv-co/files/content",
+                params={"path": "existing.yml"},
+                json={"content": "overwritten: true\n", "create_only": True},
+                headers=headers,
+            )
+            assert conflict.status_code == 409
+            assert conflict.json()["code"] == "FILE_ALREADY_EXISTS"
+            assert (root / "existing.yml").read_text(encoding="utf-8") == "original: true\n"
+
+            # Creating a brand-new file with create_only=True succeeds
+            created = await client.put(
+                "/api/v1/servers/srv-co/files/content",
+                params={"path": "nested/brand_new.yml"},
+                json={"content": "fresh: true\n", "create_only": True},
+                headers=headers,
+            )
+            assert created.status_code == 200
+            assert (root / "nested/brand_new.yml").read_text(encoding="utf-8") == "fresh: true\n"
 
 
 class TestLocalFileSystemAtomicity:
@@ -317,7 +351,7 @@ class TestLocalFileSystemAtomicity:
         target = tmp_path / "locked.txt"
         target.write_text("locked")
         monkeypatch.setattr(
-            Path, "unlink", lambda _self: (_ for _ in ()).throw(PermissionError("denied"))
+            os, "unlink", lambda _path: (_ for _ in ()).throw(PermissionError("denied"))
         )
         with pytest.raises(PermissionError, match="File could not be completely removed"):
             LocalFileSystem().delete(str(target))

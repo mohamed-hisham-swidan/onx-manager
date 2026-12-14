@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { queryKeys } from "@/services/queryClient";
 import { Icon } from "@/components/ui/Icon";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { createAuthenticatedApi } from "@/services/api";
 import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
 import { RETENTION_POLICY_OPTIONS } from "@/server_manager/utils/versioningFormat";
@@ -8,12 +11,9 @@ import {
   type GitHubSyncAlertState,
 } from "@/server_manager/components/versioning/GitHubSyncPanel";
 import type {
-  BotSettings,
-  ClassCSnapshot,
+  VersioningSettings,
   DataTemplate,
-  DynamicClassCEntry,
   GitHubConnectionStatusResponse,
-  SecretMetadata,
   ServerBranch,
 } from "@/server_manager/types";
 
@@ -23,7 +23,7 @@ export interface SyncAndVaultTabProps {
   branches: ServerBranch[];
   canEdit: boolean;
   // Retention settings
-  settings: BotSettings | null;
+  settings: VersioningSettings | null;
   isSavingRetention: boolean;
   onSaveRetention: (policy: string) => Promise<void>;
   // GitHub
@@ -76,9 +76,30 @@ export function SyncAndVaultTab({
 
   // Vault inline state
   const [vaultTab, setVaultTab] = useState<"snapshots" | "dynamic" | "secrets">("snapshots");
-  const [snapshots, setSnapshots] = useState<ClassCSnapshot[]>([]);
-  const [dynamicEntries, setDynamicEntries] = useState<DynamicClassCEntry[]>([]);
-  const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
+  const [pendingVaultAction, setPendingVaultAction] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: "danger" | "warning";
+    run: () => Promise<void>;
+  } | null>(null);
+  const snapshotQuery = useQuery({
+    queryKey: queryKeys.versioning.classCSnapshots(serverId),
+    queryFn: () => api.listClassCSnapshots(serverId),
+  });
+  const dynamicQuery = useQuery({
+    queryKey: queryKeys.versioning.dynamicClassC(serverId),
+    queryFn: () => api.listDynamicClassC(serverId),
+  });
+  const secretsQuery = useQuery({
+    queryKey: queryKeys.versioning.secrets(serverId),
+    queryFn: () => api.listSecrets(serverId),
+  });
+  const snapshots = snapshotQuery.data ?? [];
+  const dynamicEntries = dynamicQuery.data ?? [];
+  const secrets = secretsQuery.data ?? [];
+  const failed = [snapshotQuery.isError && "live data snapshots",
+    dynamicQuery.isError && "live-only files", secretsQuery.isError && "saved secrets"].filter(Boolean);
   const [pinnedSnapshot, setPinnedSnapshot] = useState(false);
   const [secretBranch, setSecretBranch] = useState(
     selectedBranch !== "main" ? selectedBranch : "",
@@ -90,59 +111,9 @@ export function SyncAndVaultTab({
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
 
-  const loadVault = async () => {
-    try {
-      const [s, d, sec] = await Promise.all([
-        typeof api.listClassCSnapshots === "function"
-          ? api.listClassCSnapshots(serverId)
-          : Promise.resolve([]),
-        typeof api.listDynamicClassC === "function"
-          ? api.listDynamicClassC(serverId)
-          : Promise.resolve([]),
-        typeof api.listSecrets === "function"
-          ? api.listSecrets(serverId)
-          : Promise.resolve([]),
-      ]);
-      setSnapshots(Array.isArray(s) ? s : []);
-      setDynamicEntries(Array.isArray(d) ? d : []);
-      setSecrets(Array.isArray(sec) ? sec : []);
-    } catch (err: unknown) {
-      setVaultError(
-        err instanceof Error ? err.message : "Failed to load vault items.",
-      );
-    }
-  };
-
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const [s, d, sec] = await Promise.all([
-          typeof api.listClassCSnapshots === "function"
-            ? api.listClassCSnapshots(serverId)
-            : Promise.resolve([]),
-          typeof api.listDynamicClassC === "function"
-            ? api.listDynamicClassC(serverId)
-            : Promise.resolve([]),
-          typeof api.listSecrets === "function"
-            ? api.listSecrets(serverId)
-            : Promise.resolve([]),
-        ]);
-        if (!active) return;
-        setSnapshots(Array.isArray(s) ? s : []);
-        setDynamicEntries(Array.isArray(d) ? d : []);
-        setSecrets(Array.isArray(sec) ? sec : []);
-      } catch (err: unknown) {
-        if (!active) return;
-        setVaultError(
-          err instanceof Error ? err.message : "Failed to load vault items.",
-        );
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api, serverId]);
+  const loadVault = () => Promise.all([
+    snapshotQuery.refetch(), dynamicQuery.refetch(), secretsQuery.refetch(),
+  ]);
 
   const nonMainBranches = branches.filter(
     (b) => b.name !== "main" && b.status !== "archived",
@@ -177,20 +148,20 @@ export function SyncAndVaultTab({
             <div className="flex items-center gap-2">
               <Icon name="restart" size={16} className="text-accent-primary" />
               <h2 className="text-sm font-bold text-text-primary">
-                Undo &amp; Backup Retention Policy
+                Keep Previous Server Files
               </h2>
             </div>
             {settings?.previous_tree_retention && (
-              <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                {settings.previous_tree_retention}
+              <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] text-text-secondary">
+                {RETENTION_POLICY_OPTIONS.find((option) => option.value === settings.previous_tree_retention)?.label ?? "Custom retention"}
               </span>
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Controls how long previous live server files are retained after deploying or restoring a snapshot so you can undo if needed.
+            Choose how long to keep the previous server files for rollback after a deployment or restore.
           </p>
 
-          <div className="space-y-2">
+          <div className="grid gap-2 md:grid-cols-2">
             {RETENTION_POLICY_OPTIONS.map((opt) => (
               <label
                 key={opt.value}
@@ -324,6 +295,8 @@ export function SyncAndVaultTab({
 
       {/* 4. Live Data & Secret Vault */}
       <section
+        id="vault-section"
+        data-testid="vault-section"
         aria-label="Live Data & Secret Vault"
         className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3 shadow-2xs"
       >
@@ -335,12 +308,12 @@ export function SyncAndVaultTab({
             </h2>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
             {(
               [
                 ["snapshots", `Live Data Snapshots (${snapshots.length})`],
-                ["dynamic", `Live Runtime Files (${dynamicEntries.length})`],
-                ["secrets", `Secret Vault (${secrets.length})`],
+                ["dynamic", `Live-only Files (${dynamicEntries.length})`],
+                ["secrets", `Saved Secrets (${secrets.length})`],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -359,10 +332,16 @@ export function SyncAndVaultTab({
           </div>
         </div>
 
+        {failed.length > 0 && (
+          <div role="alert" className="notice-danger flex items-center gap-2">
+            Could not load {failed.join(", ")}.
+            <button type="button" className="underline" onClick={() => void loadVault()}>Try again</button>
+          </div>
+        )}
         {vaultError && (
           <div
             role="alert"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 text-xs text-status-danger"
+            className="notice-danger"
           >
             {vaultError}
           </div>
@@ -430,8 +409,8 @@ export function SyncAndVaultTab({
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono font-semibold text-text-primary">
-                          {s.snapshot_id.slice(0, 12)}
+                        <span className="font-semibold text-text-primary">
+                          {formatDateTime(s.created_at)}
                         </span>
                         {s.pinned && (
                           <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-primary">
@@ -440,9 +419,9 @@ export function SyncAndVaultTab({
                         )}
                       </div>
                       <div className="text-[11px] text-text-muted">
-                        {formatDateTime(s.created_at)} · {s.entry_count} entries ·{" "}
+                        <span className="font-mono" title={s.snapshot_id}>{s.snapshot_id.slice(0, 8)}</span> · {s.entry_count} entries ·{" "}
                         {formatBytes(s.archive_size_bytes)}
-                        {s.manifest_sha256 ? ` · SHA ${s.manifest_sha256.slice(0, 8)}` : ""}
+                        {s.manifest_sha256 && <span title={s.manifest_sha256}> · Manifest {s.manifest_sha256.slice(0, 8)}</span>}
                       </div>
                     </div>
                     {canEdit && (
@@ -450,28 +429,52 @@ export function SyncAndVaultTab({
                         <button
                           type="button"
                           disabled={vaultBusy}
-                          onClick={async () => {
-                            setVaultBusy(true);
-                            setVaultError(null);
-                            setVaultMessage(null);
-                            try {
-                              await api.restoreClassCSnapshot(serverId, s.snapshot_id);
-                              setVaultMessage("Live data snapshot restored.");
-                              await loadVault();
-                            } catch (err: unknown) {
-                              setVaultError(
-                                err instanceof Error
-                                  ? err.message
-                                  : "Server must be stopped before restoring a live data snapshot.",
-                              );
-                            } finally {
-                              setVaultBusy(false);
-                            }
+                          onClick={() => {
+                            setPendingVaultAction({
+                              title: "Restore Live Data Snapshot?",
+                              description: `Restore live data snapshot "${s.snapshot_id.slice(0, 12)}" directly onto the live server directory? Current unsaved live data will be replaced.`,
+                              confirmLabel: "Restore Snapshot",
+                              variant: "warning",
+                              run: async () => {
+                                await api.restoreClassCSnapshot(serverId, s.snapshot_id);
+                                setVaultMessage("Live data snapshot restored.");
+                                await loadVault();
+                              },
+                            });
                           }}
                           className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer"
                         >
                           Restore
                         </button>
+                        {s.pinned && (
+                          <button
+                            type="button"
+                            disabled={vaultBusy}
+                            onClick={async () => {
+                              setVaultBusy(true);
+                              setVaultError(null);
+                              setVaultMessage(null);
+                              try {
+                                await api.deleteClassCSnapshot(serverId, s.snapshot_id, {
+                                  unpinOnly: true,
+                                });
+                                setVaultMessage("Snapshot unpinned.");
+                                await loadVault();
+                              } catch (err: unknown) {
+                                setVaultError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to unpin snapshot.",
+                                );
+                              } finally {
+                                setVaultBusy(false);
+                              }
+                            }}
+                            className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+                          >
+                            Unpin
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={vaultBusy || s.pinned}
@@ -480,22 +483,17 @@ export function SyncAndVaultTab({
                               ? "Pinned snapshot cannot be deleted until pins are released"
                               : undefined
                           }
-                          onClick={async () => {
-                            setVaultBusy(true);
-                            setVaultError(null);
-                            setVaultMessage(null);
-                            try {
-                              await api.deleteClassCSnapshot(serverId, s.snapshot_id);
-                              await loadVault();
-                            } catch (err: unknown) {
-                              setVaultError(
-                                err instanceof Error
-                                  ? err.message
-                                  : "Failed to delete snapshot.",
-                              );
-                            } finally {
-                              setVaultBusy(false);
-                            }
+                          onClick={() => {
+                            setPendingVaultAction({
+                              title: "Delete Live Data Snapshot?",
+                              description: `Permanently delete snapshot "${s.snapshot_id.slice(0, 12)}"? This action cannot be undone.`,
+                              confirmLabel: "Delete Snapshot",
+                              variant: "danger",
+                              run: async () => {
+                                await api.deleteClassCSnapshot(serverId, s.snapshot_id);
+                                await loadVault();
+                              },
+                            });
                           }}
                           className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer"
                         >
@@ -514,7 +512,7 @@ export function SyncAndVaultTab({
           <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
             {dynamicEntries.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No runtime-excluded config files detected.
+                No files are excluded from Git tracking.
               </div>
             ) : (
               dynamicEntries.map((entry) => (
@@ -527,7 +525,7 @@ export function SyncAndVaultTab({
                       {entry.relpath}
                     </div>
                     <div className="text-[11px] text-text-muted">
-                      Promoted {formatDateTime(entry.promoted_at)}
+                      Excluded from Git {formatDateTime(entry.promoted_at)}
                       {entry.main_commit_sha
                         ? ` · Baseline ${entry.main_commit_sha.slice(0, 8)}`
                         : ""}
@@ -537,25 +535,22 @@ export function SyncAndVaultTab({
                     <button
                       type="button"
                       disabled={vaultBusy}
-                      onClick={async () => {
-                        setVaultBusy(true);
-                        setVaultError(null);
-                        setVaultMessage(null);
-                        try {
-                          await api.resetDynamicClassC(serverId, entry.relpath);
-                          setVaultMessage(`Reset '${entry.relpath}' back to Git tracking.`);
-                          await loadVault();
-                        } catch (err: unknown) {
-                          setVaultError(
-                            err instanceof Error ? err.message : "Failed to reset file.",
-                          );
-                        } finally {
-                          setVaultBusy(false);
-                        }
+                      onClick={() => {
+                        setPendingVaultAction({
+                          title: "Reset File to Git Tracking?",
+                          description: `Replace the live copy of "${entry.relpath}" with the version saved on main and resume tracking it in Git?`,
+                          confirmLabel: "Reset to Git",
+                          variant: "warning",
+                          run: async () => {
+                            await api.resetDynamicClassC(serverId, entry.relpath);
+                            setVaultMessage(`Reset '${entry.relpath}' back to Git tracking.`);
+                            await loadVault();
+                          },
+                        });
                       }}
                       className="rounded border border-border-default bg-surface-card px-2.5 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer shrink-0"
                     >
-                      Track in Git (from main)
+                      Restore Tracking
                     </button>
                   )}
                 </div>
@@ -594,20 +589,17 @@ export function SyncAndVaultTab({
                       <button
                         type="button"
                         disabled={vaultBusy}
-                        onClick={async () => {
-                          setVaultBusy(true);
-                          setVaultError(null);
-                          setVaultMessage(null);
-                          try {
-                            await api.deleteSecret(serverId, sec.key_name);
-                            await loadVault();
-                          } catch (err: unknown) {
-                            setVaultError(
-                              err instanceof Error ? err.message : "Failed to delete secret.",
-                            );
-                          } finally {
-                            setVaultBusy(false);
-                          }
+                        onClick={() => {
+                          setPendingVaultAction({
+                            title: "Delete Secret?",
+                            description: `Permanently delete secret "${sec.key_name}" from the encrypted vault? Placeholders referencing it will no longer resolve.`,
+                            confirmLabel: "Delete Secret",
+                            variant: "danger",
+                            run: async () => {
+                              await api.deleteSecret(serverId, sec.key_name);
+                              await loadVault();
+                            },
+                          });
                         }}
                         className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg cursor-pointer shrink-0"
                       >
@@ -699,6 +691,33 @@ export function SyncAndVaultTab({
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingVaultAction !== null}
+        title={pendingVaultAction?.title ?? "Confirm Action"}
+        description={pendingVaultAction?.description}
+        confirmLabel={pendingVaultAction?.confirmLabel ?? "Confirm"}
+        variant={pendingVaultAction?.variant ?? "danger"}
+        isPending={vaultBusy}
+        onCancel={() => {
+          if (!vaultBusy) setPendingVaultAction(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingVaultAction) return;
+          const action = pendingVaultAction;
+          setVaultBusy(true);
+          setVaultError(null);
+          setVaultMessage(null);
+          try {
+            await action.run();
+          } catch (err: unknown) {
+            setVaultError(err instanceof Error ? err.message : "Action failed.");
+          } finally {
+            setVaultBusy(false);
+            setPendingVaultAction(null);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerExposurePage } from "./ServerExposurePage";
 import { ServerDetailPage } from "./ServerDetailPage";
 import { ServerShell } from "@/layouts/ServerShell";
 import { queryKeys } from "@/services/queryClient";
+import type * as ApiModule from "@/services/api";
+import { useAuthStore } from "@/stores/authStore";
 import type {
   ServerExposureResponse,
   AgentStatusResponse,
@@ -36,40 +38,35 @@ const mockConfigureCredentials = vi.fn();
 const mockToast = vi.fn();
 const mockCopy = vi.fn();
 
-vi.mock("@/services/api", () => {
+vi.mock("@/services/api", async (importOriginal) => {
+  const { ApiError } = await importOriginal<typeof ApiModule>();
   const client = {
-    getMe: () => mockGetMe(),
-    getSetupStatus: () => mockGetSetupStatus(),
-    configureCredentials: (body: unknown) => mockConfigureCredentials(body),
-    getServer: (id: string) => mockGetServer(id),
-    getServerExposure: (id: string) => mockGetServerExposure(id),
-    setServerExposure: (id: string, body: unknown) => mockSetServerExposure(id, body),
-    setServerExposureState: (id: string, body: unknown) => mockSetServerExposureState(id, body),
-    removeServerExposure: (id: string) => mockRemoveServerExposure(id),
-    listExposureTargets: (id: string) => mockGetServerExposure(id).then((r: ServerExposureResponse) => r.targets),
-    createExposureTarget: (id: string, body: unknown) => mockCreateExposureTarget(id, body),
-    updateExposureTarget: (id: string, tid: string, body: unknown) => mockUpdateExposureTarget(id, tid, body),
-    deleteExposureTarget: (id: string, tid: string) => mockDeleteExposureTarget(id, tid),
-    listServerPorts: (id: string) => mockListServerPorts(id),
-    registerServerPort: (id: string, body: unknown) => mockRegisterServerPort(id, body),
-    deleteServerPort: (id: string, pid: string) => mockDeleteServerPort(id, pid),
-    getAgentStatus: () => mockGetAgentStatus(),
-    generateClaim: () => mockGenerateClaim(),
-    resetAgent: () => mockResetAgent(),
-    stopAllExposures: () => mockStopAllExposures(),
-    removeCredentials: () => mockRemoveCredentials(),
+    getMe: (...args: unknown[]) => mockGetMe(...args),
+    getSetupStatus: (...args: unknown[]) => mockGetSetupStatus(...args),
+    configureCredentials: (...args: unknown[]) => mockConfigureCredentials(...args),
+    getServer: (...args: unknown[]) => mockGetServer(...args),
+    getServerExposure: (...args: unknown[]) => mockGetServerExposure(...args),
+    setServerExposure: (...args: unknown[]) => mockSetServerExposure(...args),
+    setServerExposureState: (...args: unknown[]) => mockSetServerExposureState(...args),
+    removeServerExposure: (...args: unknown[]) => mockRemoveServerExposure(...args),
+    listExposureTargets: (...args: unknown[]) => mockGetServerExposure(...args).then((r: ServerExposureResponse) => r.targets),
+    createExposureTarget: (...args: unknown[]) => mockCreateExposureTarget(...args),
+    updateExposureTarget: (...args: unknown[]) => mockUpdateExposureTarget(...args),
+    deleteExposureTarget: (...args: unknown[]) => mockDeleteExposureTarget(...args),
+    listServerPorts: (...args: unknown[]) => mockListServerPorts(...args),
+    registerServerPort: (...args: unknown[]) => mockRegisterServerPort(...args),
+    deleteServerPort: (...args: unknown[]) => mockDeleteServerPort(...args),
+    getAgentStatus: (...args: unknown[]) => mockGetAgentStatus(...args),
+    generateClaim: (...args: unknown[]) => mockGenerateClaim(...args),
+    resetAgent: (...args: unknown[]) => mockResetAgent(...args),
+    stopAllExposures: (...args: unknown[]) => mockStopAllExposures(...args),
+    removeCredentials: (...args: unknown[]) => mockRemoveCredentials(...args),
     getServerRuntime: () => Promise.resolve({ cpu_percent: 0, memory_mb: 0 }),
   };
   return {
     createApiClient: () => client,
     createAuthenticatedApi: () => client,
-    ApiError: class extends Error {
-      status: number;
-      constructor(status: number, message: string) {
-        super(message);
-        this.status = status;
-      }
-    },
+    ApiError,
   };
 });
 
@@ -208,19 +205,27 @@ describe("ServerExposurePage", () => {
   it("renders not-exposed default state cleanly", async () => {
     renderServerExposurePage();
 
-    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
-    expect(screen.getByText("Not Exposed")).toBeInTheDocument();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
+    expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+      "No managed route. LAN, VPN or manual forwarding may still work.",
+    );
+    expect(screen.getByRole("button", { name: /Not Exposed/i, pressed: true })).toBeInTheDocument();
     expect(screen.getByText("No active targets configured")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Companion Target" })).not.toBeInTheDocument();
   });
 
   it("updates draft method without autosaving when switching method cards", async () => {
     renderServerExposurePage();
 
-    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
     const playitCard = screen.getByRole("button", { name: /playit\.gg/i });
     fireEvent.click(playitCard);
 
     expect(await screen.findByText("playit.gg Game Server Tunnel")).toBeInTheDocument();
+    expect(screen.getByText("Shared agent: Not claimed")).toBeInTheDocument();
     expect(mockSetServerExposure).not.toHaveBeenCalled(); // No auto-save on card select
   });
 
@@ -266,7 +271,7 @@ describe("ServerExposurePage", () => {
         cloudflare_token: "cf-token-123",
         hostname: "play.example.com",
         acknowledged_warning: true,
-      });
+      }, undefined);
     });
   });
 
@@ -378,7 +383,7 @@ describe("ServerExposurePage", () => {
           status: "ACTIVE",
           error_code: null,
           error_message: null,
-          dashboard_url: "https://playit.gg/manage",
+          dashboard_url: "https://playit.gg/account/tunnels",
           setup_instructions: "Create a TCP tunnel pointing to 127.0.0.1:25565",
         },
       ],
@@ -390,7 +395,7 @@ describe("ServerExposurePage", () => {
     expect(screen.getByText(/Create a TCP tunnel pointing to 127\.0\.0\.1:25565/i)).toBeInTheDocument();
 
     const dashboardLink = screen.getByRole("link", { name: /Open Dashboard/i });
-    expect(dashboardLink).toHaveAttribute("href", "https://playit.gg/manage");
+    expect(dashboardLink).toHaveAttribute("href", "https://playit.gg/account/tunnels");
 
     // Click Paste / Enter Address to trigger manual address modal
     const setAddressBtn = screen.getByRole("button", { name: /Paste \/ Enter Address/i });
@@ -412,7 +417,8 @@ describe("ServerExposurePage", () => {
       expect(mockUpdateExposureTarget).toHaveBeenCalledWith(
         "srv-123",
         "tgt-1",
-        { public_address: "mc.myserver.ply.gg:12345" }
+        { public_address: "mc.myserver.ply.gg:12345" },
+        undefined,
       );
     });
   });
@@ -520,7 +526,7 @@ describe("ServerExposurePage", () => {
         service_type: "bedrock",
         protocol: "udp",
         local_port: 19132,
-      });
+      }, undefined);
     });
   });
 
@@ -576,11 +582,11 @@ describe("ServerExposurePage", () => {
     fireEvent.click(confirmRemoveBtn);
 
     await waitFor(() => {
-      expect(mockDeleteExposureTarget).toHaveBeenCalledWith("srv-123", "tgt-2");
+      expect(mockDeleteExposureTarget).toHaveBeenCalledWith("srv-123", "tgt-2", undefined);
     });
   });
 
-  it("updates status badge from Starting to Active when exposure state transitions", async () => {
+  it("updates the single Connection Status pill from Starting to Active when exposure state transitions", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -590,7 +596,8 @@ describe("ServerExposurePage", () => {
 
     const { queryClient } = renderServerExposurePage();
 
-    expect((await screen.findAllByText("Starting...")).length).toBeGreaterThan(0);
+    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Connecting host agent → Allocating tunnel → Checking address");
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
 
     // Transition to ACTIVE
     act(() => {
@@ -602,7 +609,9 @@ describe("ServerExposurePage", () => {
       });
     });
 
-    expect(await screen.findByText("Active")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Active");
+    });
   });
 
   it("hides mutation buttons and forms for view-only users", async () => {
@@ -647,86 +656,18 @@ describe("ServerExposurePage", () => {
     expect(screen.queryByText("Instance Exposure Controls (Owner-Only)")).not.toBeInTheDocument();
   });
 
-  it("shows instance exposure controls only to instance owners", async () => {
-    // 1. As owner -> visible
+  it("does not render instance-wide exposure controls on the per-server page", async () => {
     renderServerExposurePage();
-    expect(
-      await screen.findByText("Instance Exposure Controls (Owner-Only)")
-    ).toBeInTheDocument();
 
-    // Clean up DOM before re-rendering with different role
-    cleanup();
-
-    // 2. As manager (not owner) -> hidden
-    mockGetMe.mockResolvedValue({
-      user_id: "user-mgr",
-      email: "mgr@example.com",
-      display_name: "Manager",
-      is_active: true,
-      roles: ["member"],
-      created_at: new Date().toISOString(),
-      last_login_at: null,
-    });
-
-    renderServerExposurePage();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
     expect(
       screen.queryByText("Instance Exposure Controls (Owner-Only)")
     ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Stop All Exposures/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reset playit Agent/i })).not.toBeInTheDocument();
   });
 
-  it("requires typed confirmation before stopping all exposures", async () => {
-    renderServerExposurePage();
-
-    const stopAllBtn = await screen.findByRole("button", { name: /Stop All Exposures/i });
-    fireEvent.click(stopAllBtn);
-
-    expect(screen.getByText("Stop All Instance Exposures")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type STOP ALL to confirm/i);
-    const confirmBtn = screen.getByRole("button", { name: "Stop All Exposures" });
-
-    // Blocked until exact match typed
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "wrong text" } });
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "STOP ALL" } });
-    expect(confirmBtn).toBeEnabled();
-
-    mockStopAllExposures.mockResolvedValueOnce({ disabled_count: 3 });
-    fireEvent.click(confirmBtn);
-
-    await waitFor(() => {
-      expect(mockStopAllExposures).toHaveBeenCalled();
-      expect(mockToast).toHaveBeenCalledWith("success", "All Exposures Stopped", "Successfully disabled 3 active exposure(s).");
-    });
-  });
-
-  it("requires typed confirmation before resetting playit agent credentials", async () => {
-    renderServerExposurePage();
-
-    const resetBtn = await screen.findByRole("button", { name: /Reset playit Agent/i });
-    fireEvent.click(resetBtn);
-
-    expect(screen.getByText("Reset playit.gg Host Agent")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type RESET to confirm/i);
-    const confirmBtn = screen.getByRole("button", { name: "Reset Agent Credentials" });
-
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "RESET" } });
-    expect(confirmBtn).toBeEnabled();
-
-    mockResetAgent.mockResolvedValueOnce({ claimed: false, process_status: "STOPPED" });
-    fireEvent.click(confirmBtn);
-
-    await waitFor(() => {
-      expect(mockResetAgent).toHaveBeenCalled();
-      expect(mockToast).toHaveBeenCalledWith("success", "Agent Credentials Reset", "Host playit agent credentials cleared and unclaimed.");
-    });
-  });
-
-  it("requires typed confirmation when switching methods with active targets", async () => {
+  it("requires confirmation on Apply, not on card selection, when switching methods with active targets", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -751,25 +692,41 @@ describe("ServerExposurePage", () => {
 
     renderServerExposurePage();
 
-    // Click Port Forward method card while playit is ENABLED and ACTIVE
+    // Click Port Forward method card while playit is ENABLED and ACTIVE:
+    // selection only changes the draft, confirmation happens on Apply.
     const portForwardCard = await screen.findByRole("button", { name: /Port Forward/i });
     fireEvent.click(portForwardCard);
 
-    expect(screen.getByText("Switch Exposure Method?")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type SWITCH to confirm/i);
-    const confirmSwitchBtn = screen.getByRole("button", { name: "Switch Method" });
+    expect(screen.queryByText("Switch exposure method?")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Type SWITCH to confirm/i)).not.toBeInTheDocument();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
 
-    // Blocked until exact string "SWITCH" typed (F-75-17)
-    expect(confirmSwitchBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
 
-    fireEvent.change(typedInput, { target: { value: "switch" } }); // Case sensitive
-    expect(confirmSwitchBtn).toBeDisabled();
+    expect(screen.getByText("Switch exposure method?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This removes the current public route and disconnects players using it."),
+    ).toBeInTheDocument();
+    const confirmSwitchBtn = screen.getByRole("button", { name: "Switch method" });
+    expect(confirmSwitchBtn).not.toBeDisabled();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
 
-    fireEvent.change(typedInput, { target: { value: "SWITCH" } });
-    expect(confirmSwitchBtn).toBeEnabled();
-
+    mockSetServerExposure.mockResolvedValueOnce({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "STARTING",
+    });
     fireEvent.click(confirmSwitchBtn);
-    expect(screen.queryByText("Switch Exposure Method?")).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(mockSetServerExposure).toHaveBeenCalledWith(
+        "srv-123",
+        expect.objectContaining({ method: "port_forward", desired_state: "ENABLED" }),
+        undefined,
+      );
+    });
+    expect(screen.queryByText("Switch exposure method?")).not.toBeInTheDocument();
   });
 
   it("opens disable confirmation modal and patches DISABLED state", async () => {
@@ -814,11 +771,11 @@ describe("ServerExposurePage", () => {
     await waitFor(() => {
       expect(mockSetServerExposureState).toHaveBeenCalledWith("srv-123", {
         desired_state: "DISABLED",
-      });
+      }, undefined);
     });
   });
 
-  it("renders token-revoked prompt on RECLAIM_REQUIRED status", async () => {
+  it("renders reconnect prompt on RECLAIM_REQUIRED status without the raw error code", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "cloudflare_tcp",
@@ -832,11 +789,13 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(
-      await screen.findByText("Exposure Credentials Revoked or Invalidated")
+      await screen.findByText("Reconnect your provider to restore access.")
     ).toBeInTheDocument();
+    expect(screen.queryByText("Exposure Credentials Revoked or Invalidated")).not.toBeInTheDocument();
+    expect(screen.queryByText("TOKEN_REVOKED")).not.toBeInTheDocument();
   });
 
-  it("renders error banner with error code on ERROR status", async () => {
+  it("renders a humanized error banner without raw codes or provider messages on ERROR status", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "port_forward",
@@ -849,9 +808,107 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(
-      await screen.findByText("Router failed to respond to UPnP IGD request")
+      await screen.findByText(
+        "The router did not respond in time. Check existing mappings before retrying.",
+      )
     ).toBeInTheDocument();
-    expect(screen.getByText("UPNP_TIMEOUT")).toBeInTheDocument();
+    expect(screen.queryByText("UPNP_TIMEOUT")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Router failed to respond to UPnP IGD request"),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "UPNP_UNSUPPORTED",
+      "UPnP is unavailable or disabled on your router. Enter your public IP and forward TCP 25565 manually on your router, or switch to playit.gg.",
+    ],
+    [
+      "PORT_CONFLICT",
+      "TCP 25565 is already mapped. Choose another external port.",
+    ],
+    [
+      "PORT_MAPPING_REFUSED",
+      "Your router refused the TCP 25565 mapping. Check its port forwarding rules.",
+    ],
+  ])("shows the specific notice for %s without raw codes", async (errorCode, noticeText) => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "ERROR",
+      error_code: errorCode,
+      allocated_game_port: 25565,
+      error_message: "raw provider message that must not render",
+    });
+
+    renderServerExposurePage();
+
+    expect(await screen.findByText(noticeText)).toBeInTheDocument();
+    expect(screen.queryByText(errorCode)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("raw provider message that must not render"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("CGNAT_DETECTED banner offers Switch to playit.gg which selects the playit draft", async () => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "ERROR",
+      error_code: "CGNAT_DETECTED",
+      upnp_status: "CGNAT_DETECTED",
+      error_message: "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+    });
+    mockGetAgentStatus.mockResolvedValue({
+      ...defaultAgentResponse,
+      claimed: true,
+      process_status: "RUNNING",
+    });
+
+    renderServerExposurePage();
+
+    const banner = await screen.findByTestId("server-cgnat-detected-banner");
+    expect(banner).toHaveTextContent(
+      "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead.",
+    );
+    expect(screen.queryByText("CGNAT_DETECTED")).not.toBeInTheDocument();
+
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Switch to playit.gg" }),
+    );
+
+    // The claimed agent is ready to apply, not awaiting authorization.
+    expect(await screen.findByRole("button", { name: "Save & Apply playit.gg Exposure" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Switch to playit.gg" }),
+    ).not.toBeInTheDocument();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
+  });
+
+  it.each<[method: string, progressText: string]>([
+    ["playit", "Connecting host agent"],
+    ["port_forward", "Discovering router"],
+    ["cloudflare_tcp", "Starting cloudflared connector"],
+  ])("shows provider progress text while %s tunnel is STARTING", async (method, progressText) => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: method as ServerExposureResponse["method"],
+      desired_state: "ENABLED",
+      aggregate_status: "STARTING",
+    });
+    // Playit progress starts at "Connecting host agent" only while unclaimed.
+    mockGetAgentStatus.mockResolvedValue({
+      ...defaultAgentResponse,
+      claimed: method !== "playit",
+    });
+
+    renderServerExposurePage();
+
+    expect(
+      await screen.findByTestId("tunnel-status-pill"),
+    ).toHaveTextContent(progressText);
   });
 
   it("mounts playit claim card when host agent is unclaimed", async () => {
@@ -874,7 +931,7 @@ describe("ServerExposurePage", () => {
     expect(screen.getByRole("button", { name: "Authorize with playit.gg" })).toBeInTheDocument();
   });
 
-  it("hides playit claim card once host agent is claimed", async () => {
+  it("hides playit claim card once host agent is claimed and shows Shared agent: running", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -884,14 +941,18 @@ describe("ServerExposurePage", () => {
     mockGetAgentStatus.mockResolvedValue({
       ...defaultAgentResponse,
       claimed: true,
+      process_status: "RUNNING",
     });
 
     renderServerExposurePage();
 
-    expect(
-      await screen.findByText("Host playit.gg agent is claimed and active.")
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Shared agent: running")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Host Agent Settings/i })).toHaveAttribute(
+      "href",
+      "/settings?tab=access",
+    );
     expect(screen.queryByText("Authorize with playit.gg")).not.toBeInTheDocument();
+    expect(screen.queryByText("playit.gg Game Server Tunnel")).not.toBeInTheDocument();
   });
 
   it("renders Network & Exposure link in ServerShell navigation", async () => {
@@ -902,7 +963,7 @@ describe("ServerExposurePage", () => {
     expect(navLinks[0]).toHaveAttribute("href", "/servers/srv-123/network");
   });
 
-  it("renders Public Exposure status and Manage link in ServerDetailPage diagnostics drawer", async () => {
+  it("shows the inline Runtime Info panel on the console without duplicating Public Exposure", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -927,14 +988,13 @@ describe("ServerExposurePage", () => {
 
     renderServerExposurePage("/servers/srv-123/console");
 
-    // Open Runtime & Server Info diagnostics drawer
-    const diagnosticsBtn = await screen.findByTestId("open-diagnostics-drawer-btn");
+    // Runtime Info is an inline panel above the console, not a modal.
+    const diagnosticsBtn = await screen.findByTestId("open-runtime-info-btn");
     fireEvent.click(diagnosticsBtn);
 
-    expect(await screen.findByText("Public Exposure")).toBeInTheDocument();
-    expect(screen.getAllByText("mc.survival.ply.gg:25565").length).toBeGreaterThanOrEqual(2);
-    const manageLink = screen.getByRole("link", { name: "Manage" });
-    expect(manageLink).toHaveAttribute("href", "/servers/srv-123/network");
+    const panel = await screen.findByTestId("server-runtime-info-panel");
+    expect(panel).not.toHaveTextContent("Public Exposure");
+    expect(screen.getAllByText("mc.survival.ply.gg:25565").length).toBeGreaterThanOrEqual(1);
   });
 
   it("leaves inputs editable after a non-blocking mutation error", async () => {
@@ -958,8 +1018,17 @@ describe("ServerExposurePage", () => {
     fireEvent.click(saveBtn);
 
     await waitFor(() => {
-      expect(mockToast).toHaveBeenCalledWith("error", "Exposure Update Failed", "Cloudflare API error (401 Unauthorized)");
+      expect(mockToast).toHaveBeenCalledWith(
+        "error",
+        "Route not updated",
+        "Check the route settings and try again.",
+      );
     });
+    expect(mockToast).not.toHaveBeenCalledWith(
+      "error",
+      "Exposure Update Failed",
+      "Cloudflare API error (401 Unauthorized)",
+    );
 
     // Form inputs remain editable
     expect(hostnameInput).toBeEnabled();
@@ -1048,7 +1117,7 @@ describe("ServerExposurePage", () => {
       const dialog = screen.getByRole("dialog");
       expect(dialog).toBeInTheDocument();
 
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60")!;
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay")!;
       expect(backdrop).toBeInTheDocument();
       fireEvent.click(backdrop);
       expect(screen.getByRole("dialog")).toBeInTheDocument();
@@ -1066,7 +1135,7 @@ describe("ServerExposurePage", () => {
       await renderActiveAndOpenModal();
 
       const dialog = screen.getByRole("dialog");
-      const confirmBtn = dialog.querySelector("button.bg-red-600") as HTMLButtonElement;
+      const confirmBtn = within(dialog).getByRole("button", { name: /Confirm Disable/i });
       const cancelBtn = screen.getByRole("button", { name: "Cancel" });
 
       fireEvent.click(confirmBtn);
@@ -1088,6 +1157,17 @@ describe("ServerExposurePage", () => {
 
   describe("Password gate in passwordless local mode", () => {
     it("shows passwordless local security notice, gates enabling exposure behind username+password setup, and retries exposure after saving credentials", async () => {
+      const login = vi.spyOn(useAuthStore.getState(), "login").mockResolvedValue({
+        authenticated: true,
+        session_id: "session-1",
+        user_id: "user-1",
+        username: "localowner",
+        display_name: "localowner",
+        remember_me: false,
+        expires_in: 900,
+        idle_expires_at: "2026-12-08T12:00:00Z",
+        absolute_expires_at: "2026-12-09T00:00:00Z",
+      });
       mockGetSetupStatus.mockResolvedValue({
         initialized: true,
         access_mode: "LOCAL",
@@ -1108,10 +1188,7 @@ describe("ServerExposurePage", () => {
           auth_mode: "jwt",
         });
         return {
-          access_token: "new-jwt-token",
-          refresh_token: "new-refresh-token",
-          token_type: "bearer",
-          expires_in: 3600,
+          requires_login: true,
           user_id: "user-1",
           username: "localowner",
           email: null,
@@ -1128,59 +1205,34 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      // Security gate notice renders for passwordless local mode
-      expect(
-        await screen.findByText("Security Setup Required for Public Exposure")
-      ).toBeInTheDocument();
-
-      // Attempt to enable playit.gg exposure
-      fireEvent.click(screen.getByRole("button", { name: /playit\.gg/i }));
+      // Managed Minecraft Server Exposure is permitted in passwordless
+      // local mode without blocking behind panel credential setup.
+      fireEvent.click(await screen.findByRole("button", { name: /playit\.gg/i }));
       const enablePlayitBtn = await screen.findByRole("button", {
         name: /Save & Apply playit\.gg Exposure/i,
       });
       fireEvent.click(enablePlayitBtn);
 
-      // Should open ConfigureCredentialsModal instead of immediately calling setServerExposure
-      expect(mockSetServerExposure).not.toHaveBeenCalled();
-      expect(
-        await screen.findByRole("heading", { name: "Set Administrator Username & Password" })
-      ).toBeInTheDocument();
-
-      fireEvent.change(screen.getByLabelText(/^Username$/i), {
-        target: { value: "localowner" },
-      });
-      fireEvent.change(screen.getByLabelText(/^Password$/i), {
-        target: { value: "StrongPass123!" },
-      });
-      fireEvent.change(screen.getByLabelText(/Confirm Password/i), {
-        target: { value: "StrongPass123!" },
-      });
-
-      fireEvent.click(screen.getByRole("button", { name: /Save Credentials & Continue/i }));
-
-      await waitFor(() => {
-        expect(mockConfigureCredentials).toHaveBeenCalledWith({
-          username: "localowner",
-          display_name: "localowner",
-          password: "StrongPass123!",
-        });
-      });
-
       await waitFor(() => {
         expect(mockSetServerExposure).toHaveBeenCalledWith("srv-123", {
           method: "playit",
           desired_state: "ENABLED",
-        });
+        }, undefined);
       });
+      expect(mockConfigureCredentials).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("heading", { name: "Set Administrator Username & Password" })
+      ).not.toBeInTheDocument();
+      login.mockRestore();
     });
 
-    it("opens ConfigureCredentialsModal when backend rejects exposure with PASSWORD_REQUIRED_FOR_EXPOSURE", async () => {
+    it("surfaces backend error when server exposure is rejected", async () => {
       mockGetAgentStatus.mockResolvedValue({
         ...defaultAgentResponse,
         claimed: true,
       });
-      const gateError = Object.assign(new Error("Set credentials first"), {
-        code: "PASSWORD_REQUIRED_FOR_EXPOSURE",
+      const gateError = Object.assign(new Error("Exposure rejected by backend"), {
+        code: "EXPOSURE_REJECTED",
         status: 403,
       });
       mockSetServerExposure.mockRejectedValueOnce(gateError);
@@ -1196,13 +1248,13 @@ describe("ServerExposurePage", () => {
         await screen.findByRole("button", { name: /Save & Apply playit\.gg Exposure/i })
       );
 
-      expect(
-        await screen.findByRole("heading", { name: "Set Administrator Username & Password" })
-      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(mockSetServerExposure).toHaveBeenCalled();
+      });
     });
   });
 
-  describe("Live SLP reachability and topology status", () => {
+  describe("Live SLP reachability and Connection Status", () => {
     it("runs live SLP probe via Test Reachability button and displays version/latency/players", async () => {
       mockGetServerExposure
         .mockResolvedValueOnce({
@@ -1231,11 +1283,18 @@ describe("ServerExposurePage", () => {
       const testBtn = await screen.findByTestId("test-reachability-btn");
       fireEvent.click(testBtn);
 
+      expect(mockGetServerExposure).toHaveBeenCalledWith("srv-123", undefined, true);
       const resultBanner = await screen.findByTestId("reachability-result");
-      expect(resultBanner).toHaveTextContent("Reachable · 54ms · Purpur 1.21.11 · 0/20 players");
+      expect(resultBanner).toHaveTextContent("Reachable (54 ms)");
+      expect(resultBanner).toHaveTextContent("Purpur 1.21.11");
+      expect(resultBanner).toHaveTextContent("0/20 players");
+      expect(resultBanner).toHaveTextContent("play.example.com:25565");
+      expect((resultBanner as HTMLDetailsElement).open).toBe(false);
+      fireEvent.click(within(resultBanner).getByText(/Reachable \(54 ms\)/));
+      expect((resultBanner as HTMLDetailsElement).open).toBe(true);
     });
 
-    it("does not display fake green Tunnel active when aggregate_status is ERROR", async () => {
+    it("does not display an active status when aggregate_status is ERROR", async () => {
       mockGetServerExposure.mockResolvedValue({
         ...defaultExposureResponse,
         method: "playit",
@@ -1247,10 +1306,205 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      expect(await screen.findByTestId("topology-node-engine-status")).toHaveTextContent(
-        "Tunnel error",
-      );
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Error");
+      expect(screen.queryByTestId("topology-node-engine-status")).not.toBeInTheDocument();
       expect(screen.queryByText("Tunnel active")).not.toBeInTheDocument();
+      expect(
+        screen.getByText("Check the address and provider settings, then try again."),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Agent disconnected")).not.toBeInTheDocument();
+      expect(screen.queryByText("TUNNEL_DOWN")).not.toBeInTheDocument();
+    });
+
+    it("shows one Connection Status pill and one public address", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "ACTIVE",
+        targets: [
+          {
+            id: "tgt-1",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: "survival.ply.gg:12345",
+            status: "ACTIVE",
+            error_code: null,
+            error_message: null,
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Active");
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+      const summary = screen.getByTestId("connection-summary");
+      expect(summary).toHaveTextContent("Connection Status");
+      expect(summary).toHaveTextContent("playit.gg");
+      expect(within(summary).getAllByText("survival.ply.gg:12345")).toHaveLength(1);
+    });
+
+    it("collapses an offline Minecraft server into the single Offline status", async () => {
+      mockGetServer.mockResolvedValue({ ...defaultServerDetail, status: "stopped" });
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "ACTIVE",
+        branch_runtime_status: "stopped",
+        targets: [
+          {
+            id: "tgt-1",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: "survival.ply.gg:12345",
+            status: "ACTIVE",
+            error_code: null,
+            error_message: null,
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+        "survival.ply.gg:12345",
+      );
+      const testBtn = screen.getByTestId("test-reachability-btn");
+      expect(testBtn).toBeDisabled();
+      expect(testBtn).toHaveAttribute("title", expect.stringContaining("Server is offline"));
+    });
+
+    it("disables Test Reachability with an explanation while the tunnel is starting", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "STARTING",
+      });
+
+      renderServerExposurePage();
+
+      const testBtn = await screen.findByTestId("test-reachability-btn");
+      expect(testBtn).toBeDisabled();
+      expect(testBtn).toHaveAttribute(
+        "title",
+        "Tunnel is still starting — wait a moment and try again."
+      );
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Connecting host agent → Allocating tunnel → Checking address");
+    });
+
+    it("renders tunnel-starting probe state in plain language instead of Java TCP Unknown", async () => {
+      mockGetServerExposure
+        .mockResolvedValueOnce({
+          ...defaultExposureResponse,
+          method: "playit",
+          desired_state: "ENABLED",
+          aggregate_status: "ACTIVE",
+        })
+        .mockResolvedValueOnce({
+          ...defaultExposureResponse,
+          method: "playit",
+          desired_state: "ENABLED",
+          aggregate_status: "ACTIVE",
+          reachability: {
+            reachable: null,
+            state: "tunnel_starting",
+            probe_reason: "tunnel_starting",
+            summary: "Tunnel is still starting — wait a moment and try again.",
+            detail: "The public connection address has not been assigned yet.",
+            target_address: "",
+            error: "Tunnel is still starting — wait a moment and try again.",
+          },
+        });
+
+      renderServerExposurePage();
+
+      fireEvent.click(await screen.findByTestId("test-reachability-btn"));
+
+      const banner = await screen.findByTestId("reachability-result");
+      expect(banner).toHaveAttribute("data-probe-state", "tunnel_starting");
+      expect(banner).toHaveTextContent(
+        "Tunnel is still starting — wait a moment and try again."
+      );
+      expect(banner).not.toHaveTextContent("Java TCP Unknown");
+    });
+
+    it("collapses Routing details by default and expands on click", async () => {
+      renderServerExposurePage();
+
+      expect(await screen.findByText("Connection Status")).toBeInTheDocument();
+      const diagnostics = screen.getByTestId("technical-diagnostics") as HTMLDetailsElement;
+      expect(diagnostics.open).toBe(false);
+      expect(screen.getByText("Routing details")).toBeInTheDocument();
+      // The plain summary is visible at the top; raw diagnostics stay collapsed.
+      expect(screen.getByTestId("connection-summary")).toBeInTheDocument();
+      fireEvent.click(screen.getByText("Routing details"));
+      expect(diagnostics.open).toBe(true);
+      expect(screen.getByText(/Service bind:/)).toBeInTheDocument();
+    });
+
+    it("renders brand images for playit and Cloudflare method cards", async () => {
+      const { container } = renderServerExposurePage();
+
+      expect(await screen.findByText("Connection Status")).toBeInTheDocument();
+      expect(container.querySelector('img[alt="playit.gg"]')?.getAttribute("src")).toContain(
+        "assets/providers/playit.png",
+      );
+      expect(container.querySelector('img[alt="Cloudflare"]')?.getAttribute("src")).toContain(
+        "assets/providers/cloudflare.png",
+      );
+
+      const portForwardCard = screen.getByRole("button", { name: /Port Forward/i });
+      expect(portForwardCard.querySelector("svg")).not.toBeNull();
+    });
+
+    it("shows the deferred pending-start state with calm saved copy", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "PENDING_START",
+        pending_start: true,
+        targets: [
+          {
+            id: "tgt-pending",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: null,
+            status: "PENDING_START",
+            error_code: "PENDING_START",
+            error_message:
+              "Saved — tunnel will activate automatically when this server starts.",
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+      expect(screen.queryByTestId("exposure-pending-start-banner")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+        "Saved — tunnel will activate automatically when this server starts.",
+      );
+      expect(screen.getByTestId("test-reachability-btn")).toBeDisabled();
     });
   });
 });

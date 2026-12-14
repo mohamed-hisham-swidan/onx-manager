@@ -123,3 +123,12 @@ class ServerLifecycleLeaseModel(Base):
     expires_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False)
 
+
+class ServerWorldInventoryModel(Base):
+    __tablename__ = "server_world_inventories"
+
+    server_id = Column(
+        String(36), ForeignKey("servers.id", ondelete="CASCADE"), primary_key=True, nullable=False
+    )
+    inventory = Column(JSON, nullable=False)
+

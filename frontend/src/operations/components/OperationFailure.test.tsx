@@ -3,20 +3,19 @@ import { render, screen, fireEvent } from "@testing-library/react";
 import { OperationFailure } from "./OperationFailure";
 
 describe("OperationFailure", () => {
-  it("renders failure code, message, and step ID", () => {
+  it("shows a readable failure and leaves diagnostics to the details modal", () => {
     render(
       <OperationFailure
         failureCode="ADMISSION_DENIED"
         errorMessage="Insufficient host memory earmarks"
-        failedStepId="ADMISSION_CHECK"
       />
     );
 
-    expect(screen.getByTestId("failure-code-badge")).toHaveTextContent("ADMISSION_DENIED");
+    expect(screen.getByRole("heading")).toHaveTextContent("Operation failed");
     expect(screen.getByTestId("failure-error-message")).toHaveTextContent(
       "Insufficient host memory earmarks"
     );
-    expect(screen.getByText("Step: ADMISSION_CHECK")).toBeInTheDocument();
+    expect(screen.queryByText("ADMISSION_DENIED")).not.toBeInTheDocument();
   });
 
   it("calls onRetry callback when retry button is clicked", () => {

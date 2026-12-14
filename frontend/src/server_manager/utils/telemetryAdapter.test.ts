@@ -194,6 +194,39 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(result.activeSchedulesCount).not.toBe(3);
   });
 
+  it("excludes backup schedules whose enabled flag is missing instead of counting them as active", () => {
+    const schedules = [
+      {
+        id: "sch-backup-missing-enabled",
+        name: "Unflagged backup",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: undefined,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-backup-enabled",
+        name: "Nightly backup",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+    ] as unknown as ScheduleResponse[];
+
+    const result = getHostTelemetry({
+      servers: [makeServer()],
+      snapshotsByServerId: {},
+      schedules,
+    });
+
+    expect(result.activeSchedulesCount).toBe(1);
+  });
+
   it("folds pending upgrades into attention without double-counting crashed servers", () => {
     const servers = [
       makeServer({ server_id: "s1", status: "running", has_pending_upgrade: true }),
@@ -208,7 +241,7 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(counts.attentionCount).toBe(4);
   });
 
-  it("sums multi-server CPU samples per 5s timestamp bucket without dropping earlier servers or fabricating 20 flat points", () => {
+  it("averages multi-server CPU samples per 5s timestamp bucket without dropping earlier servers or fabricating 20 flat points", () => {
     const snapshots: Record<string, MetricsSnapshot[]> = {
       "srv-1": [
         { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 12.5, ram_used_mb: 1024, tps: 20, players: 2 },
@@ -221,7 +254,7 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     };
 
     const history = computeCpuHistory(["srv-1", "srv-2"], snapshots);
-    expect(history).toEqual([32.5, 65]);
+    expect(history).toEqual([16.3, 32.5]);
 
     const singleSample = computeCpuHistory(["srv-1"], {
       "srv-1": [{ timestamp: "2026-11-23T12:00:00Z", cpu_percent: 18.2, ram_used_mb: 1024, tps: 20, players: 1 }],
@@ -276,5 +309,59 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(withBudget.hostRamUsedMb).toBe(6144);
     expect(withBudget.hostTotalRamMb).toBe(16384);
     expect(withBudget.liveRssOfAllocatedPct).toBe(60);
+  });
+
+  it("uses the same bounded average scale for fleet CPU headline and sparkline", () => {
+    const servers = [
+      makeServer({ server_id: "srv-1" }),
+      makeServer({ server_id: "srv-2" }),
+      makeServer({ server_id: "srv-3" }),
+    ];
+    const snapshotsByServerId: Record<string, MetricsSnapshot[]> = {
+      "srv-1": [
+        { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+        { timestamp: "2026-11-23T12:00:05Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+      ],
+      "srv-2": [
+        { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+        { timestamp: "2026-11-23T12:00:05Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+      ],
+      "srv-3": [
+        { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+        { timestamp: "2026-11-23T12:00:05Z", cpu_percent: 80, ram_used_mb: 1024, tps: 20, players: 1 },
+      ],
+    };
+    const result = getHostTelemetry({ servers, snapshotsByServerId });
+    expect(result.cpuPercent).toBe(80);
+    expect(result.cpuPercent).toBeLessThanOrEqual(100);
+    expect(result.cpuHistory[result.cpuHistory.length - 1]).toBe(result.cpuPercent);
+    expect(result.cpuHistory).toEqual([80, 80]);
+  });
+
+  it("includes a running server with zero TPS in the fleet TPS average", () => {
+    const servers = [
+      makeServer({ server_id: "srv-1", status: "running" }),
+      makeServer({ server_id: "srv-2", status: "running" }),
+      makeServer({ server_id: "srv-3", status: "running" }),
+      makeServer({ server_id: "srv-4", status: "stopped" }),
+    ];
+    const result = getHostTelemetry({
+      servers,
+      snapshotsByServerId: {
+        "srv-1": [
+          { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 10, ram_used_mb: 1024, tps: 20, players: 1 },
+        ],
+        "srv-2": [
+          { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 10, ram_used_mb: 1024, tps: 0, players: 0 },
+        ],
+        "srv-3": [
+          { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 10, ram_used_mb: 1024, tps: null, players: 0 },
+        ],
+        "srv-4": [
+          { timestamp: "2026-11-23T12:00:00Z", cpu_percent: 10, ram_used_mb: 1024, tps: 20, players: 1 },
+        ],
+      },
+    });
+    expect(result.tpsAvg).toBe(10);
   });
 });

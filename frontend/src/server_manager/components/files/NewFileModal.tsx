@@ -6,6 +6,7 @@ import { validateNewEntryName } from "./filesUtils";
 export interface NewFileModalProps {
   open: boolean;
   currentPath: string;
+  existingNames?: string[];
   isPending: boolean;
   onClose: () => void;
   onCreate: (fileName: string, initialContent: string) => void;
@@ -22,30 +23,39 @@ const FILE_TEMPLATES: Array<{ label: string; name: string; content: string }> = 
 export const NewFileModal: React.FC<NewFileModalProps> = ({
   open,
   currentPath,
+  existingNames = [],
   isPending,
   onClose,
   onCreate,
 }) => {
   const [fileName, setFileName] = useState("");
   const [starterContent, setStarterContent] = useState("");
+  const [selectedTemplateName, setSelectedTemplateName] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const handleResetAndClose = () => {
     if (isPending) return;
     setFileName("");
     setStarterContent("");
+    setSelectedTemplateName(null);
     setValidationError(null);
     onClose();
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const err = validateNewEntryName(fileName);
+    const trimmed = fileName.trim();
+    const err = validateNewEntryName(trimmed);
     if (err) {
       setValidationError(err);
       return;
     }
-    onCreate(fileName.trim(), starterContent);
+    const existingSet = new Set(existingNames.map((n) => n.toLowerCase()));
+    if (!trimmed.includes("/") && existingSet.has(trimmed.toLowerCase())) {
+      setValidationError(`"${trimmed}" already exists in this folder. Choose a different name.`);
+      return;
+    }
+    onCreate(trimmed, starterContent);
   };
 
   return (
@@ -61,6 +71,7 @@ export const NewFileModal: React.FC<NewFileModalProps> = ({
       size="sm"
       closeOnBackdrop={!isPending}
       closeOnEscape={!isPending}
+      disableClose={isPending}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
@@ -77,7 +88,12 @@ export const NewFileModal: React.FC<NewFileModalProps> = ({
             placeholder="e.g. config/custom.yml"
             value={fileName}
             onChange={(e) => {
-              setFileName(e.target.value);
+              const nextVal = e.target.value;
+              setFileName(nextVal);
+              if (selectedTemplateName && nextVal.trim() !== selectedTemplateName) {
+                setStarterContent("");
+                setSelectedTemplateName(null);
+              }
               setValidationError(null);
             }}
             disabled={isPending}
@@ -102,6 +118,7 @@ export const NewFileModal: React.FC<NewFileModalProps> = ({
                 onClick={() => {
                   setFileName(tpl.name);
                   setStarterContent(tpl.content);
+                  setSelectedTemplateName(tpl.name);
                   setValidationError(null);
                 }}
                 className="rounded-md border border-border-subtle bg-surface-muted px-2 py-1 text-xs font-mono text-text-secondary hover:border-border-hover hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"

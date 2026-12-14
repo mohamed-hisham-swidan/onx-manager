@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import threading
 from collections import OrderedDict
@@ -205,13 +206,15 @@ def _resolve_simple_jar_icon_data_url(
     return icon_data_url
 
 
-async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # Step B (Instant, Offline Disk Cache): check jar:<sha256> for items missing icon_url
+def _apply_cached_branch_icons(items: list[dict[str, Any]]) -> None:
     for item in items:
         if not item.get("icon_url") and item.get("_sha256"):
-            cached = get_cached_icon_data_url(f"jar:{item['_sha256']}")
-            if cached:
-                item["icon_url"] = cached
+            item["icon_url"] = get_cached_icon_data_url(f"jar:{item['_sha256']}")
+
+
+async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Step B (Instant, Offline Disk Cache): check jar:<sha256> for items missing icon_url
+    _apply_cached_branch_icons(items)
 
     # Step C (Online Fallback + Persist to Disk Cache)
     enrich_inputs = [
@@ -223,11 +226,7 @@ async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[
         )
         for item in items
         if (not item.get("icon_url") or not item.get("description"))
-        and (
-            item.get("external_project_id")
-            or item.get("_sha512")
-            or item.get("_sha1")
-        )
+        and (item.get("external_project_id") or item.get("_sha512") or item.get("_sha1"))
     ]
     if enrich_inputs:
         enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
@@ -257,10 +256,9 @@ async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[
     return items
 
 
-async def _to_simple_plugin_responses(
-    server: Any,
-    plugins: Sequence[Any],
-) -> list[PluginResponse]:
+def _simple_plugin_payloads(
+    server: Any, plugins: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[tuple[str, list[str]]]]:
     payloads: list[dict[str, Any]] = []
     remote_icon_items: list[tuple[str, list[str]]] = []
 
@@ -282,7 +280,13 @@ async def _to_simple_plugin_responses(
             if extracted:
                 data["icon_url"] = extracted
         payloads.append(data)
+    return payloads, remote_icon_items
 
+
+async def _to_simple_plugin_responses(
+    server: Any, plugins: Sequence[Any],
+) -> list[PluginResponse]:
+    payloads, remote_icon_items = await asyncio.to_thread(_simple_plugin_payloads, server, plugins)
     if remote_icon_items:
         cached_icons = await cache_remote_icons_bounded(remote_icon_items)
         for data in payloads:
@@ -301,14 +305,16 @@ async def _to_simple_plugin_responses(
 async def list_plugins(
     server_id: str,
     response: Response,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
 ) -> list[PluginResponse]:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
-        items, has_uncommitted = list_branch_plugins(server, effective_branch)
+        items, has_uncommitted = await asyncio.to_thread(
+            list_branch_plugins, server, effective_branch
+        )
         await _enrich_branch_plugin_items(items)
         if has_uncommitted:
             response.headers["X-ONX-Has-Uncommitted"] = "true"
@@ -318,6 +324,24 @@ async def list_plugins(
     q = ListPluginsQuery(server_id=server_id)
     plugins = await query_bus.ask(q)
     return await _to_simple_plugin_responses(server, plugins)
+
+
+@router.post(
+    "/reconcile",
+    response_model=dict,
+    dependencies=[Depends(require_server_permission("server.{id}.plugins"))],
+)
+async def reconcile_plugins(
+    server_id: str,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+) -> dict:
+    server = await _load_server_aggregate(server_id)
+    if server is None:
+        raise NotFoundError(f"Server '{server_id}' not found")
+    if server.mode == ServerMode.ADVANCED:
+        raise ValidationError("Advanced add-on inventory is read from the selected branch.")
+    result = await command_bus.send(ReconcilePluginsCommand(server_id=server_id))
+    return check_command_result(result)
 
 
 _MOD_FAMILY_LOADERS = frozenset({"fabric", "forge", "neoforge", "quilt"})
@@ -354,7 +378,10 @@ async def search_marketplace(
         default="relevance"
     ),
     game_version: str | None = Query(default=None, max_length=32),
+    category: str | None = Query(default=None, pattern="^[a-z0-9-]{1,50}$"),
+    server_side: Literal["required", "optional"] | None = None,
     compatible_only: bool = Query(default=False),
+    branch: str | None = Query(default=None, max_length=128),
 ) -> PluginSearchResultsResponse:
     provider = build_plugin_catalog_provider()
     effective_project_type = (
@@ -373,12 +400,31 @@ async def search_marketplace(
                 if hasattr(server.server_type, "value")
                 else str(getattr(server, "server_type", "") or "").lower()
             )
+            mc_ver = str(server.minecraft_version) if server.minecraft_version else None
+            clean_branch = (branch or "").strip()
+            if clean_branch:
+                with contextlib.suppress(Exception):
+                    from app.modules.plugin.application.branch_plugins import (
+                        resolve_branch_lockfile,
+                    )
+
+                    branch_lf = resolve_branch_lockfile(
+                        server_id,
+                        server.deployment.server_dir,
+                        clean_branch,
+                    )
+                    if branch_lf is not None:
+                        if branch_lf.loader and branch_lf.loader.id:
+                            st = str(branch_lf.loader.id).strip().lower()
+                        if branch_lf.mc:
+                            mc_ver = str(branch_lf.mc)
             server_family = "mod" if st in _MOD_FAMILY_LOADERS else "plugin"
-            effective_project_type = server_family
+            if effective_project_type != "modpack":
+                effective_project_type = server_family
             if effective_loader is None and st in (_MOD_FAMILY_LOADERS | _PLUGIN_FAMILY_LOADERS):
                 effective_loader = st
-            if effective_game_version is None and server.minecraft_version:
-                effective_game_version = str(server.minecraft_version)
+            if effective_game_version is None and mc_ver:
+                effective_game_version = mc_ver
 
     try:
         page = await provider.search(
@@ -389,6 +435,8 @@ async def search_marketplace(
             loader=effective_loader,
             sort=sort,
             game_version=effective_game_version,
+            category=category,
+            server_side=server_side,
         )
     except DownloadError as e:
         _translate_provider_download_error(e, not_found_msg="Marketplace search failed")
@@ -410,9 +458,10 @@ async def search_marketplace(
 async def get_project_versions(
     server_id: str,
     project_id: str,
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
-    query_bus: QueryBus = Depends(get_query_bus),
+    branch: str | None = Query(default=None, max_length=128),
 ) -> PluginVersionsResponse:
     server = await query_bus.ask(GetServerQuery(server_id=server_id))
     provider = build_plugin_catalog_provider()
@@ -429,9 +478,27 @@ async def get_project_versions(
     notice_kind = ""
     ordered_versions = versions
     if server is not None:
+        eff_server_type = server.server_type
+        eff_mc_version = server.minecraft_version
+        clean_branch = (branch or "").strip()
+        if clean_branch:
+            with contextlib.suppress(Exception):
+                from app.modules.plugin.application.branch_plugins import (
+                    resolve_branch_lockfile,
+                )
+
+                srv_agg = await _load_server_aggregate(server_id)
+                srv_dir = srv_agg.deployment.server_dir if srv_agg is not None else None
+                if srv_dir:
+                    branch_lf = resolve_branch_lockfile(server_id, srv_dir, clean_branch)
+                    if branch_lf is not None:
+                        if branch_lf.loader and branch_lf.loader.id:
+                            eff_server_type = str(branch_lf.loader.id).strip().lower()
+                        if branch_lf.mc:
+                            eff_mc_version = str(branch_lf.mc)
         selection = select_best_version(
-            server_type=server.server_type,
-            minecraft_version=server.minecraft_version,
+            server_type=eff_server_type,
+            minecraft_version=eff_mc_version,
             versions=versions,
         )
         if selection.selected is not None:
@@ -464,9 +531,9 @@ async def get_project_versions(
 async def install_from_marketplace(
     server_id: str,
     body: InstallModrinthPluginRequest,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> InstallModrinthPluginResponse:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
@@ -500,13 +567,13 @@ async def install_from_marketplace(
 async def get_plugin(
     server_id: str,
     plugin_id: str,
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
     branch: str | None = Query(default=None),
-    query_bus: QueryBus = Depends(get_query_bus),
 ) -> PluginResponse:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
-        items, _ = list_branch_plugins(server, effective_branch)
+        items, _ = await asyncio.to_thread(list_branch_plugins, server, effective_branch)
         for item in items:
             if item["plugin_id"] == plugin_id:
                 await _enrich_branch_plugin_items([item])
@@ -530,10 +597,10 @@ async def get_plugin(
 async def uninstall_plugin(
     server_id: str,
     plugin_id: str,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> None:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
@@ -564,10 +631,10 @@ async def uninstall_plugin(
 async def enable_plugin(
     server_id: str,
     plugin_id: str,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> dict:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
@@ -598,10 +665,10 @@ async def enable_plugin(
 async def disable_plugin(
     server_id: str,
     plugin_id: str,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> dict:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
@@ -633,9 +700,9 @@ async def disable_plugin(
 async def upload_mod(
     server_id: str,
     file: UploadFile,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)] = ...,  # type: ignore[assignment]
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> dict:
     max_mb = AppSettings().files_max_upload_size_mb
     max_bytes = max_mb * 1024 * 1024 if max_mb > 0 else 0
@@ -689,9 +756,9 @@ async def upload_mod(
 async def toggle_mod(
     server_id: str,
     body: ToggleModStateRequest,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     branch: str | None = Query(default=None),
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)] = ...,  # type: ignore[assignment]
-    event_bus: EventBus = Depends(get_event_bus),
 ) -> dict:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:

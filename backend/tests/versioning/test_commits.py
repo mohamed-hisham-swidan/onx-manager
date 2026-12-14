@@ -42,9 +42,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import create_engine, event, select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.modules.versioning.application.lockfile_service as lockfile_service_mod
@@ -96,7 +96,7 @@ from app.core.host_state import (
     resolve_host_state_layout,
 )
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, create_engine, database
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
 from app.modules.server.application.read_models import is_secret_property_key
@@ -129,10 +129,6 @@ from app.modules.versioning.application.commands.create_commit import (
     CreateCommitCommand,
     CreateCommitHandler,
 )
-from app.modules.versioning.application.commands.discard_test import (
-    DiscardTestCommand,
-    DiscardTestHandler,
-)
 from app.modules.versioning.application.commands.merge_commits import (
     MergeCommitsCommand,
     MergeCommitsHandler,
@@ -150,10 +146,6 @@ from app.modules.versioning.application.queries.get_server_branches import (
     GetServerBranchesHandler,
     GetServerBranchesQuery,
 )
-from app.modules.versioning.application.queries.get_test_status import (
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-)
 from app.modules.versioning.application.refresh_orchestrator import (
     RETENTION_UNTIL_CONFIRM,
     RETENTION_UNTIL_HEALTH_GATE,
@@ -168,7 +160,6 @@ from app.modules.versioning.application.repo_lease import (
 from app.modules.versioning.domain.entities import (
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     ServerWorldSnapshot,
 )
 from app.modules.versioning.domain.lockfile import (
@@ -187,7 +178,6 @@ from app.modules.versioning.domain.repository import VersioningRepository
 from app.modules.versioning.domain.value_objects import (
     BranchStatus,
     CommitManifest,
-    TestRunStatus,
 )
 from app.modules.versioning.infrastructure import runtime_adapters
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
@@ -249,7 +239,6 @@ from app.modules.versioning.infrastructure.server_tree_scanner import (
     scan_server_tree,
 )
 from app.modules.versioning.infrastructure.storage_probe import StorageCapabilityProbe
-from app.modules.versioning.infrastructure.test_runner import TestExecutionRunner
 from app.modules.versioning.infrastructure.vault_crypto import MasterKek, load_master_kek
 from tests.helpers import open_test_client, seed_admin_header, seed_server, seed_system_state
 
@@ -1280,6 +1269,25 @@ class TestGitSaveCommit:
         ):
             GitSaveCommitService(layout).save(self.SERVER_ID, root, "main", "Save main")
 
+    def test_main_branch_commits_when_direct_commit_allowed(
+        self, save_repo: tuple[HostStateLayout, Path, Path, str]
+    ) -> None:
+        layout, root, _, _ = save_repo
+        main_wt = root / ".onx" / "worktrees" / "main"
+        _write_file(main_wt, "config/app.yml", "enabled: main-local\n")
+
+        result = GitSaveCommitService(layout).save(
+            self.SERVER_ID,
+            root,
+            "main",
+            "Save main directly",
+            main_direct_commit_allowed=True,
+        )
+
+        assert result.branch_name == "main"
+        assert "config/app.yml" in result.files
+        assert _git_head(main_wt) == result.commit_id
+
     def test_deleted_lockfile_is_rejected(
         self, save_repo: tuple[HostStateLayout, Path, Path, str]
     ) -> None:
@@ -1414,7 +1422,6 @@ class _InMemoryVersioningRepository(VersioningRepository):
         self.branches: dict[str, ServerBranch] = {}
         self.commits: dict[str, ServerCommit] = {}
         self.snapshots: dict[str, ServerWorldSnapshot] = {}
-        self.test_runs: dict[str, ServerTestRun] = {}
 
     async def get_branch(self, branch_id: str) -> ServerBranch | None:
         return self.branches.get(branch_id)
@@ -1465,24 +1472,6 @@ class _InMemoryVersioningRepository(VersioningRepository):
         self.snapshots[snapshot.id] = snapshot
         return snapshot
 
-    async def get_test_run(self, test_run_id: str) -> ServerTestRun | None:
-        return self.test_runs.get(test_run_id)
-
-    async def get_active_test_run_for_server(self, server_id: str) -> ServerTestRun | None:
-        for run in self.test_runs.values():
-            if run.server_id == server_id and run.status in (
-                TestRunStatus.PENDING,
-                TestRunStatus.RUNNING,
-            ):
-                return run
-        return None
-
-    async def list_test_runs(self, server_id: str, limit: int = 20) -> list[ServerTestRun]:
-        return [r for r in self.test_runs.values() if r.server_id == server_id][:limit]
-
-    async def save_test_run(self, test_run: ServerTestRun) -> ServerTestRun:
-        self.test_runs[test_run.id] = test_run
-        return test_run
 
 
 class _StaleOverrideInMemoryRepo(_InMemoryVersioningRepository):
@@ -1497,7 +1486,6 @@ class _StaleOverrideInMemoryRepo(_InMemoryVersioningRepository):
             self.branches = canonical_repo.branches
             self.commits = canonical_repo.commits
             self.snapshots = canonical_repo.snapshots
-            self.test_runs = canonical_repo.test_runs
         else:
             super().__init__()
         self.stale_branch = stale_branch
@@ -2034,29 +2022,6 @@ class TestHeadCasConcurrency:
             assert v_repo.branches[b_res.entity_id].head_commit_id == commit.id
 
     @pytest.mark.asyncio
-    async def test_discard_test_workflow(self) -> None:
-        server_repo = AsyncMock(spec=ServerRepository)
-        mock_server = MagicMock(spec=Server)
-        mock_server.deployment = ServerDeployment(root_path="/tmp/srv", working_directory=".")
-        server_repo.get.return_value = mock_server
-
-        v_repo = _InMemoryVersioningRepository()
-        await v_repo.save_test_run(
-            ServerTestRun(
-                id="t-discard", server_id="srv-1", commit_id="c-1", status=TestRunStatus.RUNNING
-            )
-        )
-
-        test_runner = AsyncMock(spec=TestExecutionRunner)
-        res = await DiscardTestHandler(server_repo, v_repo, test_runner=test_runner).handle(
-            DiscardTestCommand(server_id="srv-1", test_id="t-discard")
-        )
-        assert res.is_success
-        assert res.details["status"] == "CANCELLED"
-        assert v_repo.test_runs["t-discard"].status == TestRunStatus.CANCELLED
-        assert test_runner.cleanup_test.called
-
-    @pytest.mark.asyncio
     async def test_versioning_query_handlers(self) -> None:
         v_repo = _InMemoryVersioningRepository()
         await v_repo.save_branch(
@@ -2070,17 +2035,6 @@ class TestHeadCasConcurrency:
                 id="c-1", server_id="srv-1", branch_id="b-1", message="First", manifest=manifest
             )
         )
-        await v_repo.save_test_run(
-            ServerTestRun(
-                id="t-1",
-                server_id="srv-1",
-                commit_id="c-1",
-                status=TestRunStatus.PASSED,
-                bot_count=2,
-                duration_minutes=5,
-            )
-        )
-
         branches = await GetServerBranchesHandler(v_repo).handle(
             GetServerBranchesQuery(server_id="srv-1")
         )
@@ -2093,11 +2047,6 @@ class TestHeadCasConcurrency:
         assert len(commits) == 1
         assert commits[0]["message"] == "First"
 
-        t_status = await GetTestStatusHandler(v_repo).handle(
-            GetTestStatusQuery(server_id="srv-1", test_id="t-1")
-        )
-        assert t_status["status"] == "PASSED"
-        assert t_status["bot_count"] == 2
 
 
 class TestVersioningRepositoryCas:
@@ -4652,6 +4601,70 @@ class TestCleanExport:
         cls._write_marker(class_c, file_count=2)
         return template, class_c
 
+    @POSIX_ONLY
+    def test_export_without_lec_stages_live_argfile_libraries(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        args_rel = "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+        _write_file(root, args_rel, "-cp libraries/forge.jar net.minecraftforge.Main\n")
+        _write_file(
+            root,
+            "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar",
+            b"forge-runtime",
+        )
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-live-libs"
+        result = CleanExportService(layout).export(
+            self._request(root, sha, destination=destination, lockfile=lockfile)
+        )
+        assert (result.root / args_rel).read_text() == (
+            "-cp libraries/forge.jar net.minecraftforge.Main\n"
+        )
+        forge_jar = result.root / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar"
+        assert forge_jar.read_bytes() == b"forge-runtime"
+        assert result.marker_path.is_file()
+
+    @POSIX_ONLY
+    def test_export_without_lec_uses_synthesized_store_entry(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        store_entry = layout.lec / "forge" / "1.20.1" / "47.2.0"
+        _write_file(store_entry, self.FORGE_ARGS_RELPATH, "-p libraries/forge.jar\n")
+        _write_file(
+            store_entry,
+            "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar",
+            b"store-runtime",
+        )
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-store-libs"
+        result = CleanExportService(layout).export(
+            self._request(root, sha, destination=destination, lockfile=lockfile)
+        )
+        assert (result.root / self.FORGE_ARGS_RELPATH).read_text() == "-p libraries/forge.jar\n"
+
+    @POSIX_ONLY
+    def test_export_without_lec_or_live_libraries_fails_clearly(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-missing-libs"
+        with pytest.raises(LecMissingError) as exc_info:
+            CleanExportService(layout).export(
+                self._request(root, sha, destination=destination, lockfile=lockfile)
+            )
+        assert exc_info.value.code == "LEC_MISSING"
+        assert "unix_args.txt" in str(exc_info.value)
+        assert not destination.exists()
+
     def test_export_non_posix_fails_closed_with_versioning_disabled(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -6359,6 +6372,16 @@ class TestClassCVaultAndSecrets:
         try:
             service.create_snapshot("srv-standalone", live, snapshot_id="snap-standalone")
             assert (layout.root / "class-c-vault.db").is_file()
+            engine = create_engine(f"sqlite:///{layout.root / 'class-c-vault.db'}")
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        ServerModel.__table__.insert().values(
+                            id="srv-standalone", name="Standalone", minecraft_version="1.21.1"
+                        )
+                    )
+            finally:
+                engine.dispose()
             assert service.repository.get_snapshot("srv-standalone", "snap-standalone") is not None
             restore = tmp_path / "standalone-restore"
             restore.mkdir()

@@ -1,13 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SetupPage } from "./SetupPage";
 import type { SystemStatusResponse } from "@/types";
+import { SystemStatusGuard } from "@/components/guards/SystemStatusGuard";
 
 const mockBootstrapInstance = vi.fn();
 const mockGetSetupStatus = vi.fn<() => Promise<SystemStatusResponse>>();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => {
   const client = {
@@ -16,16 +16,16 @@ vi.mock("@/services/api", () => {
   };
   return {
     createApiClient: () => client,
+    resetAuthenticatedApi: vi.fn(),
     createAuthenticatedApi: () => client,
   };
 });
 
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
-}));
+function LoginRoute() {
+  return <div data-testid="login-page">{`Login${useLocation().search}`}</div>;
+}
 
-function renderSetupPage(prefillStatus?: SystemStatusResponse) {
+function renderSetupPage(prefillStatus?: SystemStatusResponse, withGuard = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -33,13 +33,19 @@ function renderSetupPage(prefillStatus?: SystemStatusResponse) {
     queryClient.setQueryData(["systemStatus"], prefillStatus);
   }
 
+  const routes = (
+    <>
+      <Route path="/setup" element={<SetupPage />} />
+      <Route path="/login" element={<LoginRoute />} />
+      <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
+    </>
+  );
+
   return render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/setup"]}>
         <Routes>
-          <Route path="/setup" element={<SetupPage />} />
-          <Route path="/login" element={<div data-testid="login-page">Login</div>} />
-          <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
+          {withGuard ? <Route element={<SystemStatusGuard />}>{routes}</Route> : routes}
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -112,17 +118,14 @@ describe("SetupPage", () => {
       success: true,
       message: "Bootstrap successful",
       user_id: "u-123",
-      access_token: "access_token_123",
-      refresh_token: "refresh_token_123",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
-    renderSetupPage(VPS_STATUS);
+    renderSetupPage(VPS_STATUS, true);
 
     const tokenInput = screen.getByLabelText(/One-Time Setup Token/i);
     expect(tokenInput).toBeInTheDocument();
-    expect(screen.getByText(/onx logs or docker compose logs onx-backend/i)).toBeInTheDocument();
+    expect(screen.getByText(/onx logs or docker compose logs backend/i)).toBeInTheDocument();
 
     const globalRadio = screen.getByDisplayValue("GLOBAL") as HTMLInputElement;
     expect(globalRadio.checked).toBe(true);
@@ -142,8 +145,8 @@ describe("SetupPage", () => {
         access_mode: "GLOBAL",
         bootstrap_token: "vps-one-time-token-42",
       });
-      expect(mockLogin).toHaveBeenCalledWith("access_token_123", "refresh_token_123", 900);
-      expect(screen.getByTestId("dashboard-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toHaveTextContent("Login?setup=1");
+      expect(screen.queryByTestId("dashboard-page")).not.toBeInTheDocument();
     });
   });
 
@@ -153,10 +156,7 @@ describe("SetupPage", () => {
       success: true,
       message: "Bootstrap successful",
       user_id: "u-local",
-      access_token: "access_local",
-      refresh_token: "refresh_local",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderSetupPage(LOCAL_STATUS);
@@ -186,10 +186,7 @@ describe("SetupPage", () => {
       success: true,
       message: "ok",
       user_id: "u-async",
-      access_token: "tok",
-      refresh_token: "rtok",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderSetupPage();
@@ -217,7 +214,7 @@ describe("SetupPage", () => {
   it("8. Surfaces backend 403 invalid/expired setup token errors in the error banner", async () => {
     mockBootstrapInstance.mockRejectedValueOnce(
       new Error(
-        "Invalid or missing setup token. Check your server logs (onx logs or docker compose logs onx-backend) for the one-time setup token.",
+        "Invalid or missing setup token. Check your server logs (onx logs or docker compose logs backend) for the one-time setup token.",
       ),
     );
 
@@ -253,5 +250,21 @@ describe("SetupPage", () => {
 
     fireEvent.click(goToLoginBtn);
     expect(await screen.findByTestId("login-page")).toBeInTheDocument();
+  });
+
+  it("10. Updates local access-mode summary cleanly when switching to GLOBAL and sets disclosure ARIA", () => {
+    renderSetupPage(LOCAL_STATUS);
+    const toggle = screen.getByRole("button", { name: /Network access options/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveAttribute("aria-controls", "setup-access-options");
+    expect(screen.getByText(/default for personal desktop/i)).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("radiogroup", { name: /Access Mode/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByDisplayValue("GLOBAL"));
+    expect(screen.queryByText(/default for personal desktop/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Not an official Minecraft product/i)).toBeInTheDocument();
   });
 });

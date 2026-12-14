@@ -1,4 +1,4 @@
-"""Wave 2 regression tests: Track B — Branch-Aware Upgrade Target Policy.
+"""Regression tests for branch-aware upgrade targeting.
 
 Covers:
 1. Offline non-`main` branch upgrades in-place (no extra `upgrade-*` branch, `main` untouched).
@@ -82,7 +82,7 @@ async def wave2_env(
     monkeypatch.setattr(
         ModpackUpgradeService,
         "_ensure_cas_and_lec",
-        AsyncMock(return_value=[]),
+        AsyncMock(return_value=([], None)),
     )
 
     await seed_system_state()
@@ -321,6 +321,91 @@ async def test_online_non_main_branch_spawns_staging_branch_off_source_branch(
     assert feat_after is not None and feat_after.sha == feat_before.sha
     assert main_after is not None and main_after.sha == main_before.sha
     assert parse_lockfile((feat_wt / "onx-jars.lock.json").read_bytes()).mc == "1.21.1"
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_planned_online_branch_upgrades_in_place_when_stopped_before_prepare(
+    wave2_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+    """Plan while `feat` is running, stop it, then prepare: upgrade lands on `feat` itself."""
+    client, root, feat_wt, header = wave2_env
+    layout = ensure_host_state_layout()
+    git_branches = GitBranchService(layout)
+    main_before = git_branches.get_branch(SERVER_ID, root, "main")
+    feat_before = git_branches.get_branch(SERVER_ID, root, "feat")
+    assert main_before is not None and feat_before is not None
+
+    async with database.session_factory() as session:
+        await session.execute(
+            update(ServerBranchModel)
+            .where(
+                ServerBranchModel.server_id == SERVER_ID,
+                ServerBranchModel.name == "feat",
+            )
+            .values(runtime_status="running")
+        )
+        await session.commit()
+
+    plan_res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/upgrades/plan",
+        json={
+            "branch": "feat",
+            "target_mc": "1.21.4",
+            "target_loader_id": "paper",
+            "target_loader_version": "222",
+        },
+        headers=header,
+    )
+    assert plan_res.status_code == 201, plan_res.text
+    plan_data = plan_res.json()
+    assert plan_data["in_place"] is False
+    assert plan_data["upgrade_branch"] is None
+
+    # Operator stops the branch container before running the upgrade.
+    async with database.session_factory() as session:
+        await session.execute(
+            update(ServerBranchModel)
+            .where(
+                ServerBranchModel.server_id == SERVER_ID,
+                ServerBranchModel.name == "feat",
+            )
+            .values(runtime_status="stopped")
+        )
+        await session.commit()
+
+    prep_res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/upgrades/{plan_data['id']}/prepare-test",
+        json={"start_test": False},
+        headers=header,
+    )
+    assert prep_res.status_code == 200, prep_res.text
+    prep_upgrade = prep_res.json()["upgrade"]
+    assert prep_upgrade["upgrade_branch"] == "feat"
+    assert prep_upgrade["in_place"] is True
+
+    # No staging branch spawned; the upgrade commit is on feat itself.
+    branch_names = {b.name for b in git_branches.list_branches(SERVER_ID, root)}
+    assert branch_names == {"main", "feat"}
+    feat_after = git_branches.get_branch(SERVER_ID, root, "feat")
+    assert feat_after is not None and feat_after.sha != feat_before.sha
+    assert parse_lockfile((feat_wt / "onx-jars.lock.json").read_bytes()).mc == "1.21.4"
+    main_after = git_branches.get_branch(SERVER_ID, root, "main")
+    assert main_after is not None and main_after.sha == main_before.sha
+
+    # Branch compare against main truthfully reports the version change.
+    diff_res = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/diff",
+        params={"from": "main", "to": "feat"},
+        headers=header,
+    )
+    assert diff_res.status_code == 200, diff_res.text
+    diff_body = diff_res.json()
+    assert diff_body["has_changes"] is True
+    assert diff_body["version_changed"] is True
+    assert diff_body["source_version"] == "Paper 1.20.4"
+    assert diff_body["target_version"] == "Paper 1.21.4"
+    assert diff_body["commits_ahead"] >= 1
 
 
 @_POSIX_ONLY
@@ -741,8 +826,8 @@ async def test_background_apply_non_main_branch_skip_health_gate_commits_without
     assert final_op["status"] == "COMPLETED", final_op
     start_mock.assert_not_awaited()
     hg_step = next(s for s in final_op["steps"] if s["step_id"] == "HEALTH_GATE")
-    assert hg_step["status"] == "COMPLETED"
-    assert hg_step["context"].get("skipped") is True
+    assert hg_step["status"] == "SKIPPED"
+    assert hg_step["context"]["checks"][0]["status"] == "skipped"
     assert parse_lockfile((feat_wt / "onx-jars.lock.json").read_bytes()).mc == "1.21.4"
     main_after = git_branches.get_branch(SERVER_ID, root, "main")
     assert main_after is not None and main_after.sha == main_before.sha

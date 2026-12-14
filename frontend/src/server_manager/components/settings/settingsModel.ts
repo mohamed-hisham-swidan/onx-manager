@@ -8,6 +8,7 @@ export type SettingsTabId =
   | "integrations"
   | "access"
   | "users"
+  | "sessions"
   | "api-keys";
 
 export interface SettingsNavItem {
@@ -35,6 +36,7 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     ownerOnlyHint: true,
   },
   { id: "users", label: "Users & Invitations", icon: "users", group: "team", vpsOnly: true, adminOnly: true },
+  { id: "sessions", label: "Sessions & Devices", icon: "shield", group: "team" },
   { id: "api-keys", label: "API Keys", icon: "key", group: "team", vpsOnly: true, adminOnly: true },
 ];
 
@@ -98,7 +100,7 @@ export const FALLBACK_DEFAULTS: SystemFormState = {
   event_bus_retry_attempts: 3,
   saga_timeout_seconds: 300,
   metrics_interval_seconds: 5.0,
-  server_startup_timeout_seconds: 120,
+  server_startup_timeout_seconds: 600,
   test_boot_timeout_seconds: 120,
   host_ram_reserve_mb: 0,
   host_cpu_reserve: 0,

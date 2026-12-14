@@ -90,7 +90,7 @@ describe("SchedulePicker", () => {
     render(<Harness />);
 
     await user.click(screen.getByRole("button", { name: "Weekly" }));
-    expect(currentCron()).toBe("0 4 * * 0");
+    expect(currentCron()).toBe("0 4 * * sun");
     expect(screen.getByRole("button", { name: "Sun" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -99,16 +99,16 @@ describe("SchedulePicker", () => {
     fireEvent.change(screen.getByLabelText("Time of day"), {
       target: { value: "03:30" },
     });
-    expect(currentCron()).toBe("30 3 * * 0");
+    expect(currentCron()).toBe("30 3 * * sun");
 
     await user.click(screen.getByRole("button", { name: "Wed" }));
-    expect(currentCron()).toBe("30 3 * * 0,3");
+    expect(currentCron()).toBe("30 3 * * sun,wed");
     expect(screen.getByTestId("schedule-summary")).toHaveTextContent(
       "Runs every Sun, Wed at 03:30",
     );
 
     await user.click(screen.getByRole("button", { name: "Sun" }));
-    expect(currentCron()).toBe("30 3 * * 3");
+    expect(currentCron()).toBe("30 3 * * wed");
     expect(screen.getByRole("button", { name: "Sun" })).toHaveAttribute(
       "aria-pressed",
       "false",
@@ -243,7 +243,7 @@ describe("cron schedule helpers", () => {
         minute: 30,
         days: [0],
       }),
-    ).toBe("30 3 * * 0");
+    ).toBe("30 3 * * sun");
     expect(
       buildCronExpression({
         ...DEFAULT_VISUAL_SCHEDULE,
@@ -252,7 +252,7 @@ describe("cron schedule helpers", () => {
         minute: 30,
         days: [3, 0],
       }),
-    ).toBe("30 3 * * 0,3");
+    ).toBe("30 3 * * sun,wed");
     expect(
       buildCronExpression({
         ...DEFAULT_VISUAL_SCHEDULE,

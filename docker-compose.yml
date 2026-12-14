@@ -6,8 +6,9 @@ services:
       dockerfile: Dockerfile
     container_name: onx-backend
     restart: unless-stopped
-    ports:
-      - "${ONX_API_PORT:-8000}:8000"
+    # Backend API stays private on the internal Compose network (backend:8000);
+    # Nginx proxies /api, /ws, and /health. Layer docker-compose.dev-api.yml
+    # only for explicit loopback diagnostics (127.0.0.1:8000).
     env_file:
       - path: .env
         required: false

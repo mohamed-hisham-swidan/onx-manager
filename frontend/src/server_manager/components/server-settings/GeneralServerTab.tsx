@@ -71,7 +71,7 @@ export function GeneralServerTab({
       return;
     }
     if (file.size > MAX_ICON_BYTES) {
-      toast("error", "Icon too large", "Server icon must be 1 MiB or smaller.");
+      toast("error", "Icon too large", "Server icon must be 1 MB or smaller.");
       return;
     }
     if (typeof api.uploadServerFile !== "function") {

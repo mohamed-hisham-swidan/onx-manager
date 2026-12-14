@@ -1,4 +1,3 @@
-from app.modules.versioning.infrastructure.config_writer import write_test_server_properties
 from app.modules.versioning.infrastructure.models import (
     ServerBranchModel,
     ServerCommitModel,
@@ -21,5 +20,4 @@ __all__ = [
     "ServerTestRunModel",
     "ServerWorldSnapshotModel",
     "StorageCapabilityProbe",
-    "write_test_server_properties",
 ]

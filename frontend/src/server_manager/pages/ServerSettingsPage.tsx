@@ -1,7 +1,8 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
 import { Icon } from "@/components/ui/Icon";
 import { Skeleton } from "@/components/ui/States";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
@@ -38,6 +39,7 @@ import {
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 
 export function ServerSettingsPage() {
   const { serverId } = useParams<{ serverId: string }>();
@@ -56,9 +58,9 @@ export function ServerSettingsPage() {
   const updateServer = useUpdateServer();
   const deleteServer = useDeleteServer();
   const permissions = useFleetPermissions();
+  const { isServerLocked } = useServerActiveOperation(serverId);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const queryClient = useQueryClient();
 
   const branchesQuery = useQuery({
     queryKey: queryKeys.versioning.branches(serverId ?? ""),
@@ -66,7 +68,7 @@ export function ServerSettingsPage() {
       typeof api.getServerBranches === "function"
         ? api.getServerBranches(serverId!)
         : Promise.resolve([]),
-    enabled: Boolean(serverId && isWorkingBranch),
+    enabled: Boolean(serverId && gitBacked),
   });
 
   const branchRuntimeQuery = useQuery({
@@ -84,13 +86,18 @@ export function ServerSettingsPage() {
   const activeBranchRecord = (branchesQuery.data ?? []).find(
     (b) => b.name === activeBranch,
   );
-  const branchRuntimeStatus = branchRuntimeQuery.data?.runtime_status;
-  const isWorktreeLocked = Boolean(
-    isWorkingBranch &&
-      (activeBranchRecord?.worktree_locked ||
-        branchRuntimeStatus === "running" ||
-        branchRuntimeStatus === "starting"),
+  const mainBranchRecord = (branchesQuery.data ?? []).find(
+    (b) => b.name === "main",
   );
+  const isMainProtected = mainBranchRecord
+    ? mainBranchRecord.is_protected === true
+    : branchCtx?.isMainProtected === true;
+  const branchRuntimeStatus = branchRuntimeQuery.data?.runtime_status;
+  const branchRunning = isWorkingBranch &&
+    (branchRuntimeStatus === "running" || branchRuntimeStatus === "starting");
+  const isWorktreeLocked = branchRunning || Boolean(isWorkingBranch && activeBranchRecord?.worktree_locked);
+  const branchReadOnly = isWorkingBranch &&
+    (activeBranchRecord?.is_protected || activeBranchRecord?.status === "archived");
 
   const [searchParams, setSearchParams] = useSearchParams();
   const validTabIds = new Set<ServerSettingsTabId>([
@@ -102,9 +109,13 @@ export function ServerSettingsPage() {
     "danger",
   ]);
   const urlTabParam = searchParams.get("tab") as ServerSettingsTabId | null;
-  const initialTabFromUrl: ServerSettingsTabId =
-    urlTabParam && validTabIds.has(urlTabParam) ? urlTabParam : "general";
   const urlActionParam = searchParams.get("action");
+  const initialTabFromUrl: ServerSettingsTabId =
+    urlTabParam && validTabIds.has(urlTabParam)
+      ? urlTabParam
+      : urlActionParam === "change-version"
+        ? "lifecycle"
+        : "general";
 
   const [activeTab, setActiveTab] = useState<ServerSettingsTabId>(initialTabFromUrl);
   const [syncedUrlKey, setSyncedUrlKey] = useState(
@@ -115,6 +126,8 @@ export function ServerSettingsPage() {
     setSyncedUrlKey(curUrlKey);
     if (urlTabParam && validTabIds.has(urlTabParam)) {
       setActiveTab(urlTabParam);
+    } else if (urlActionParam === "change-version") {
+      setActiveTab("lifecycle");
     }
   }
   const handleTabChange = useCallback(
@@ -153,7 +166,8 @@ export function ServerSettingsPage() {
   const deletingRef = useRef(false);
 
   const serverSnapshotKey = server ? buildServerSnapshotKey(server) : "";
-  const scopeKey = `${serverId ?? ""}-${activeBranch ?? "main"}`;
+  const scopeKey = JSON.stringify([serverId, activeBranch]);
+  const activeScopeRef = useActiveScopeRef(scopeKey);
 
   const [syncedScopeKey, setSyncedScopeKey] = useState(scopeKey);
   const [syncedSnapshotKey, setSyncedSnapshotKey] = useState(serverSnapshotKey);
@@ -186,60 +200,6 @@ export function ServerSettingsPage() {
     }
   }
 
-  const restartAndApplyMutation = useMutation({
-    mutationFn: () => api.restartServer(serverId!),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId!, "main"),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-      toast(
-        "success",
-        "Server restarting",
-        "Pending settings branch will auto-merge during restart.",
-      );
-    },
-    onError: (err) =>
-      toast(
-        "error",
-        "Restart failed",
-        err instanceof Error ? err.message : "Failed to restart server",
-      ),
-  });
-
-  const discardPendingMutation = useMutation({
-    mutationFn: () => api.discardPendingSettings(serverId!),
-    onSuccess: () => {
-      if (server) {
-        const fresh = buildInitialFormState(server);
-        setBaseline(fresh);
-        setForm(fresh);
-        setRawDrafts({});
-      }
-      queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId!, "main"),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-      toast(
-        "success",
-        "Pending settings discarded",
-        "Cleared unmerged settings branch.",
-      );
-    },
-    onError: (err) =>
-      toast(
-        "error",
-        "Discard failed",
-        err instanceof Error ? err.message : "Failed to discard pending settings",
-      ),
-  });
-
   const customProperties = useMemo(
     () => (server ? extractCustomProperties(server) : {}),
     [server],
@@ -256,7 +216,7 @@ export function ServerSettingsPage() {
 
   if (error || !server || !form || !baseline) {
     return (
-      <div className="rounded-xl border border-status-danger-border bg-status-danger-bg p-6">
+      <div role="alert" className="notice-danger">
         <p className="text-sm text-status-danger">
           {error instanceof Error
             ? error.message
@@ -270,7 +230,7 @@ export function ServerSettingsPage() {
   const canWrite = permissions.canWrite(effectiveServerId);
   const canDelete = permissions.canDelete;
   const canManageVersioning = permissions.canManageVersioning ?? canWrite;
-  const formDisabled = !canWrite || isWorktreeLocked;
+  const formDisabled = !canWrite || isServerLocked || branchReadOnly;
 
   const clampedPreview = clampDraftsIntoState(form, rawDrafts, hostBudget);
   const validationErrors = validateServerForm(clampedPreview, hostBudget);
@@ -408,18 +368,31 @@ export function ServerSettingsPage() {
         body: payload,
         branch: gitBacked ? activeBranch : undefined,
       });
+      if (activeScopeRef.current !== scopeKey) return;
       setBaseline(finalForm);
-      if (isMainBranch) {
+      const serverWideOnlyKeys = new Set(["name", "startup_timeout_seconds", "port"]);
+      const payloadKeys = Object.keys(payload);
+      const isServerWideOnly =
+        payloadKeys.length > 0 && payloadKeys.every((k) => serverWideOnlyKeys.has(k));
+      if (isServerWideOnly) {
+        toast(
+          "success",
+          "Server settings saved",
+          "Server-wide settings updated.",
+        );
+      } else if (isMainBranch && isMainProtected) {
         toast(
           "success",
           "Settings queued",
           "Changes queued to pending settings branch. Restart server to apply.",
         );
-      } else if (isWorkingBranch) {
+      } else if (isMainBranch || isWorkingBranch) {
         toast(
           "success",
           "Branch updated",
-          `Settings committed to branch "${activeBranch}".`,
+          branchRunning
+            ? `Saved to branch "${activeBranch}". Restart the branch container to apply.`
+            : `Settings committed to branch "${activeBranch}".`,
         );
       } else {
         toast(
@@ -465,72 +438,7 @@ export function ServerSettingsPage() {
         </div>
       )}
 
-      {isMainBranch && server.pending_settings_branch && (
-        <div
-          data-testid="pending-settings-banner"
-          role="region"
-          aria-label="Pending Settings Branch"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs text-text-primary"
-        >
-          <div className="min-w-0 space-y-0.5">
-            <p className="font-semibold text-status-warning">
-              Pending changes queued for next restart
-              <span className="ml-2 font-mono font-normal text-text-secondary">
-                ({server.pending_settings_branch.branch_name})
-              </span>
-            </p>
-            {server.pending_settings_branch.error_message && (
-              <p className="text-text-secondary">
-                Auto-merge issue: {server.pending_settings_branch.error_message}
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Link
-              to={`/servers/${effectiveServerId}/versioning?branch=${encodeURIComponent(server.pending_settings_branch.branch_name)}`}
-              className="inline-flex items-center rounded-lg border border-border-default bg-surface-card px-2.5 py-1 font-medium text-text-primary hover:bg-surface-hover"
-            >
-              View Diff
-            </Link>
-            <button
-              type="button"
-              data-testid="pending-settings-restart-btn"
-              disabled={restartAndApplyMutation.isPending || !permissions.canPower(effectiveServerId)}
-              onClick={() => restartAndApplyMutation.mutate()}
-              className="inline-flex items-center rounded-lg bg-accent-primary px-2.5 py-1 font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-            >
-              {restartAndApplyMutation.isPending
-                ? "Restarting..."
-                : "Restart & Apply"}
-            </button>
-            <button
-              type="button"
-              data-testid="pending-settings-discard-btn"
-              disabled={discardPendingMutation.isPending || !canWrite}
-              onClick={() => discardPendingMutation.mutate()}
-              className="inline-flex items-center rounded-lg border border-status-danger-border bg-surface-card px-2.5 py-1 font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-50 cursor-pointer"
-            >
-              {discardPendingMutation.isPending ? "Discarding..." : "Discard"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {isWorktreeLocked && (
-        <div
-          data-testid="worktree-locked-banner"
-          role="status"
-          className="flex items-center gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs font-medium text-status-warning"
-        >
-          <Icon name="lock" size={14} className="shrink-0" />
-          <span>
-            Branch test container is running. Stop it to edit branch settings.
-          </span>
-        </div>
-      )}
-
       {(!gitBacked || isMainBranch) &&
-        !isWorktreeLocked &&
         server.status === "running" && (
           <div
             data-testid="running-advisory-strip"
@@ -577,7 +485,7 @@ export function ServerSettingsPage() {
                 hasValidationErrors={validationErrors.hasAny}
                 isPending={updateServer.isPending}
                 gitBacked={gitBacked}
-                isMainBranch={isMainBranch}
+                isMainBranch={isMainBranch && isMainProtected}
                 branchName={activeBranch}
                 onDiscard={handleDiscard}
                 onSave={() => void performSave()}
@@ -618,7 +526,7 @@ export function ServerSettingsPage() {
                   errors={validationErrors}
                   disabled={formDisabled}
                   gitBacked={gitBacked}
-                  isMainBranch={isMainBranch}
+                  isMainBranch={isMainBranch && isMainProtected}
                   isWorkingBranch={isWorkingBranch}
                   activeBranch={activeBranch}
                   onUpdateForm={handleUpdateForm}
@@ -634,7 +542,6 @@ export function ServerSettingsPage() {
                   rawDrafts={rawDrafts}
                   errors={validationErrors}
                   disabled={formDisabled}
-                  gitBacked={gitBacked}
                   hostBudget={hostBudget}
                   onUpdateForm={handleUpdateForm}
                   onNumericChange={handleNumericChange}
@@ -660,6 +567,10 @@ export function ServerSettingsPage() {
               {activeTab === "rules" && (
                 <RulesSecurityTab
                   form={form}
+                  rawDrafts={rawDrafts}
+                  onNumericChange={handleNumericChange}
+                  onNumericBlur={handleNumericBlur}
+                  onNumericStep={handleNumericStep}
                   disabled={formDisabled}
                   onUpdateForm={handleUpdateForm}
                 />
@@ -671,6 +582,7 @@ export function ServerSettingsPage() {
                   server={server}
                   canWrite={canWrite}
                   canManageVersioning={canManageVersioning}
+                  isWorktreeLocked={isWorktreeLocked}
                   initialChangeVersionOpen={changeVersionRequested}
                   onChangeVersionConsumed={consumeChangeVersionAction}
                 />
@@ -678,6 +590,8 @@ export function ServerSettingsPage() {
 
               {activeTab === "danger" && (
                 <DangerZoneTab
+                  serverId={effectiveServerId}
+                  canIsolate={Boolean(permissions.isOwner || permissions.isAdmin)}
                   canDelete={canDelete}
                   isDeleting={deleteServer.isPending}
                   onRequestDelete={() => setShowDeleteModal(true)}
@@ -688,18 +602,17 @@ export function ServerSettingsPage() {
         </ServerSettingsShell>
       </form>
 
-      <ConfirmDialog
-        open={showDeleteModal}
-        title={`Delete "${server.name}"?`}
-        description="Are you sure you want to permanently delete this server? All player data, worlds, configurations, and installed files will be permanently erased. This action cannot be undone."
-        confirmLabel={deleteServer.isPending ? "Deleting..." : "Delete Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={deleteServer.isPending}
-        onConfirm={() => {
+      {showDeleteModal && (
+        <DeleteServerDialog
+          key={effectiveServerId}
+          title={`Delete "${server.name}"?`}
+          serverName={server.name}
+          confirmLabel="Delete Server"
+          isPending={deleteServer.isPending}
+          onConfirm={(artifacts) => {
           if (deleteServer.isPending || deletingRef.current) return;
           deletingRef.current = true;
-          deleteServer.mutate(effectiveServerId, {
+          deleteServer.mutate({ serverId: effectiveServerId, artifacts }, {
             onSuccess: () => {
               deletingRef.current = false;
               setShowDeleteModal(false);
@@ -726,6 +639,7 @@ export function ServerSettingsPage() {
           setShowDeleteModal(false);
         }}
       />
+      )}
     </>
   );
 }

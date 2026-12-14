@@ -32,6 +32,14 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     });
   });
 
+  it("switches to light mode and restores the default theme", () => {
+    render(<AppearanceSettingsSection />);
+    fireEvent.click(screen.getByText("Light"));
+    expect(document.documentElement).toHaveAttribute("data-mode", "light");
+    fireEvent.click(screen.getByText("Reset Defaults"));
+    expect(document.documentElement).toHaveAttribute("data-mode", "dark");
+  });
+
   it("1. Defaults corner style to 'rounded' and renders both option cards", () => {
     render(<AppearanceSettingsSection />);
 
@@ -120,14 +128,14 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
   it("6. Does not render duplicate paletteBadge next to skin title in skin gallery cards", () => {
     render(<AppearanceSettingsSection />);
     // Each skin should have its name rendered exactly once per card, not duplicated as a badge
-    const obsidianMatches = screen.getAllByText("Obsidian Graphite");
-    expect(obsidianMatches).toHaveLength(1);
-
-    const midnightMatches = screen.getAllByText("Midnight Nord");
-    expect(midnightMatches).toHaveLength(1);
-
-    const cyberMatches = screen.getAllByText("Cyber Matrix");
-    expect(cyberMatches).toHaveLength(1);
+    for (const skinName of ["Graphite", "Midnight", "Evergreen", "Iris", "Titanium", "Burgundy"]) {
+      expect(screen.getAllByText(skinName), skinName).toHaveLength(1);
+    }
+    expect(screen.queryByText("Obsidian Graphite")).not.toBeInTheDocument();
+    expect(screen.queryByText("Midnight Nord")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cyber Matrix")).not.toBeInTheDocument();
+    expect(screen.queryByText("Tokyo Night")).not.toBeInTheDocument();
+    expect(screen.queryByText("Titanium Monolith")).not.toBeInTheDocument();
   });
 
   it("7. Selecting Skin Default uses canonical 'theme' accent and preview uses non-interactive chips", () => {
@@ -153,24 +161,56 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     }
   });
 
-  it("9. Accent CSS overrides beat [data-skin][data-mode] specificity and include brand icon & accent tokens", () => {
-    const cssPath = path.resolve(process.cwd().endsWith("frontend") ? "src/index.css" : "frontend/src/index.css");
-    const cssText = fs.readFileSync(cssPath, "utf-8");
+  it("9. Corner previews carry data-corners and use semantic radius tokens", () => {
+    render(<AppearanceSettingsSection />);
 
-    for (const preset of ["blue", "emerald", "violet", "amber", "rose", "cyan"]) {
-      expect(cssText).toContain(`:root[data-skin][data-accent="${preset}"]`);
-      expect(cssText).toContain(`[data-skin][data-mode][data-accent="${preset}"]`);
-      expect(cssText).toContain(`:root[data-skin][data-mode="dark"][data-accent="${preset}"]`);
+    const roundedPreview = screen.getByTestId("corner-preview-rounded");
+    const sharpPreview = screen.getByTestId("corner-preview-sharp");
 
-      const blockPattern = new RegExp(
-        `\\[data-skin\\]\\.dark\\[data-accent="${preset}"\\]\\s*\\{([^}]+)\\}`
-      );
-      const match = cssText.match(blockPattern);
-      expect(match, `Missing accent override block for ${preset}`).not.toBeNull();
-      expect(match![1]).toContain("--accent-primary:");
-      expect(match![1]).toContain("--text-accent:");
-      expect(match![1]).toContain("--brand-mark-1:");
-      expect(match![1]).toContain("--border-focus:");
+    expect(roundedPreview).toHaveAttribute("data-corners", "rounded");
+    expect(sharpPreview).toHaveAttribute("data-corners", "sharp");
+
+    for (const preview of [roundedPreview, sharpPreview]) {
+      expect(preview.className).not.toContain("rounded-[");
+      expect(preview.className).not.toContain("rounded-full");
+      preview.querySelectorAll("*").forEach((el) => {
+        expect(el.className).not.toContain("rounded-[");
+        expect(el.className).not.toContain("rounded-full");
+      });
     }
+  });
+
+  it("switches color mode from Appearance without changing the selected skin or accent", () => {
+    useUIStore.getState().setSkin("amber");
+    useUIStore.getState().setAccent("rose");
+    render(<AppearanceSettingsSection />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Light" }));
+    expect(screen.getByRole("button", { name: "Light", pressed: true })).toBeInTheDocument();
+    expect(document.documentElement).toHaveAttribute("data-mode", "light");
+    expect(document.documentElement).toHaveAttribute("data-skin", "amber");
+    expect(document.documentElement).toHaveAttribute("data-accent", "rose");
+    expect(localStorage.getItem("onx_theme")).toBe("light");
+  });
+
+  it("shows human-readable preview names and a semantic checkmark on the selected accent", () => {
+    useUIStore.setState({
+      theme: "dark",
+      skin: "graphite",
+      accent: "theme",
+      cornerStyle: "rounded",
+    });
+    render(<AppearanceSettingsSection />);
+
+    expect(
+      screen.getByText("Graphite · Dark · Skin Default · Rounded"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/dark · graphite · theme · rounded/i)).not.toBeInTheDocument();
+
+    const selectedAccent = screen.getByRole("button", { name: /Skin Default/i });
+    const checkIcon = selectedAccent.querySelector("svg");
+    expect(checkIcon).not.toBeNull();
+    expect(checkIcon?.getAttribute("class") ?? "").toContain("text-accent-contrast-text");
+    expect(checkIcon?.getAttribute("class") ?? "").not.toContain("text-white");
   });
 });

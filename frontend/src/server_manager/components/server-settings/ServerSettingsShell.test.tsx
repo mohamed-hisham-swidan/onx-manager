@@ -18,6 +18,8 @@ const { mockApi, mockToast, mockPerms, mockUpdateMutateAsync, mockUseServerDetai
     uploadServerFile: vi.fn(),
     restartServer: vi.fn(),
     discardPendingSettings: vi.fn(),
+    getServerIsolation: vi.fn(),
+    isolateServer: vi.fn(),
   },
   mockToast: vi.fn(),
   mockUpdateMutateAsync: vi.fn(),
@@ -27,6 +29,8 @@ const { mockApi, mockToast, mockPerms, mockUpdateMutateAsync, mockUseServerDetai
     canImport: true,
     canDelete: true,
     canManageVersioning: true,
+    isOwner: false,
+    isAdmin: false,
     canPower: vi.fn(() => true),
     canConsole: vi.fn(() => true),
     canWrite: vi.fn(() => true),
@@ -149,7 +153,7 @@ const baseServer: ServerDetailResponse = {
 
 function renderPage(options?: {
   server?: ServerDetailResponse;
-  branchCtx?: { branch: string; setBranch: (b: string) => void; gitBacked: boolean } | null;
+  branchCtx?: { branch: string; setBranch: (b: string) => void; selectedDataTemplateId: string; setSelectedDataTemplateId: (id: string) => void; gitBacked: boolean; isMainProtected?: boolean } | null;
 }) {
   const srv = options?.server ?? baseServer;
   mockUseServerDetail.mockReturnValue({
@@ -187,6 +191,10 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     mockPerms.canPower.mockReturnValue(true);
     mockPerms.canDelete = true;
     mockPerms.canManageVersioning = true;
+    mockPerms.isOwner = false;
+    mockPerms.isAdmin = false;
+    mockApi.getServerIsolation.mockResolvedValue({ isolated: false });
+    mockApi.isolateServer.mockResolvedValue({ isolated: true });
     mockUpdateMutateAsync.mockResolvedValue({});
     mockApi.getServerBranches.mockResolvedValue([]);
     mockApi.getBranchRuntime.mockResolvedValue(null);
@@ -228,7 +236,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     expect(screen.getByTestId("server-settings-tab-lifecycle")).toBeInTheDocument();
   });
 
-  it("strictly separates Gameplay & World (6 controls) from Rules & Security (14 switches)", () => {
+  it("separates Gameplay & World (6 world switches, no Spawn Protection) from Rules & Security (6 access switches + Spawn Protection)", () => {
     renderPage();
 
     fireEvent.click(document.getElementById("server-settings-tab-gameplay")!);
@@ -238,21 +246,48 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     expect(within(gameplayTab).getByLabelText("Max Players")).toBeInTheDocument();
     expect(within(gameplayTab).getByLabelText("View Distance")).toBeInTheDocument();
     expect(within(gameplayTab).getByLabelText("Simulation Distance")).toBeInTheDocument();
-    expect(within(gameplayTab).getByLabelText("Spawn Protection")).toBeInTheDocument();
-    // Spawn protection slider and stepper both capped at 256
-    expect(within(gameplayTab).getByLabelText("Spawn Protection slider")).toHaveAttribute("max", "256");
-    expect(within(gameplayTab).getByLabelText("Spawn Protection")).toHaveAttribute("max", "256");
-    // Zero rules switches in Gameplay & World
-    expect(within(gameplayTab).queryAllByRole("switch")).toHaveLength(0);
+    expect(within(gameplayTab).queryByLabelText("Spawn Protection")).not.toBeInTheDocument();
+    for (const label of [
+      "Allow Nether",
+      "Spawn Monsters",
+      "Spawn Animals",
+      "Spawn NPCs",
+      "Generate Structures",
+      "Sync Chunk Writes",
+    ]) {
+      expect(within(gameplayTab).getByRole("switch", { name: label }), label).toBeInTheDocument();
+    }
+    expect(within(gameplayTab).getAllByRole("switch")).toHaveLength(6);
+    expect(within(gameplayTab).queryByRole("switch", { name: "PvP" })).not.toBeInTheDocument();
+    expect(within(gameplayTab).queryByRole("switch", { name: "Online Mode" })).not.toBeInTheDocument();
 
     fireEvent.click(document.getElementById("server-settings-tab-rules")!);
     const rulesTab = screen.getByTestId("server-settings-tab-rules");
-    expect(within(rulesTab).getAllByRole("switch")).toHaveLength(14);
+    expect(within(rulesTab).getByText("Authentication, player permissions, and spawn protection.")).toBeInTheDocument();
+    for (const label of [
+      "Online Mode",
+      "Whitelist",
+      "Enforce Secure Profile",
+      "PvP",
+      "Command Blocks",
+      "Allow Flight",
+    ]) {
+      expect(within(rulesTab).getByRole("switch", { name: label }), label).toBeInTheDocument();
+    }
+    expect(within(rulesTab).getAllByRole("switch")).toHaveLength(6);
+    expect(within(rulesTab).queryByRole("switch", { name: "Allow Nether" })).not.toBeInTheDocument();
+    expect(within(rulesTab).queryByRole("switch", { name: "Spawn Monsters" })).not.toBeInTheDocument();
+    expect(within(rulesTab).queryByRole("switch", { name: "Force Gamemode" })).not.toBeInTheDocument();
+    expect(within(rulesTab).queryByRole("switch", { name: "Hardcore Mode" })).not.toBeInTheDocument();
+    expect(within(rulesTab).getByLabelText("Spawn Protection")).toBeInTheDocument();
+    // Spawn protection slider and stepper both capped at 256, now under Rules & Security
+    expect(within(rulesTab).getByLabelText("Spawn Protection slider")).toHaveAttribute("max", "256");
+    expect(within(rulesTab).getByLabelText("Spawn Protection")).toHaveAttribute("max", "256");
     expect(within(rulesTab).queryByText("ENABLED")).not.toBeInTheDocument();
     expect(within(rulesTab).queryByText("DISABLED")).not.toBeInTheDocument();
   });
 
-  it("performs true row-level cross-section search (pvp -> only PvP; timeout -> both timeouts)", () => {
+  it("performs true row-level cross-section search (pvp -> only PvP; timeout -> startup timeout only, no boot-check duplicate)", () => {
     renderPage();
 
     const searchInputs = screen.getAllByPlaceholderText("Search settings...");
@@ -265,12 +300,61 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
 
     fireEvent.change(searchInputs[0], { target: { value: "timeout" } });
     expect(screen.getByTestId("search-result-startup-timeout")).toBeInTheDocument();
-    expect(screen.getByTestId("search-result-p55-health-timeout")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-result-p55-health-timeout")).not.toBeInTheDocument();
+    expect(screen.queryByText("Boot Check Timeout")).not.toBeInTheDocument();
+
+    fireEvent.change(searchInputs[0], { target: { value: "spawn protection" } });
+    expect(screen.getByTestId("search-result-spawn-protection")).toHaveTextContent(
+      "Rules & Security",
+    );
+
+    fireEvent.change(searchInputs[0], { target: { value: "allow nether" } });
+    expect(screen.getByTestId("search-result-allow-nether")).toHaveTextContent(
+      "Gameplay & World",
+    );
 
     fireEvent.change(searchInputs[0], { target: { value: "zzzz-no-match" } });
     expect(screen.getByTestId("search-empty-state")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Clear Search" }));
     expect(screen.getByTestId("server-settings-tab-general")).toBeInTheDocument();
+  });
+
+  it("shows the experimental Paper search result only for an exact paper server", async () => {
+    const { unmount } = renderPage();
+    const searchInputs = screen.getAllByPlaceholderText("Search settings...");
+    fireEvent.change(searchInputs[0], { target: { value: "experimental" } });
+    expect(
+      await screen.findByTestId("search-result-p55-experimental-paper"),
+    ).toBeInTheDocument();
+    unmount();
+
+    renderPage({ server: { ...baseServer, server_type: "purpur" } });
+    const purpurSearch = screen.getAllByPlaceholderText("Search settings...");
+    fireEvent.change(purpurSearch[0], { target: { value: "experimental" } });
+    expect(screen.getByTestId("search-empty-state")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("search-result-p55-experimental-paper"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Allow Experimental Paper Builds")).not.toBeInTheDocument();
+  });
+
+  it("has exactly one startup timeout input and no duplicate P55 boot-check input on lifecycle", async () => {
+    renderPage();
+
+    fireEvent.click(document.getElementById("server-settings-tab-resources")!);
+    expect(screen.getAllByLabelText("Server Startup Timeout")).toHaveLength(1);
+    expect(
+      screen.getByText(
+        "Seconds to wait for startup and post-upgrade boot checks across this server.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+
+    fireEvent.click(document.getElementById("server-settings-tab-lifecycle")!);
+    expect(await screen.findByTestId("server-p55-settings-card")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+    expect(document.getElementById("p55-health-timeout")).toBeNull();
+    expect(screen.queryByLabelText("Server Startup Timeout")).not.toBeInTheDocument();
   });
 
   it("prevents Enter inside the settings search input from submitting the outer settings form", () => {
@@ -393,6 +477,55 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     );
   });
 
+  it("rejects an oversized server icon with MB copy and never uploads", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    const fileInput = screen.getByLabelText("Upload PNG server icon") as HTMLInputElement;
+    const oversized = new File([new Uint8Array(1024 * 1024 + 1)], "big-logo.png", {
+      type: "image/png",
+    });
+    await user.upload(fileInput, oversized);
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(
+        "error",
+        "Icon too large",
+        "Server icon must be 1 MB or smaller.",
+      ),
+    );
+    expect(mockApi.uploadServerFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [true, false],
+    [false, true],
+  ])("shows isolation controls in Danger Zone when isOwner=%s isAdmin=%s", async (isOwner, isAdmin) => {
+    mockPerms.isOwner = isOwner;
+    mockPerms.isAdmin = isAdmin;
+    renderPage();
+
+    fireEvent.click(document.getElementById("server-settings-tab-danger")!);
+    expect(
+      await screen.findByRole("button", { name: "Kill Switch" }),
+    ).toBeInTheDocument();
+    expect(mockApi.getServerIsolation).toHaveBeenCalledWith("srv-1");
+  });
+
+  it("hides isolation controls and skips the status query when neither owner nor admin", () => {
+    mockPerms.isOwner = false;
+    mockPerms.isAdmin = false;
+    renderPage();
+
+    fireEvent.click(document.getElementById("server-settings-tab-danger")!);
+    expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Kill Switch" }),
+    ).not.toBeInTheDocument();
+    expect(mockApi.getServerIsolation).not.toHaveBeenCalled();
+    expect(mockApi.isolateServer).not.toHaveBeenCalled();
+  });
+
   it("enforces RBAC read-only gating for viewer role", () => {
     mockPerms.canWrite.mockReturnValue(false);
     mockPerms.canDelete = false;
@@ -404,7 +537,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     expect(screen.getByLabelText("Game Port")).toBeDisabled();
   });
 
-  it("gates locked worktrees and forwards ?branch= in Edit server.properties link on working branches", async () => {
+  it("saves settings on a running branch and keeps the file link branch-scoped", async () => {
     mockApi.getServerBranches.mockResolvedValue([
       {
         id: "br-1",
@@ -428,11 +561,20 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
 
     renderPage({
       server: { ...baseServer, mode: "advanced" },
-      branchCtx: { branch: "feat-x", setBranch: vi.fn(), gitBacked: true },
+      branchCtx: { branch: "feat-x", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     });
 
-    expect(await screen.findByTestId("worktree-locked-banner")).toBeInTheDocument();
-    expect(screen.getByLabelText("MOTD")).toBeDisabled();
+    await waitFor(() => expect(mockApi.getBranchRuntime).toHaveBeenCalledWith("srv-1", "feat-x"));
+    expect(screen.queryByTestId("worktree-locked-banner")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("MOTD")).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("MOTD"), { target: { value: "Testing" } });
+    fireEvent.click(within(screen.getByTestId("sticky-server-save-bar")).getByRole("button", {
+      name: "Commit to feat-x",
+    }));
+    await waitFor(() => expect(mockToast).toHaveBeenCalledWith(
+      "success", "Branch updated", 'Saved to branch "feat-x". Restart the branch container to apply.',
+    ));
+    expect(mockUpdateMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ branch: "feat-x" }));
     expect(screen.getByTestId("edit-server-properties-link")).toHaveAttribute(
       "href",
       "/servers/srv-1/files?file=server.properties&branch=feat-x",
@@ -442,7 +584,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
   it("uses concise 'Queue for Restart' label on Advanced main branch", () => {
     renderPage({
       server: { ...baseServer, mode: "advanced" },
-      branchCtx: { branch: "main", setBranch: vi.fn(), gitBacked: true },
+      branchCtx: { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, isMainProtected: true },
     });
 
     fireEvent.change(screen.getByLabelText("MOTD"), { target: { value: "Changed MOTD" } });

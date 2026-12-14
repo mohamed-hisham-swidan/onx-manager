@@ -1,4 +1,4 @@
-"""Shared Docker container hardening for every container spawn path (P2-6b).
+"""Shared Docker container hardening for every container spawn path.
 
 The helper centralises the security contract used by regular server containers,
 installer containers, isolated test containers, and pooled bot runners:
@@ -161,6 +161,20 @@ def hardening_args(
         "--user",
         f"{resolved_uid}:{resolved_gid}",
     ]
+
+
+NON_ROOT_TMP_ENV: dict[str, str] = {
+    "HOME": "/tmp",
+    "XDG_CACHE_HOME": "/tmp/.cache",
+    "XDG_CONFIG_HOME": "/tmp/.config",
+}
+
+
+def apply_non_root_tmp_env(env: dict[str, str]) -> dict[str, str]:
+    """Ensure non-root containers have writable HOME and XDG cache/config dirs."""
+    for key, value in NON_ROOT_TMP_ENV.items():
+        env.setdefault(key, value)
+    return env
 
 
 def validate_docker_image(image: str) -> str:
@@ -369,10 +383,19 @@ def _helper_name_from_args(args: Sequence[str]) -> str:
 
 
 def _chown_tree(root: Path, uid: int, gid: int) -> None:
-    os.lchown(root, uid, gid)
+    def _chown_if_mismatched(path: str | os.PathLike[str]) -> None:
+        try:
+            stat_result = os.lstat(path)
+        except OSError:
+            os.lchown(path, uid, gid)
+            return
+        if stat_result.st_uid != uid or stat_result.st_gid != gid:
+            os.lchown(path, uid, gid)
+
+    _chown_if_mismatched(root)
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         for name in (*dirnames, *filenames):
-            os.lchown(os.path.join(dirpath, name), uid, gid)
+            _chown_if_mismatched(os.path.join(dirpath, name))
 
 
 def _is_permission_error(exc: OSError) -> bool:

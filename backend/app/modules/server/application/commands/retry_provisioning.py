@@ -85,6 +85,7 @@ class RetryProvisioningHandler(CommandHandler[RetryProvisioningCommand]):
             minecraft_version=mc_ver,
             mode=server.mode.value,
             event_bus=self._event_bus,
+            new_attempt=True,
         )
         await tracker.complete_step(
             "prepare_workspace",
@@ -95,6 +96,7 @@ class RetryProvisioningHandler(CommandHandler[RetryProvisioningCommand]):
             "download_core",
             f"Preparing {stype} installer...",
         )
+        tracker.retire()
 
         if stype == "forge":
             from app.modules.server.application.services.forge_provisioner import (

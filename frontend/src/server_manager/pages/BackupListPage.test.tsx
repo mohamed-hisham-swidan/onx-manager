@@ -263,6 +263,40 @@ describe("BackupListPage", () => {
     expect(within(table).queryByText("srv-deleted-uuid-99999")).not.toBeInTheDocument();
   });
 
+  it("links server names to server backups without selecting the backup row", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const table = getTable();
+
+    const alphaLinks = within(table).getAllByRole("link", { name: "Alpha" });
+    expect(alphaLinks.length).toBeGreaterThan(0);
+    for (const link of alphaLinks) {
+      expect(link).toHaveAttribute("href", "/servers/srv-1/backups");
+    }
+
+    await user.click(alphaLinks[0]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows the compact stats strip on both tabs with a schedules shortcut", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(screen.getByText("Active schedules")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New Backup" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New Schedule" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "View schedules" }));
+    expect(screen.getByRole("tab", { name: /Schedules/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("Active schedules")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "View schedules" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New Schedule" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New Backup" })).not.toBeInTheDocument();
+  });
+
   it("renders plain-English tier badges, Title Case statuses, and In Progress filter", () => {
     renderPage();
     const table = getTable();
@@ -272,6 +306,7 @@ describe("BackupListPage", () => {
     expect(within(table).getByText("Failed")).toBeInTheDocument();
     expect(within(table).getByText("In Progress")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: /Filters/ }));
     fireEvent.change(screen.getByLabelText("Filter by status"), {
       target: { value: "in_progress" },
     });
@@ -341,10 +376,10 @@ describe("BackupListPage", () => {
       "aria-pressed",
       "true",
     );
-    expect(within(group).getByRole("button", { name: "User Backups (2)" })).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "User (2)" })).toBeInTheDocument();
     expect(within(group).getByRole("button", { name: "System Safety (1)" })).toBeInTheDocument();
 
-    await user.click(within(group).getByRole("button", { name: "User Backups (2)" }));
+    await user.click(within(group).getByRole("button", { name: "User (2)" }));
     expect(within(getTable()).getByText("Alpha")).toBeInTheDocument();
     expect(within(getTable()).getByText("Deleted Server")).toBeInTheDocument();
     expect(within(getTable()).queryByText("Beta")).not.toBeInTheDocument();
@@ -451,7 +486,7 @@ describe("BackupListPage", () => {
     expect(mockRefetchServers).toHaveBeenCalled();
   });
 
-  it("opens BackupDetailsDrawer showing error_message, checksum, and enabled Delete for stale pinned backups", async () => {
+  it("opens BackupDetailsModal showing error_message, checksum, and enabled Delete for stale pinned backups", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -608,7 +643,7 @@ describe("BackupListPage", () => {
     expect(toastSpy).toHaveBeenCalledWith(
       "info",
       "Restore Scheduled",
-      "Server is active. Restore will execute once the server is stopped.",
+      "Server is active. Restore is queued and will apply automatically on the next server start or restart.",
     );
   });
 
@@ -619,6 +654,11 @@ describe("BackupListPage", () => {
     await user.click(screen.getByRole("tab", { name: /Schedules/i }));
     expect(screen.getAllByText("Alpha Daily Snapshot").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText("metrics_collect")).not.toBeInTheDocument();
+    const scheduleServerLinks = screen.getAllByRole("link", { name: "Alpha" });
+    expect(scheduleServerLinks.length).toBeGreaterThan(0);
+    for (const link of scheduleServerLinks) {
+      expect(link).toHaveAttribute("href", "/servers/srv-1/backups");
+    }
 
     // Create a schedule
     await user.click(screen.getByRole("button", { name: /New Schedule/i }));
@@ -632,10 +672,14 @@ describe("BackupListPage", () => {
       }),
     );
 
-    // Delete schedule
-    await user.click(screen.getAllByLabelText("Delete schedule Alpha Daily Snapshot")[0]);
-    const deleteDialog = screen.getByRole("dialog", { name: "Delete schedule?" });
-    await user.click(within(deleteDialog).getByRole("button", { name: "Delete" }));
+    // Delete schedule (two-click inline Sure? confirm, no modal)
+    const deleteBtn = screen.getAllByLabelText("Delete schedule Alpha Daily Snapshot")[0];
+    await user.click(deleteBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteBtn).toHaveTextContent("Sure?");
+    expect(mockDeleteScheduleMutate).not.toHaveBeenCalled();
+
+    await user.click(deleteBtn);
     expect(mockDeleteScheduleMutate).toHaveBeenCalledWith("sched-1", expect.any(Object));
   });
 });

@@ -729,12 +729,20 @@ class TestReconciliationAndAdoptHeal:
         assert await reconcile_servers(repo) == []
         repo.save.assert_not_called()
 
-        # RUNNING confirmed vs crashed
+        # RUNNING confirmed (boot-ready) vs crashed
         s_run = _make_server("s-run", ServerStatus.RUNNING)
         repo.list = AsyncMock(return_value=[s_run])
         with patch(
             "app.modules.server.application.reconciliation.provider_factory.get",
-            return_value=MagicMock(status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING)),
+            return_value=MagicMock(
+                status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING),
+                console=AsyncMock(
+                    return_value=[
+                        '[07:13:45] [Server thread/INFO]: Done (14.3s)! For help, type "help"'
+                    ]
+                ),
+                wait_ready=AsyncMock(return_value=True),
+            ),
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "confirmed"
@@ -801,12 +809,19 @@ class TestReconciliationAndAdoptHeal:
         assert s_prov.status == ServerStatus.BROKEN and res[0]["new_status"] == "broken"
         mock_del.assert_called_once_with(s_prov.deployment.server_directory())
 
-        # CRASHED recovered when container still running
+        # CRASHED recovered when container still running and confirmed boot-ready
         s_cr = _make_server("s-cr", ServerStatus.CRASHED)
         repo.list = AsyncMock(return_value=[s_cr])
         with patch(
             "app.modules.server.application.reconciliation.provider_factory.get",
-            return_value=MagicMock(status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING)),
+            return_value=MagicMock(
+                status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING),
+                console=AsyncMock(
+                    return_value=[
+                        '[07:13:45] [Server thread/INFO]: Done (14.3s)! For help, type "help"'
+                    ]
+                ),
+            ),
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "recovered" and res[0]["new_status"] == "running"
@@ -1113,6 +1128,36 @@ class TestReconciliationAndAdoptHeal:
             await FilesystemReconciliationService(repo=repo_adv).reconcile()
         assert os.path.isabs(s_adv.deployment.root_path)
         assert s_adv.deployment.location_type == LocationType.DOCKER
+
+    async def test_handle_delete_tears_down_exposures_before_repo_delete(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "c6666666666666666666666666666666"
+        gone = _make_server(
+            sid, ServerStatus.STOPPED, name="gone-teardown", root_path=tmp_path / "gone-teardown"
+        )
+        order: list[str] = []
+
+        async def _fake_delete(server_id) -> None:  # type: ignore[no-untyped-def]
+            order.append(f"repo-delete:{server_id}")
+
+        repo = MagicMock(delete=AsyncMock(side_effect=_fake_delete))
+        res = ReconciliationResult()
+        with patch(
+            "app.modules.exposure.application.commands.teardown_server_routes",
+            new_callable=AsyncMock,
+        ) as mock_teardown:
+
+            async def _record_teardown(server_id: str) -> None:
+                order.append(f"teardown:{server_id}")
+
+            mock_teardown.side_effect = _record_teardown
+            await FilesystemReconciliationService(repo=repo)._handle_delete(
+                PlanAction(action=ActionType.DELETE, db_server=gone), res
+            )
+
+        mock_teardown.assert_awaited_once_with(sid)
+        assert order == [f"teardown:{sid}", f"repo-delete:{gone.id}"]
 
 
 # ---------------------------------------------------------------------------
@@ -1502,6 +1547,7 @@ class TestCrashReportsAndBootSignals:
             "[07:11:20] [modloading-worker-0/INFO] [SomeMod/]: Done (1.2s)!",
             "[07:11:21] [Server thread/INFO]: Done (loading 42 recipes)",
             "[07:11:22] [Server thread/INFO]: [SomeMod] Done (1.2s)!",
+            "12:34:56 [INFO] Listening on /0.0.0.0:25577",
         ]
         for ln in false_positives:
             assert matches_boot_done_regex(ln) is False
@@ -1512,7 +1558,6 @@ class TestCrashReportsAndBootSignals:
             'Done (142.345s)! For help, type "help"',
             '[12:34:56 INFO]: Done (42.123s)! For help, type "help"',
             "[00:00:01 INFO]: Done (1.23s)!",
-            "12:34:56 [INFO] Listening on /0.0.0.0:25577",
         ]
         for ln in genuine:
             assert matches_boot_done_regex(ln) is True

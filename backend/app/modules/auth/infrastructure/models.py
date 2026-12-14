@@ -84,6 +84,24 @@ class ApiKeyModel(Base, TimestampMixin):
     is_revoked = Column(Boolean, nullable=False, default=False)
 
 
+class AuthSessionModel(Base, TimestampMixin):
+    __tablename__ = "auth_sessions"
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", name="fk_auth_sessions_user_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    remember_me = Column(Boolean, nullable=False, default=False)
+    last_activity_at = Column(DateTime(timezone=True), nullable=False)
+    idle_expires_at = Column(DateTime(timezone=True), nullable=False)
+    absolute_expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    device_label = Column(String(255), nullable=True)
+
+
 class RefreshTokenModel(Base, TimestampMixin):
     __tablename__ = "refresh_tokens"
 
@@ -91,10 +109,27 @@ class RefreshTokenModel(Base, TimestampMixin):
     user_id = Column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    session_id = Column(
+        String(36),
+        ForeignKey("auth_sessions.id", name="fk_refresh_tokens_session_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     token_hash = Column(String(128), nullable=False, unique=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     is_revoked = Column(Boolean, nullable=False, default=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    replaces_token_id = Column(
+        Integer,
+        ForeignKey(
+            "refresh_tokens.id",
+            name="fk_refresh_tokens_replaces_token_id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+        index=True,
+    )
 
 
 class SystemStateModel(Base, TimestampMixin):
@@ -104,6 +139,8 @@ class SystemStateModel(Base, TimestampMixin):
     initialized = Column(Boolean, nullable=False, default=False)
     access_mode = Column(String(32), nullable=False, default="LOCAL")
     password_configured = Column(Boolean, nullable=False, default=True)
+    require_local_capability = Column(Boolean, nullable=False, default=False)
+    local_authority_epoch = Column(Integer, nullable=False, default=0)
 
 
 class InvitationModel(Base, TimestampMixin):

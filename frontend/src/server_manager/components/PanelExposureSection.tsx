@@ -1,6 +1,14 @@
 import { useState, useMemo, useRef, type KeyboardEvent } from "react";
+import cloudflareLogo from "@/assets/providers/cloudflare.png";
+import playitLogo from "@/assets/providers/playit.png";
 import { usePanelExposure } from "@/server_manager/hooks/usePanelExposure";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
+import {
+  ExposureMethodCards,
+  type ExposureMethodCardItem,
+} from "@/server_manager/components/exposure/ExposureMethodCards";
+import { PasswordVisibilityToggle } from "@/server_manager/components/exposure/ExposurePrimitives";
+import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import { useClipboard } from "@/hooks/useClipboard";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
@@ -8,9 +16,9 @@ import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredential
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Skeleton } from "@/components/Skeleton";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { toast } from "@/stores/toastStore";
-import type { CloudflareModeType, PanelExposureMethodType, PanelExposureResponse } from "@/types";
+import type { ClaimAction, CloudflareModeType, PanelExposureMethodType } from "@/types";
 
 const RESERVED_PANEL_PORTS = new Set([25575, 3306, 5432, 6379, 27017, 9090, 9100]);
 const BLOCKED_PORT_KEYS = new Set(["e", "E", "+", "-", "."]);
@@ -47,43 +55,33 @@ function validateTunnelTokenInput(raw: string): string | null {
   return null;
 }
 
-function EyeIcon({ open }: { open: boolean }) {
-  if (open) {
-    return (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-        <line x1="1" y1="1" x2="23" y2="23" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-      <circle cx="12" cy="12" r="3" />
-    </svg>
-  );
-}
+const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
+  {
+    id: "none",
+    icon: { kind: "icon", name: "lock" },
+    title: "Local Only",
+    description: "Reachable on localhost and LAN only.",
+  },
+  {
+    id: "cloudflare_tunnel",
+    icon: { kind: "image", src: cloudflareLogo, alt: "Cloudflare" },
+    title: "Cloudflare",
+    description: "Encrypted HTTPS tunnel, works behind CGNAT.",
+    badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent shrink-0" },
+  },
+  {
+    id: "playit_http",
+    icon: { kind: "image", src: playitLogo, alt: "playit.gg" },
+    title: "playit.gg",
+    description: "Panel tunnel via the shared playit agent.",
+  },
+  {
+    id: "port_forward",
+    icon: { kind: "icon", name: "port-forward" },
+    title: "Port Forward",
+    description: "Direct access via your router's public IP.",
+  },
+];
 
 export function PanelExposureSection() {
   const { isLocalZeroLogin } = useDeploymentProfile();
@@ -96,7 +94,7 @@ export function PanelExposureSection() {
   const [isRotatingToken, setIsRotatingToken] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
-  const [claimData, setClaimData] = useState<import("@/types").ClaimResponse | null>(null);
+  const [cleanupError, setCleanupError] = useState("");
   const [isCredentialsModalOpen, setIsCredentialsModalOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<(() => Promise<void> | void) | null>(null);
 
@@ -107,6 +105,7 @@ export function PanelExposureSection() {
     updateExposure,
     isUpdating,
     refetch,
+    refetchAgent,
   } = usePanelExposure(draftMethod);
 
   const { copy } = useClipboard();
@@ -119,24 +118,23 @@ export function PanelExposureSection() {
   const activeAddressRef = useRef<HTMLAnchorElement>(null);
 
   // Sync draft state during rendering when panel query data arrives
-  const [syncedPanel, setSyncedPanel] = useState<PanelExposureResponse | null | undefined>(null);
-  if (panel && syncedPanel !== panel) {
-    setSyncedPanel(panel);
-    setDraftMethod(panel.method);
-    if (panel.method === "cloudflare_tunnel") {
-      if (panel.cloudflare_mode === "quick" || panel.ephemeral || panel.cloudflare_tunnel_id === "quick") {
+  useSyncedDraft(panel, false, (syncedPanel) => {
+    setDraftMethod(syncedPanel.method);
+    if (syncedPanel.method === "cloudflare_tunnel") {
+      if (
+        syncedPanel.cloudflare_mode === "quick" ||
+        syncedPanel.ephemeral ||
+        syncedPanel.cloudflare_tunnel_id === "quick"
+      ) {
         setCloudflareMode("quick");
       } else {
         setCloudflareMode("token");
       }
     }
-    if (panel.external_port && !portInput) {
-      setPortInput(String(panel.external_port));
+    if (syncedPanel.external_port && !portInput) {
+      setPortInput(String(syncedPanel.external_port));
     }
-  }
-  if (agent?.claimed && claimData) {
-    setClaimData(null);
-  }
+  });
 
   const portError = validatePortInput(portInput);
   const tokenInputError = validateTunnelTokenInput(cloudflareToken);
@@ -152,33 +150,34 @@ export function PanelExposureSection() {
     }, 50);
   };
 
-  const executeGenerateClaim = async () => {
+  const executeGenerateClaim = async (action: ClaimAction) => {
     try {
       setIsGeneratingClaim(true);
-      const res = await api.generateClaim();
-      setClaimData(res);
-      await refetch();
+      setCleanupError("");
+      await api.generateClaim(action);
+      await Promise.all([refetch(), refetchAgent()]);
       toast("success", "Claim Link Generated", "Authorize with playit.gg to complete setup.");
     } catch (err: unknown) {
       if (isPasswordRequiredError(err)) {
-        setPendingAction(() => () => executeGenerateClaim());
+        setPendingAction(() => () => executeGenerateClaim(action));
         setIsCredentialsModalOpen(true);
         return;
       }
       const msg = err instanceof Error && err.message.trim() ? err.message : "Failed to generate claim link";
+      if (err instanceof ApiError && err.code === "CONFLICT") setCleanupError(msg);
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
     }
   };
 
-  const handleGenerateClaim = async () => {
+  const handleGenerateClaim = async (action: ClaimAction) => {
     if (isLocalZeroLogin) {
-      setPendingAction(() => () => executeGenerateClaim());
+      setPendingAction(() => () => executeGenerateClaim(action));
       setIsCredentialsModalOpen(true);
       return;
     }
-    await executeGenerateClaim();
+    await executeGenerateClaim(action);
   };
 
   const handleResetAgent = async () => {
@@ -394,7 +393,8 @@ export function PanelExposureSection() {
       {/* Header */}
       <div className="border-b border-border-subtle pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-text-primary">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+            <Icon name="globe" size={16} className="text-text-accent" />
             Panel Remote Access
           </h3>
           <p className="text-xs text-text-muted mt-0.5">
@@ -538,7 +538,7 @@ export function PanelExposureSection() {
                 type="button"
                 onClick={() => handleSelectMethod("cloudflare_tunnel")}
                 disabled={isUpdating}
-                className="px-3 py-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-medium transition-colors disabled:opacity-50"
+                className="px-3 py-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-text-accent text-xs font-medium transition-colors disabled:opacity-50"
               >
                 Use Cloudflare Tunnel
               </button>
@@ -557,10 +557,10 @@ export function PanelExposureSection() {
 
       {/* Active Public Address Card */}
       {isCurrentlyActive && publicUrl && (
-        <div className="p-4 rounded-xl bg-status-success-bg border border-status-success-border space-y-3">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-status-success uppercase tracking-wider">
-              Live Public Panel Address
+            <span className="text-xs font-medium text-text-secondary">
+              Provider-reported Panel Address
             </span>
             <div className="flex items-center gap-2">
               {panel?.ephemeral && (
@@ -586,7 +586,7 @@ export function PanelExposureSection() {
               href={publicUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="font-mono text-sm font-semibold text-accent-primary hover:underline flex items-center gap-1.5 break-all"
+              className="font-mono text-sm font-semibold text-text-accent hover:underline flex items-center gap-1.5 break-all"
             >
               <span>{publicUrl}</span>
               <Icon name="external" size={14} />
@@ -658,100 +658,12 @@ export function PanelExposureSection() {
         <span className="text-xs font-medium text-text-muted uppercase tracking-wider">
           Select Exposure Method
         </span>
-        <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3">
-          {/* 1. None */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "none"}
-            onClick={() => handleSelectMethod("none")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "none"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">Local Only</h4>
-              {draftMethod === "none" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Reachable on localhost and LAN only.
-            </p>
-          </button>
-
-          {/* 2. Cloudflare */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "cloudflare_tunnel"}
-            onClick={() => handleSelectMethod("cloudflare_tunnel")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "cloudflare_tunnel"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                <h4 className="text-sm font-semibold text-text-primary">Cloudflare</h4>
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent-primary/12 text-text-accent shrink-0">
-                  Recommended
-                </span>
-              </div>
-              {draftMethod === "cloudflare_tunnel" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Encrypted HTTPS tunnel behind CGNAT.
-            </p>
-          </button>
-
-          {/* 3. playit.gg */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "playit_http"}
-            onClick={() => handleSelectMethod("playit_http")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "playit_http"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">playit.gg</h4>
-              {draftMethod === "playit_http" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Edge tunnel via shared playit agent.
-            </p>
-          </button>
-
-          {/* 4. Port Forward */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "port_forward"}
-            onClick={() => handleSelectMethod("port_forward")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "port_forward"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">Port Forward</h4>
-              {draftMethod === "port_forward" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              UPnP router mapping on public IP.
-            </p>
-          </button>
-        </div>
+        <ExposureMethodCards
+          methods={PANEL_EXPOSURE_METHODS}
+          selectedId={draftMethod}
+          onSelect={(id) => handleSelectMethod(id as PanelExposureMethodType)}
+          gridClassName="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3"
+        />
       </div>
 
       {/* Configuration Panel for Selected Method */}
@@ -804,7 +716,7 @@ export function PanelExposureSection() {
                 onClick={() => setCloudflareMode("token")}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                   cloudflareMode === "token"
-                    ? "bg-accent-primary text-accent-contrast-text shadow-xs"
+                    ? "bg-surface-card text-text-accent shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 }`}
               >
@@ -817,7 +729,7 @@ export function PanelExposureSection() {
                 onClick={() => setCloudflareMode("quick")}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                   cloudflareMode === "quick"
-                    ? "bg-accent-primary text-accent-contrast-text shadow-xs"
+                    ? "bg-surface-card text-text-accent shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 }`}
               >
@@ -849,7 +761,7 @@ export function PanelExposureSection() {
                     href="https://one.dash.cloudflare.com/"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-accent-primary hover:underline"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-text-accent hover:underline"
                   >
                     <span>Open Cloudflare Tunnels</span>
                     <Icon name="external" size={13} />
@@ -874,14 +786,10 @@ export function PanelExposureSection() {
                         : "border-border-default"
                     }`}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken(!showToken)}
-                    aria-label={showToken ? "Hide token" : "Show token"}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary p-1"
-                  >
-                    <EyeIcon open={showToken} />
-                  </button>
+                  <PasswordVisibilityToggle
+                    visible={showToken}
+                    onToggle={() => setShowToken(!showToken)}
+                  />
                 </div>
 
                 {tokenInputError && (
@@ -954,7 +862,7 @@ export function PanelExposureSection() {
               <div className="space-y-4">
                 <div
                   role="note"
-                  className="p-3.5 rounded-lg bg-status-warning-bg border border-status-warning-border flex items-start gap-2.5 text-xs text-status-warning"
+                  className="flex items-start gap-2.5 text-xs text-text-secondary"
                 >
                   <Icon name="info" size={16} className="shrink-0 mt-0.5" />
                   <span>
@@ -977,7 +885,7 @@ export function PanelExposureSection() {
 
                 {isQuickActive && isEnabled && panel?.status === "ACTIVE" && publicUrl && (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-surface-card border border-status-success-border">
-                    <span className="font-mono text-xs text-accent-primary break-all">{publicUrl}</span>
+                    <span className="font-mono text-xs text-text-accent break-all">{publicUrl}</span>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
@@ -991,7 +899,7 @@ export function PanelExposureSection() {
                         href={publicUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded border border-border-default text-xs text-accent-primary hover:bg-surface-hover inline-flex items-center gap-1"
+                        className="px-2.5 py-1 rounded border border-border-default text-xs text-text-accent hover:bg-surface-hover inline-flex items-center gap-1"
                       >
                         <span>Open</span>
                         <Icon name="external" size={12} />
@@ -1034,11 +942,12 @@ export function PanelExposureSection() {
         {draftMethod === "playit_http" && (
           <div className="space-y-4">
             <PlayitClaimCard
-              claimed={Boolean(agent?.claimed)}
-              claimActive={Boolean(!agent?.claimed && (agent?.claim_active || claimData?.claim_code))}
-              claimCode={!agent?.claimed ? claimData?.claim_code : undefined}
-              claimUrl={!agent?.claimed ? claimData?.claim_url : undefined}
-              claimExpiresAt={!agent?.claimed ? (claimData?.expires_at || agent?.claim_expires_at || undefined) : undefined}
+              claimed={Boolean(agent?.claimed) && !isReclaimRequired}
+              claimActive={Boolean(agent?.claim_active)}
+              claimCode={agent?.claim_code}
+              claimUrl={agent?.claim_url}
+              claimExpiresAt={agent?.claim_expires_at}
+              cleanupError={cleanupError}
               onGenerateClaim={handleGenerateClaim}
               isGenerating={isGeneratingClaim}
               onResetAgent={handleResetAgent}
@@ -1163,7 +1072,7 @@ export function PanelExposureSection() {
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary leading-relaxed">
-            Disabling panel exposure will tear down the active tunnel and close public network access to this panel. You will still be able to connect locally.
+            This turns off the managed Panel Exposure route. Direct or manually configured ingress is separate.
           </p>
 
           <div className="flex justify-end gap-3 pt-2">

@@ -43,15 +43,15 @@ describe("ProjectCard", () => {
     expect(screen.getByText("Essential commands")).toBeInTheDocument();
   });
 
-  it("caps the tag pills and renders a +N overflow linking to the detail page", () => {
+  it("keeps the platform summary short and links the title to details", () => {
     renderCard();
     expect(screen.getByText("Paper")).toBeInTheDocument();
     expect(screen.getByText("Spigot")).toBeInTheDocument();
     expect(screen.getByText("Server-side")).toBeInTheDocument();
     expect(screen.queryByText("management")).not.toBeInTheDocument();
 
-    const overflow = screen.getByRole("link", { name: "2 more tags" });
-    expect(overflow).toHaveAttribute("href", "/marketplace/essentialsx");
+    expect(screen.queryByRole("link", { name: /more tags/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "EssentialsX" })).toHaveAttribute("href", "/marketplace/essentialsx");
   });
 
   it("shows all pills when the tag count is under the cap", () => {
@@ -62,12 +62,14 @@ describe("ProjectCard", () => {
     expect(screen.queryByRole("link", { name: /more tags/ })).not.toBeInTheDocument();
   });
 
-  it("renders a larger overflow count for tag-heavy projects", () => {
+  it("summarizes three platforms without an overflow counter", () => {
     renderCard({
       ...mockProject,
       loaders: ["paper", "spigot", "purpur", "folia", "bukkit"],
     });
-    expect(screen.getByText("+5")).toBeInTheDocument();
+    expect(screen.getByText("Purpur")).toBeInTheDocument();
+    expect(screen.queryByText("Folia")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\+\d+/)).not.toBeInTheDocument();
   });
 
   it("renders formatted downloads, follows and relative updated time", () => {
@@ -79,8 +81,15 @@ describe("ProjectCard", () => {
 
   it("links to the project detail page preserving search params", () => {
     renderCard(mockProject, new URLSearchParams("q=essentials&type=plugin"));
-    const link = screen.getByRole("link", { name: /EssentialsX/ });
-    expect(link).toHaveAttribute("href", "/marketplace/essentialsx?q=essentials&type=plugin");
+    const links = screen.getAllByRole("link", { name: /EssentialsX/ });
+    expect(links).toHaveLength(2);
+    for (const link of links) {
+      expect(link).toHaveAttribute("href", "/marketplace/essentialsx?q=essentials&type=plugin");
+    }
+    expect(screen.getByRole("link", { name: "View EssentialsX details" })).toHaveAttribute(
+      "href",
+      "/marketplace/essentialsx?q=essentials&type=plugin",
+    );
   });
 
   it("shows Installed badge and Reinstall button when isInstalled is true", () => {

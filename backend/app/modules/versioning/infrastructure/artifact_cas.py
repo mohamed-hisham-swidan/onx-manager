@@ -102,7 +102,9 @@ class ArtifactCas:
 
         if not self._root.exists(follow_symlinks=False):
             if not create:
-                raise CasBlobNotFoundError("CAS root does not exist", root=root_str[:128])
+                raise CasBlobNotFoundError(
+                    "CAS root does not exist", details={"root": root_str[:128]}
+                )
             parent = self._root.parent
             if not parent.is_dir() or parent.is_symlink():
                 raise CasWriteError("Parent of CAS root is not an existing directory")

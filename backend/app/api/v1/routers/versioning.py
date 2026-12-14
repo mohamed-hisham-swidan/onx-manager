@@ -26,8 +26,6 @@ from app.api.v1.schemas.versioning import (
     AllocatePortSetRequest,
     AutoCommitLiveChangesRequest,
     AutoCommitLiveChangesResponse,
-    BotSettingsRequest,
-    BotSettingsResponse,
     BranchConsoleCommandRequest,
     BranchConsoleCommandResponse,
     BranchConsoleLogsResponse,
@@ -57,7 +55,6 @@ from app.api.v1.schemas.versioning import (
     DynamicClassCEntryResponse,
     DynamicClassCResetRequest,
     DynamicClassCResetResponse,
-    EvidenceBundleResponse,
     ExtractSecretHttpRequest,
     ExtractSecretResponse,
     GenerateGitHubDeployKeyRequest,
@@ -85,7 +82,6 @@ from app.api.v1.schemas.versioning import (
     RollbackRefreshHttpRequest,
     RollbackRefreshResponse,
     RotateGitHubCredentialsRequest,
-    RunIsolatedTestRequest,
     SaveBranchDataTemplateRequest,
     ScanLiveChangesRequest,
     ScanLiveChangesResponse,
@@ -99,13 +95,12 @@ from app.api.v1.schemas.versioning import (
     StopBranchRunRequest,
     StopBranchRunResponse,
     TagResponse,
-    TestDefinitionCreateRequest,
-    TestDefinitionResponse,
-    TestDefinitionUpdateRequest,
-    TestRunResponse,
+    VersioningSettingsRequest,
+    VersioningSettingsResponse,
     WriteMaterializedFileRequest,
     WriteMaterializedFileResponse,
 )
+from app.core.authorization import ROLE_ADMIN, is_owner_context
 from app.core.command_bus import CommandBus
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
@@ -114,10 +109,12 @@ from app.core.exceptions import (
     InfrastructureError,
     MaterializationFileTooLargeError,
     NotFoundError,
+    PermissionDenied,
     ValidationError,
 )
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
+from app.core.settings_store import effective_startup_timeout
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application import (
     ArchiveBranchCommand,
@@ -127,11 +124,8 @@ from app.modules.versioning.application import (
     CreateCommitCommand,
     CreateMaterializationCommand,
     CreateTagCommand,
-    CreateTestDefinitionCommand,
     DeleteBranchCommand,
-    DeleteTestDefinitionCommand,
     DiffCommitsQuery,
-    DiscardTestCommand,
     DismissImportReviewCommand,
     GetBranchHistoryQuery,
     GetBranchProtectionQuery,
@@ -142,32 +136,30 @@ from app.modules.versioning.application import (
     GetServerBranchesQuery,
     GetServerTagQuery,
     GetServerTagsQuery,
-    GetServerTestRunsQuery,
-    GetTestDefinitionQuery,
-    GetTestRunEvidenceQuery,
-    GetTestStatusQuery,
-    ListTestDefinitionsQuery,
     MergeCommitsCommand,
     RemoveBranchProtectionCommand,
     RemoveMaterializationCommand,
     RevertImportReviewCommand,
-    RunIsolatedTestCommand,
     ScanLiveChangesQuery,
     SetBranchProtectionCommand,
     SetMaterializationEditModeCommand,
-    UpdateTestDefinitionCommand,
     WriteMaterializedFileCommand,
+)
+from app.modules.versioning.application.edit_preview import (
+    EditPreview,
+    EditSelection,
+    preview_server_edit,
 )
 from app.modules.versioning.application.github_sync_service import (
     MAX_WEBHOOK_PAYLOAD_BYTES,
 )
 from app.modules.versioning.application.refresh_orchestrator import (
     ConfirmUpgradeCommand,
+    ManualRuntimeOverride,
     RefreshServerCommand,
     ReleaseRefreshPinsCommand,
     RollbackRefreshCommand,
 )
-from app.modules.versioning.infrastructure.config_resolver import BotConfigResolver
 from app.modules.versioning.infrastructure.models import ServerDataTemplateModel
 from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from app.modules.versioning.infrastructure.storage_probe import StorageCapabilityProbe
@@ -226,7 +218,7 @@ def get_branch_runtime_service() -> Any:
     return _branch_runtime_service
 
 
-# --- P5-3 GitHub sync DI & helpers ------------------------------------------
+# --- GitHub sync DI & helpers ------------------------------------------
 
 
 def create_github_sync_service(
@@ -418,7 +410,7 @@ async def _read_bounded_webhook_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-# --- P4-3 helpers -----------------------------------------------------------
+# --- Branch runtime and activity helpers ------------------------------------
 
 
 def _as_iso(value: Any) -> str:
@@ -585,7 +577,9 @@ async def _execute_live_data_template_clone(
     from app.modules.versioning.infrastructure.data_templates import DataTemplateService
 
     props = _read_server_properties(server_root)
-    rcon_port = _read_persisted_rcon_port(server_root) or int(props.get("rcon.port", "25575") or 25575)
+    rcon_port = _read_persisted_rcon_port(server_id, server_root) or int(
+        props.get("rcon.port", "25575") or 25575
+    )
     rcon_password = props.get("rcon.password", "")
     container_name = _server_container_name(server, server_id)
     status_text = str(getattr(server.status, "value", server.status)).upper()
@@ -729,6 +723,72 @@ async def _execute_data_template_clone(
         raise
 
 
+def _tracked_actor_id(current_user: dict[str, Any]) -> str:
+    return str(
+        current_user.get("user_id") or current_user.get("id") or current_user.get("sub") or ""
+    )
+
+
+async def _begin_tracked_operation(
+    event_bus: EventBus | None,
+    *,
+    op_type: str,
+    server_id: str,
+    actor_id: str,
+    metadata: dict[str, Any],
+) -> tuple[Any, str | None]:
+    """Create a top-level tracked operation for a standalone router action.
+
+    Tracking is best-effort: if the operation cannot be recorded, the user
+    action still proceeds and the command handlers enforce their own guards.
+    Internal flows that bypass this router never create these operations.
+    """
+    try:
+        from app.modules.operations.application.services.operation_service import (
+            get_operation_service,
+        )
+
+        eff_bus = event_bus if event_bus is not None else await get_event_bus()
+        op_service = get_operation_service(eff_bus)
+        op = await op_service.create_operation(
+            type=op_type,
+            target_type="server",
+            target_id=server_id,
+            actor_id=actor_id,
+            timeout_seconds=600,
+            metadata=metadata,
+            initial_steps=[{"step_id": "MAIN", "sequence": 1, "message_key": metadata.get("kind")}],
+        )
+        with contextlib.suppress(Exception):
+            await op_service.start_step(op.id, "MAIN")
+        return op_service, op.id
+    except Exception:
+        logger.warning(
+            "Could not create tracked operation %s for server %s",
+            op_type,
+            server_id,
+            exc_info=True,
+        )
+        return None, None
+
+
+async def _finish_tracked_operation(
+    op_service: Any,
+    operation_id: str | None,
+    *,
+    failed: bool,
+    error: str = "",
+) -> None:
+    if op_service is None or not operation_id:
+        return
+    with contextlib.suppress(Exception):
+        if failed:
+            await op_service.fail_operation(operation_id, "OPERATION_FAILED", error)
+        else:
+            await op_service.complete_step(operation_id, "MAIN")
+            await op_service.complete_operation(operation_id)
+
+
 @router.get("/branches", response_model=list[BranchResponse])
 async def list_branches(
     server_id: str,
@@ -745,15 +805,34 @@ async def create_branch(
     body: CreateBranchRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> dict[str, Any]:
+    from app.modules.operations.domain.enums import OperationType
+
+    op_service, operation_id = await _begin_tracked_operation(
+        event_bus,
+        op_type=OperationType.CREATE_BRANCH.value,
+        server_id=server_id,
+        actor_id=_tracked_actor_id(_current_user),
+        metadata={"kind": "create_branch", "branch": body.name},
+    )
     cmd = CreateBranchCommand(
         server_id=server_id,
         name=body.name,
         head_commit_id=body.head_commit_id,
         from_commit=body.from_commit,
+        move_dirty_from=body.move_dirty_from,
     )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
+    try:
+        res = await command_bus.send(cmd)
+        data = check_command_result(res)
+    except Exception as exc:
+        await _finish_tracked_operation(op_service, operation_id, failed=True, error=str(exc))
+        raise
+    await _finish_tracked_operation(op_service, operation_id, failed=False)
+    if isinstance(data, dict) and operation_id:
+        data["operation_id"] = operation_id
+    return data
 
 
 @router.post("/branches/{name}/archive", response_model=dict[str, Any])
@@ -798,7 +877,9 @@ async def set_branch_protection(
     name: str,
     body: SetBranchProtectionRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:branch:protect"))],
+    _current_user: Annotated[
+        dict, Depends(require_versioning_permission("server:version:branch:protect"))
+    ],
 ) -> BranchProtectionResponse:
     policy_dict = body.policy.model_dump() if body.policy else None
     cmd = SetBranchProtectionCommand(
@@ -821,7 +902,9 @@ async def remove_branch_protection(
     server_id: str,
     name: str,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:branch:protect"))],
+    _current_user: Annotated[
+        dict, Depends(require_versioning_permission("server:version:branch:protect"))
+    ],
 ) -> BranchProtectionResponse:
     cmd = RemoveBranchProtectionCommand(server_id=server_id, branch_name=name)
     res = await command_bus.send(cmd)
@@ -889,7 +972,8 @@ def _effective_commit_permissions(current_user: dict[str, Any]) -> list[str]:
 
     perms = list(current_user.get("permissions", []))
     if (
-        (current_user.get("db_resolved") or is_admin_or_owner_context(current_user))
+        current_user.get("auth_type") != "api_key"
+        and is_admin_or_owner_context(current_user)
         and "server:version:branch:bypass_protection" not in perms
     ):
         perms.append("server:version:branch:bypass_protection")
@@ -917,13 +1001,135 @@ async def create_commit(
     return check_command_result(res)
 
 
+async def _dispatch_live_sync_after_main_merge(
+    *,
+    server_id: str,
+    commit_id: str,
+    current_user: dict[str, Any],
+    command_bus: CommandBus,
+    event_bus: EventBus | None,
+) -> dict[str, Any]:
+    """Apply a just-merged ``main`` to the live directory when it is safe.
+
+    The live server directory is what actually boots, so a merge into
+    ``main`` must not leave it silently stale: when the server is stopped
+    the merged tree is deployed immediately through the same tracked,
+    rollback-safe refresh used by the manual deploy action. When the
+    server is running (or the saved/live comparison needs an operator
+    choice) the merge is reported as pending so the UI can offer to apply
+    it later instead of misleading the operator.
+    """
+    pending: dict[str, Any] = {"live_sync": "pending"}
+    try:
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, server_id)
+            status = str(getattr(row, "status", "") or "").upper()
+        if status not in ("STOPPED", "CREATED"):
+            return {
+                **pending,
+                "server_running": True,
+                "live_sync_reason": (
+                    "Server is running; stop it before applying merged "
+                    "changes to the live server."
+                ),
+            }
+
+        from app.core.host_state import resolve_host_state_layout
+
+        preview = await preview_server_edit(
+            resolve_host_state_layout(), server_id, "deploy", commit_id
+        )
+        conflicting = [
+            entry for entry in preview.entries if entry.action == "conflict"
+        ]
+        if conflicting:
+            count = len(conflicting)
+            return {
+                **pending,
+                "server_running": False,
+                "live_sync_reason": (
+                    f"{count} conflicting file(s) need confirmation before "
+                    "applying to the live server."
+                ),
+                "conflicting_files": [
+                    path
+                    for entry in conflicting
+                    if (path := getattr(entry, "path", None))
+                ],
+            }
+
+        resp = await post_refresh(
+            server_id,
+            RefreshServerHttpRequest(
+                edit_selection=EditSelection(preview_id=preview.preview_id, choices={}),
+                target_main_sha=commit_id,
+                background=True,
+                run_health_gate=False,
+            ),
+            command_bus,
+            current_user,
+            None,  # type: ignore[arg-type]
+            event_bus,
+        )
+        return {
+            "live_sync": "applied",
+            "server_running": False,
+            "operation_id": resp.operation_id,
+        }
+    except Exception as exc:  # noqa: BLE001 - the merge already succeeded; never fail it here
+        logger.warning(
+            "Automatic live sync after merge to main could not be dispatched for server %s",
+            server_id,
+            exc_info=True,
+        )
+        error_code = getattr(exc, "code", None)
+        if not isinstance(error_code, str) or not error_code:
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                code_value = details.get("code")
+                error_code = code_value if isinstance(code_value, str) and code_value else None
+            else:
+                error_code = None
+        detail_text = " ".join(str(exc).split())[:200]
+        reason = (
+            "Merged changes could not be applied to the live server automatically; "
+            "apply them manually before starting the server."
+        )
+        if error_code and detail_text:
+            reason = f"{reason} ({error_code}: {detail_text})"
+        elif error_code:
+            reason = f"{reason} ({error_code})"
+        elif detail_text:
+            reason = f"{reason} ({detail_text})"
+        return {
+            **pending,
+            "live_sync_reason": reason,
+            "live_sync_error_code": error_code,
+        }
+
+
 @router.post("/commits/merge", response_model=dict[str, Any], status_code=201)
 async def merge_commits_endpoint(
     server_id: str,
     body: MergeCommitsRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> dict[str, Any]:
+    from app.modules.operations.domain.enums import OperationType
+
+    op_service, operation_id = await _begin_tracked_operation(
+        event_bus,
+        op_type=OperationType.MERGE_BRANCH.value,
+        server_id=server_id,
+        actor_id=_tracked_actor_id(_current_user),
+        metadata={
+            "kind": "merge_branch",
+            "branch": body.target_branch_name,
+            "target_branch": body.target_branch_name,
+            "source_branch": body.source_branch_name,
+        },
+    )
     author_id = body.author_id or _current_user.get("sub")
     cmd = MergeCommitsCommand(
         server_id=server_id,
@@ -936,9 +1142,30 @@ async def merge_commits_endpoint(
         force_reason=body.force_reason,
         caller_permissions=_effective_commit_permissions(_current_user),
         on_dirty=body.on_dirty,
+        source_branch_name=body.source_branch_name,
     )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
+    try:
+        res = await command_bus.send(cmd)
+        data = check_command_result(res)
+    except Exception as exc:
+        await _finish_tracked_operation(op_service, operation_id, failed=True, error=str(exc))
+        raise
+    await _finish_tracked_operation(op_service, operation_id, failed=False)
+    if isinstance(data, dict) and operation_id:
+        data["merge_operation_id"] = operation_id
+    if body.target_branch_name == "main":
+        commit_id = str(data.get("commit_id") or res.entity_id or "")
+        if commit_id:
+            data.update(
+                await _dispatch_live_sync_after_main_merge(
+                    server_id=server_id,
+                    commit_id=commit_id,
+                    current_user=_current_user,
+                    command_bus=command_bus,
+                    event_bus=event_bus,
+                )
+            )
+    return data
 
 
 @router.post("/tags", response_model=dict[str, Any], status_code=201)
@@ -980,163 +1207,11 @@ async def get_tag(
     return TagResponse(**tag)
 
 
-@router.post("/tests", response_model=dict[str, Any], status_code=202)
-async def run_isolated_test(
-    server_id: str,
-    body: RunIsolatedTestRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:execute"))],
-) -> dict[str, Any]:
-    cmd = RunIsolatedTestCommand(
-        server_id=server_id,
-        commit_id=body.commit_id,
-        bot_count=body.bot_count,
-        duration_minutes=body.duration_minutes,
-        placement_mode=body.placement_mode,
-        bot_tech=body.bot_tech,
-        test_definition_id=body.test_definition_id,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/tests", response_model=list[TestRunResponse])
-async def list_test_runs(
-    server_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-    limit: int = Query(default=50, ge=1, le=100),
-) -> list[TestRunResponse]:
-    data = await query_bus.ask(GetServerTestRunsQuery(server_id=server_id, limit=limit))
-    return [TestRunResponse(**item) for item in data]
-
-
-@router.get("/tests/{test_id}", response_model=TestRunResponse)
-async def get_test_status(
-    server_id: str,
-    test_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> TestRunResponse:
-    data = await query_bus.ask(GetTestStatusQuery(server_id=server_id, test_id=test_id))
-    return TestRunResponse(**data)
-
-
-@router.get("/tests/{test_id}/evidence", response_model=EvidenceBundleResponse)
-async def get_test_run_evidence(
-    server_id: str,
-    test_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> EvidenceBundleResponse:
-    data = await query_bus.ask(GetTestRunEvidenceQuery(server_id=server_id, test_id=test_id))
-    return EvidenceBundleResponse(**data)
-
-
-@router.post("/tests/{test_id}/discard", response_model=dict[str, Any])
-async def discard_test(
-    server_id: str,
-    test_id: str,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:execute"))],
-) -> dict[str, Any]:
-    cmd = DiscardTestCommand(server_id=server_id, test_id=test_id)
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/test-definitions", response_model=list[TestDefinitionResponse])
-async def list_test_definitions(
-    server_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> list[TestDefinitionResponse]:
-    data = await query_bus.ask(ListTestDefinitionsQuery(server_id=server_id))
-    return [TestDefinitionResponse(**item) for item in data]
-
-
-@router.post("/test-definitions", response_model=dict[str, Any], status_code=201)
-async def create_test_definition(
-    server_id: str,
-    body: TestDefinitionCreateRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = CreateTestDefinitionCommand(
-        server_id=server_id,
-        name=body.name,
-        description=body.description,
-        server_type=body.server_type,
-        bot_technology=body.bot_technology,
-        bot_count=body.bot_count,
-        duration_seconds=body.duration_seconds,
-        join_stagger_seconds=body.join_stagger_seconds,
-        connect_grace_seconds=body.connect_grace_seconds,
-        placement_mode=body.placement_mode,
-        assertion_rules=body.assertion_rules,
-        timeout_seconds=body.timeout_seconds,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/test-definitions/{id}", response_model=TestDefinitionResponse)
-async def get_test_definition(
-    server_id: str,
-    id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> TestDefinitionResponse:
-    data = await query_bus.ask(GetTestDefinitionQuery(server_id=server_id, definition_id=id))
-    if data is None:
-        raise HTTPException(status_code=404, detail=f"Test definition '{id}' not found")  # noqa: B904
-    return TestDefinitionResponse(**data)
-
-
-@router.put("/test-definitions/{id}", response_model=dict[str, Any])
-async def update_test_definition(
-    server_id: str,
-    id: str,
-    body: TestDefinitionUpdateRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = UpdateTestDefinitionCommand(
-        server_id=server_id,
-        definition_id=id,
-        name=body.name,
-        description=body.description,
-        server_type=body.server_type,
-        bot_technology=body.bot_technology,
-        bot_count=body.bot_count,
-        duration_seconds=body.duration_seconds,
-        join_stagger_seconds=body.join_stagger_seconds,
-        connect_grace_seconds=body.connect_grace_seconds,
-        placement_mode=body.placement_mode,
-        assertion_rules=body.assertion_rules,
-        timeout_seconds=body.timeout_seconds,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.delete("/test-definitions/{id}", response_model=dict[str, Any])
-async def delete_test_definition(
-    server_id: str,
-    id: str,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = DeleteTestDefinitionCommand(server_id=server_id, definition_id=id)
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/settings", response_model=BotSettingsResponse)
-async def get_bot_settings(
+@router.get("/settings", response_model=VersioningSettingsResponse)
+async def get_versioning_settings(
     server_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> BotSettingsResponse:
+) -> VersioningSettingsResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
         if not server:
@@ -1147,11 +1222,6 @@ async def get_bot_settings(
             parse_retention_policy as _parse_retention,
         )
         from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
-
-        resolved = BotConfigResolver.resolve_config(
-            server_type=server.server_type,
-            server_bot_settings=stored,
-        )
 
         lease = await session.get(ServerRepoLeaseModel, server_id)
         retention = (
@@ -1164,57 +1234,38 @@ async def get_bot_settings(
         except Exception:
             retention = "until_health_gate"
 
-        return BotSettingsResponse(
+        return VersioningSettingsResponse(
             server_id=server_id,
-            bot_count=stored.get("bot_count"),
-            duration_minutes=stored.get("duration_minutes"),
-            bot_tech=stored.get("bot_tech"),
-            placement_mode=stored.get("placement_mode"),
-            effective_bot_count=resolved.bot_count,
-            effective_duration_minutes=resolved.duration_minutes,
-            effective_bot_tech=resolved.bot_tech.value,
-            effective_placement_mode=resolved.placement_mode.value,
             previous_tree_retention=retention,
         )
 
 
-@router.put("/settings", response_model=BotSettingsResponse)
-async def update_bot_settings(
+@router.put("/settings", response_model=VersioningSettingsResponse)
+async def update_versioning_settings(
     server_id: str,
-    body: BotSettingsRequest,
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> BotSettingsResponse:
+    body: VersioningSettingsRequest,
+    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+) -> VersioningSettingsResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
         if not server:
             raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
-
-        stored = server.bot_verification_settings or {}
-        new_settings = dict(stored)
-        if body.bot_count is not None:
-            new_settings["bot_count"] = body.bot_count
-        if body.duration_minutes is not None:
-            new_settings["duration_minutes"] = body.duration_minutes
-        if body.bot_tech is not None:
-            new_settings["bot_tech"] = body.bot_tech
-        if body.placement_mode is not None:
-            new_settings["placement_mode"] = body.placement_mode
 
         from app.modules.versioning.application.refresh_orchestrator import (
             parse_retention_policy as _parse_retention,
         )
         from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
 
-        retention_value = "until_health_gate"
+        lease = await session.get(ServerRepoLeaseModel, server_id)
+        retention_value = (
+            lease.previous_tree_retention if lease is not None else "until_health_gate"
+        )
         if body.previous_tree_retention is not None:
             try:
                 normalized, _ = _parse_retention(body.previous_tree_retention)
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc  # noqa: B904
-            new_settings["previous_tree_retention"] = normalized
             retention_value = normalized
-
-            lease = await session.get(ServerRepoLeaseModel, server_id)
             if lease is None:
                 lease = ServerRepoLeaseModel(
                     server_id=server_id, previous_tree_retention=normalized
@@ -1222,29 +1273,10 @@ async def update_bot_settings(
                 session.add(lease)
             else:
                 lease.previous_tree_retention = normalized
+            await session.commit()
 
-        server.bot_verification_settings = new_settings
-        await session.commit()
-
-        resolved = BotConfigResolver.resolve_config(
-            server_type=server.server_type,
-            server_bot_settings=new_settings,
-        )
-
-        lease = await session.get(ServerRepoLeaseModel, server_id)
-        if lease is not None:
-            retention_value = lease.previous_tree_retention
-
-        return BotSettingsResponse(
+        return VersioningSettingsResponse(
             server_id=server_id,
-            bot_count=new_settings.get("bot_count"),
-            duration_minutes=new_settings.get("duration_minutes"),
-            bot_tech=new_settings.get("bot_tech"),
-            placement_mode=new_settings.get("placement_mode"),
-            effective_bot_count=resolved.bot_count,
-            effective_duration_minutes=resolved.duration_minutes,
-            effective_bot_tech=resolved.bot_tech.value,
-            effective_placement_mode=resolved.placement_mode.value,
             previous_tree_retention=retention_value,
         )
 
@@ -1253,7 +1285,6 @@ async def update_bot_settings(
 async def get_preflight_status(
     server_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-    bot_count: int = Query(default=10, ge=0),
 ) -> PreflightResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
@@ -1264,10 +1295,7 @@ async def get_preflight_status(
 
     reflink_ok = StorageCapabilityProbe.probe_path(server_dir) if server_dir else False
 
-    headroom = ResourcePreflightProbe.check_headroom(
-        bot_count=bot_count,
-        server_type=server_type,
-    )
+    headroom = ResourcePreflightProbe.check_headroom(server_type=server_type)
 
     error_msg = None
     if not headroom.passed:
@@ -1497,7 +1525,7 @@ async def revert_import_review(
     return ImportReviewActionResponse(**data)
 
 
-# --- P3-4 Batch B: refresh / rollback / confirm / release-pins ---
+# --- refresh / rollback / confirm / release-pins ---
 
 
 @router.get("/refresh", response_model=RefreshStateResponse)
@@ -1511,10 +1539,19 @@ async def get_refresh_state(
     from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
     from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
 
+    server_root_path: str | None = None
     async with database.session_factory() as session:
         server_repo = SQLServerRepository(session)
         try:
-            await server_repo.get(ServerId(server_id))
+            _server = await server_repo.get(ServerId(server_id))
+            _deployment = getattr(_server, "deployment", None)
+            if _deployment is not None:
+                with contextlib.suppress(Exception):
+                    server_root_path = str(_deployment.server_directory())
+            if not server_root_path:
+                _root_path = getattr(_server, "root_path", None)
+                if _root_path:
+                    server_root_path = str(_root_path)
         except Exception:
             raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
         from app.core.host_state import resolve_host_state_layout as _rhl
@@ -1577,23 +1614,16 @@ async def get_refresh_state(
         deployed = await journal_repo.get_latest_deployed_for_server(server_id)
         if deployed is not None and deployed.target_main_sha:
             live_commit_sha = deployed.target_main_sha
-    if live_commit_sha is None and latest is None:
-        # No journal at all: the only truth available is main's head.
+    main_sync_state: str | None = None
+    if server_root_path and active is None:
         with contextlib.suppress(Exception):
-            import subprocess as _sp
+            from app.modules.server.application.commands.start_server import (
+                _evaluate_main_forward_sync,
+            )
 
-            repo_git = _rhl().repo_dir(server_id) / "repo.git"
-            if repo_git.is_dir():
-                head = await asyncio.to_thread(
-                    _sp.run,
-                    ["git", "--git-dir", str(repo_git), "rev-parse", "--verify", "--quiet",
-                     "refs/heads/main^{commit}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if head.returncode == 0 and head.stdout.strip():
-                    live_commit_sha = head.stdout.strip()
+            _decision = await _evaluate_main_forward_sync(server_id, Path(server_root_path))
+            if _decision.action in ("current", "sync", "conflict", "dirty_main", "diverged"):
+                main_sync_state = _decision.action
     return RefreshStateResponse(
         server_id=server_id,
         active_journal=active_s,
@@ -1602,6 +1632,49 @@ async def get_refresh_state(
         can_rollback=can_rollback,
         previous_tree_retention=retention,
         live_commit_sha=live_commit_sha,
+        main_sync_state=main_sync_state,  # type: ignore[arg-type]
+    )
+
+
+def _manual_runtime_override(
+    body: RefreshServerHttpRequest | RollbackRefreshHttpRequest, actor: dict,
+) -> ManualRuntimeOverride | None:
+    if not body.allow_unknown_runtime_override:
+        return None
+    roles = {str(role).lower() for role in actor.get("roles", [])}
+    if actor.get("auth_type") == "api_key" or not (
+        ROLE_ADMIN in roles or is_owner_context(actor)
+    ):
+        raise PermissionDenied("Runtime liveness override requires an interactive Admin or Owner")
+    if body.background:
+        raise ValidationError(
+            "Runtime liveness override is only available for manual foreground maintenance",
+            field="allow_unknown_runtime_override",
+        )
+    reason = (body.runtime_override_reason or "").strip()
+    if not reason:
+        raise ValidationError(
+            "Provide a reason confirming the server is stopped",
+            field="runtime_override_reason",
+        )
+    actor_id = str(actor.get("user_id") or actor.get("id") or "")
+    if not actor_id:
+        raise PermissionDenied("Runtime liveness override requires an identified operator")
+    override = ManualRuntimeOverride(actor_id=actor_id, reason=reason)
+    override.require_offline(body.run_health_gate)
+    return override
+
+
+@router.get("/refresh/preview", response_model=EditPreview)
+async def get_refresh_preview(
+    server_id: str,
+    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    target_main_sha: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> EditPreview:
+    from app.core.host_state import resolve_host_state_layout
+
+    return await preview_server_edit(
+        resolve_host_state_layout(), server_id, "deploy", target_main_sha
     )
 
 
@@ -1624,6 +1697,7 @@ async def post_refresh(
         parse_retention_policy,
     )
 
+    runtime_override = _manual_runtime_override(body, _current_user)
     layout = resolve_host_state_layout()
     async with database.session_factory() as session:
         server_repo = SQLServerRepository(session)
@@ -1745,17 +1819,16 @@ async def post_refresh(
                 lease.previous_tree_retention if lease is not None else "until_health_gate"
             )
 
-    export_bytes = 0
-    if staging_dir.exists():
-        for root, _, files in os.walk(staging_dir):
-            for f in files:
+    def _measure_export() -> int:
+        total = 0
+        source_dir = staging_dir if staging_dir.exists() else live_dir
+        for root, _, files in os.walk(source_dir):
+            for name in files:
                 with contextlib.suppress(OSError):
-                    export_bytes += (Path(root) / f).stat().st_size
-    elif live_dir.exists():
-        for root, _, files in os.walk(live_dir):
-            for f in files:
-                with contextlib.suppress(OSError):
-                    export_bytes += (Path(root) / f).stat().st_size
+                    total += (Path(root) / name).stat().st_size
+        return total
+
+    export_bytes = await asyncio.to_thread(_measure_export)
 
     deployed_lockfile = None
     target_lockfile = None
@@ -1806,6 +1879,134 @@ async def post_refresh(
                     LockfileService(layout).read, server_id
                 )
 
+    # Forward restore: restoring a historical ancestor of main creates a new
+    # forward commit on main carrying the target tree, instead of rewinding
+    # the main ref. The live tree only changes when apply_to_live is true.
+    reset_main_ref_to: str | None = None
+    restore_commit_sha: str | None = None
+    if body.target_main_sha and target_main_sha and repo_dir.is_dir():
+        _main_head_res = await asyncio.to_thread(
+            _sp.run,
+            [
+                "git",
+                "--git-dir",
+                str(repo_dir),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/main^{commit}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        _main_head_sha = (
+            _main_head_res.stdout.strip()
+            if _main_head_res.returncode == 0 and _main_head_res.stdout.strip()
+            else None
+        )
+        if _main_head_sha and target_main_sha != _main_head_sha:
+            _anc_res = await asyncio.to_thread(
+                _sp.run,
+                [
+                    "git",
+                    "--git-dir",
+                    str(repo_dir),
+                    "merge-base",
+                    "--is-ancestor",
+                    target_main_sha,
+                    _main_head_sha,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if _anc_res.returncode == 0:
+                from app.modules.versioning.application.refresh_operation import (
+                    cas_search_roots,
+                    missing_required,
+                    verify_local_cache,
+                )
+
+                _artifacts = await asyncio.to_thread(
+                    verify_local_cache,
+                    layout,
+                    target_lockfile,
+                    cas_search_roots(live_dir),
+                )
+                _missing = missing_required(_artifacts)
+                if _missing:
+                    _names = ", ".join(str(a.get("name")) for a in _missing[:6])
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail=(
+                            "Required artifacts for the restore target are missing "
+                            f"from the local cache: {_names}"
+                        ),
+                    )
+                from app.modules.versioning.infrastructure.git_merge import (
+                    GitMergeService,
+                )
+
+                _restore_result = await asyncio.to_thread(
+                    GitMergeService(layout).create_forward_restore_commit,
+                    server_id,
+                    live_dir,
+                    target_main_sha,
+                    f"Restore main to {target_main_sha[:8]}",
+                )
+                restore_commit_sha = _restore_result.commit_id
+                if restore_commit_sha != _main_head_sha:
+                    from sqlalchemy import select as _sa_select
+
+                    from app.modules.versioning.infrastructure.git_commit_identity import (
+                        ensure_server_commit,
+                        manifest_dict,
+                    )
+                    from app.modules.versioning.infrastructure.models import (
+                        ServerBranchModel as _BranchModel,
+                    )
+
+                    _loader_id = str(
+                        getattr(getattr(target_lockfile, "loader", None), "id", "") or ""
+                    )
+                    _mc_version = str(getattr(target_lockfile, "mc", "") or "")
+                    async with database.session_factory() as _restore_session:
+                        _main_row = (
+                            await _restore_session.execute(
+                                _sa_select(_BranchModel).where(
+                                    _BranchModel.server_id == server_id,
+                                    _BranchModel.name == "main",
+                                )
+                            )
+                        ).scalars().first()
+                        await ensure_server_commit(
+                            _restore_session,
+                            server_id=server_id,
+                            commit_id=restore_commit_sha,
+                            message=f"Restore main to {target_main_sha[:8]}",
+                            manifest=manifest_dict(
+                                _loader_id,
+                                _mc_version,
+                                extras={"restored_from_sha": target_main_sha},
+                            ),
+                            branch_id=_main_row.id if _main_row is not None else None,
+                            parent_commit_id=_main_head_sha,
+                        )
+                        if _main_row is not None:
+                            _main_row.head_commit_id = restore_commit_sha
+                        await _restore_session.commit()
+                if not body.apply_to_live:
+                    return RefreshServerResponse(
+                        server_id=server_id,
+                        status="ok",
+                        commit_sha=restore_commit_sha,
+                        target_main_sha=restore_commit_sha,
+                        applied_to_live=False,
+                    )
+                reset_main_ref_to = _main_head_sha
+                target_main_sha = restore_commit_sha
+
     # Cross-version restore (MC version or loader changed): force the full
     # upgrade path so stale cache/, versions/, libraries/, .fabric/server,
     # plugins/.paper-remapped and old root jars are not carried into the new tree.
@@ -1831,6 +2032,9 @@ async def post_refresh(
         target_lockfile=target_lockfile,
         force_full_upgrade_path=cross_version,
         run_health_gate=body.run_health_gate,
+        start_after_apply=body.start_after_apply,
+        edit_selection=body.edit_selection,
+        reset_main_ref_to=reset_main_ref_to,
     )
     actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
 
@@ -1847,7 +2051,11 @@ async def post_refresh(
         from app.registration import _build_live_refresh_service
 
         eff_bus = event_bus or get_event_bus()
-        service = await _build_live_refresh_service(server_id, event_bus=eff_bus)
+        service = await _build_live_refresh_service(
+            server_id,
+            event_bus=eff_bus,
+            reset_main_on_rollback=reset_main_ref_to is not None,
+        )
         loader_id = str(getattr(getattr(target_lockfile, "loader", None), "id", "") or "")
         target_mc = str(getattr(target_lockfile, "mc", "") or "")
         target_label = (
@@ -1858,8 +2066,9 @@ async def post_refresh(
         short_sha = (target_main_sha or "")[:8]
         async with database.session_factory() as _gate_session:
             _gate_row = await _gate_session.get(ServerModel, server_id)
-            _gate_raw = getattr(_gate_row, "health_gate_boot_timeout_seconds", None)
-        boot_timeout = int(_gate_raw) if isinstance(_gate_raw, int) and _gate_raw > 0 else 300
+            boot_timeout = effective_startup_timeout(
+                getattr(_gate_row, "startup_timeout_seconds", None)
+            )
         op_service = get_operation_service(eff_bus)
         op = await op_service.create_operation(
             type=OperationType.SERVER_UPGRADE.value,
@@ -1878,6 +2087,7 @@ async def post_refresh(
                 "branch": "main",
                 "cross_version": cross_version,
                 "run_health_gate": body.run_health_gate,
+                "start_after_apply": body.start_after_apply,
             },
             initial_steps=REFRESH_STEPS,
         )
@@ -1898,13 +2108,20 @@ async def post_refresh(
         if response is not None:
             response.status_code = 202
         return RefreshServerResponse(
-            server_id=server_id, status="accepted", operation_id=op.id
+            server_id=server_id,
+            status="accepted",
+            operation_id=op.id,
+            commit_sha=restore_commit_sha,
+            target_main_sha=target_main_sha,
+            applied_to_live=True,
         )
 
     cmd = RefreshServerCommand(
         server_id=server_id,
         request=req,
         actor_id=actor_id,
+        runtime_override=runtime_override,
+        reset_main_on_rollback=reset_main_ref_to is not None,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)
@@ -1922,7 +2139,7 @@ async def post_refresh(
         error = (
             getattr(getattr(result_data, "health", None), "reason", None)
             or getattr(journal, "error", None)
-            or "Health Gate failed; automatically rolled back to previous live version"
+            or "Boot Check failed; automatically rolled back to previous live version"
         )
     return RefreshServerResponse(
         server_id=server_id,
@@ -1931,6 +2148,9 @@ async def post_refresh(
         status="rolled_back" if rolled_back else "ok",
         rolled_back=rolled_back,
         error=str(error) if error else None,
+        commit_sha=restore_commit_sha,
+        target_main_sha=target_main_sha,
+        applied_to_live=True,
     )
 
 
@@ -1943,6 +2163,7 @@ async def post_rollback(
     response: Response = None,  # type: ignore[assignment]
     event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> RollbackRefreshResponse:
+    runtime_override = _manual_runtime_override(body, _current_user)
     if body.background:
         from app.modules.operations.application.services.operation_service import (
             get_operation_service,
@@ -1982,11 +2203,12 @@ async def post_rollback(
             run_tracked_rollback(
                 op_service=op_service,
                 op_id=op.id,
-                rollback=lambda: service.rollback(
+                rollback=lambda on_stage: service.rollback(
                     server_id,
                     body.journal_id,
                     reason=body.reason,
                     run_health_gate=body.run_health_gate,
+                    on_stage=on_stage,
                 ),
             ),
             name=f"live-rollback:{op.id}",
@@ -2005,6 +2227,7 @@ async def post_rollback(
         journal_id=body.journal_id,
         reason=body.reason,
         run_health_gate=body.run_health_gate,
+        runtime_override=runtime_override,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)
@@ -2058,7 +2281,7 @@ async def post_release_pins(
     )
 
 
-# --- P3-4 Batch B: class-c snapshots / dynamic / secrets ---
+# --- class-c snapshots / dynamic / secrets ---
 
 
 @router.get("/class-c/snapshots", response_model=list[ClassCSnapshotResponse])
@@ -2187,19 +2410,56 @@ async def delete_class_c_snapshot(
     server_id: str,
     snapshot_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    unpin_only: bool = Query(default=False),
+    force: bool = Query(default=False),
 ) -> ClassCSnapshotDeleteResponse:
     from app.core.host_state import resolve_host_state_layout
     from app.modules.versioning.application.repo_lease import RepoLeaseManager
     from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
+
     layout = resolve_host_state_layout()
+
+    async def _locked_by_active_journal() -> bool:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.infrastructure.refresh_journal import (
+                RefreshJournalRepository,
+            )
+
+            active = await RefreshJournalRepository(layout).get_active_for_server(server_id)
+            return bool(
+                active is not None
+                and getattr(active, "class_c_snapshot_id", None) == snapshot_id
+            )
+        return False
+
     async with RepoLeaseManager(locks_dir=layout.locks).acquire(server_id, holder="class-c-snapshot-delete"):  # noqa: E501
         svc = ClassCSnapshotService(layout)
         try:
+            if unpin_only:
+                if await _locked_by_active_journal():
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail="BACKUP_PINNED",
+                    )
+                svc.unpin_snapshot(server_id, snapshot_id)
+                return ClassCSnapshotDeleteResponse(
+                    status="unpinned", server_id=server_id, snapshot_id=snapshot_id
+                )
+            if force:
+                if await _locked_by_active_journal():
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail="BACKUP_PINNED",
+                    )
+                with contextlib.suppress(Exception):
+                    svc.unpin_snapshot(server_id, snapshot_id)
             svc.delete_snapshot(server_id, snapshot_id)
+        except HTTPException:
+            raise
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Snapshot not found")  # noqa: B904
         except Exception as exc:
-            if "PINNED" in str(exc).upper():
+            if "PINNED" in str(exc).upper() or "pinned" in str(exc).lower():
                 raise HTTPException(status_code=409, detail="BACKUP_PINNED")  # noqa: B904
             raise
         return ClassCSnapshotDeleteResponse(server_id=server_id, snapshot_id=snapshot_id)
@@ -2223,8 +2483,6 @@ async def list_dynamic_class_c(
             promoted_at=e.promoted_at.isoformat()
             if hasattr(e.promoted_at, "isoformat")
             else str(e.promoted_at),
-            main_commit_sha=e.main_commit_sha,
-            ast_Node_summary=e.ast_node_summary if hasattr(e, "ast_node_summary") else None,
         )
         for e in entries
     ]
@@ -2307,7 +2565,32 @@ async def extract_secret(
     from app.modules.versioning.infrastructure.server_secret_vault import ServerSecretVault
 
     if body.branch == "main":
-        raise HTTPException(status_code=403, detail="Direct writes to 'main' are forbidden")  # noqa: B904
+        from sqlalchemy import select as _sa_select_main
+
+        from app.core.persistence.db import database as _extract_db
+        from app.modules.versioning.infrastructure.models import (
+            ServerBranchModel as _ExtractBranchModel,
+        )
+
+        async with _extract_db.session_factory() as _extract_session:
+            _main_row = (
+                await _extract_session.execute(
+                    _sa_select_main(_ExtractBranchModel).where(
+                        _ExtractBranchModel.server_id == server_id,
+                        _ExtractBranchModel.name == "main",
+                    )
+                )
+            ).scalars().first()
+        _main_policy = getattr(_main_row, "protection_policy", None) if _main_row else None
+        _main_allow_direct = (
+            bool(_main_policy.get("allow_direct_commit", False))
+            if isinstance(_main_policy, dict)
+            else False
+        )
+        if _main_row is None or (
+            bool(getattr(_main_row, "is_protected", False)) and not _main_allow_direct
+        ):
+            raise HTTPException(status_code=403, detail="Direct writes to 'main' are forbidden")  # noqa: B904
     if "/" in body.branch or "\\" in body.branch or ".." in body.branch or "\x00" in body.branch:
         raise HTTPException(status_code=422, detail="Invalid branch name")  # noqa: B904
     try:
@@ -2397,7 +2680,7 @@ async def delete_secret(
         return DeleteSecretResponse(server_id=server_id, key_name=key_name)
 
 
-# --- P4-3 Batch B: data templates, port sets, branch runtime, console ---
+# --- data templates, port sets, branch runtime, console ---
 
 
 @router.get("/data-templates", response_model=list[DataTemplateResponse])
@@ -2798,6 +3081,13 @@ async def get_branch_runtime(
         data_template_id=status.get("data_template_id"),
         allow_public_test_join=bool(status.get("allow_public_test_join", False)),
         container_liveness=status.get("container_liveness"),
+        pid=status.get("pid"),
+        internal_ip=status.get("internal_ip"),
+        container_id=status.get("container_id"),
+        java_version=status.get("java_version"),
+        uptime_seconds=float(status.get("uptime_seconds") or 0.0),
+        restart_count=int(status.get("restart_count") or 0),
+        started_at=status.get("started_at"),
         port_set=PortSetSchema(**port_set) if port_set else None,
         worktree_locked=bool(status.get("worktree_locked")),
         worktree_lock_reason=status.get("worktree_lock_reason"),
@@ -2855,40 +3145,7 @@ async def start_branch_run(
     else:
         port_set = None
 
-    from app.core.host_state import resolve_host_state_layout
-    from app.modules.server.application.branch_settings import load_branch_runtime_overrides
-    from app.modules.versioning.infrastructure.git_branches import GitBranchService
 
-    rt_overrides: dict[str, Any] = {}
-    if server.root_path:
-        with contextlib.suppress(Exception):
-            git_br = GitBranchService(resolve_host_state_layout()).get_branch(
-                server_id, Path(server.root_path), name
-            )
-            if git_br is not None and git_br.worktree_path and git_br.worktree_path.is_dir():
-                rt_overrides = load_branch_runtime_overrides(git_br.worktree_path)
-
-    eff_max_mem = (
-        req_body.requested_memory_mb
-        if req_body.requested_memory_mb is not None
-        else rt_overrides.get("max_memory_mb", server.memory_max_mb)
-    )
-    eff_min_mem = rt_overrides.get("min_memory_mb", server.memory_min_mb)
-    eff_cpu_cores = (
-        req_body.requested_cpu_cores
-        if req_body.requested_cpu_cores is not None
-        else rt_overrides.get("cpu_cores", server.cpu_cores or None)
-    )
-    eff_cpu_affinity = (
-        str(rt_overrides["cpu_affinity"])
-        if "cpu_affinity" in rt_overrides
-        else (server.cpu_affinity or "")
-    )
-    eff_jvm_args = (
-        str(rt_overrides["java_args"])
-        if "java_args" in rt_overrides
-        else (server.java_args or "")
-    )
 
     request = BranchStartRequest(
         server_id=server_id,
@@ -2904,12 +3161,14 @@ async def start_branch_run(
         port_set=port_set,
         include_query=req_body.include_query,
         plugin_port_names=tuple(req_body.plugin_port_names),
-        requested_memory_mb=eff_max_mem,
-        requested_memory_min_mb=eff_min_mem,
-        requested_cpu_cores=eff_cpu_cores,
-        cpu_affinity=eff_cpu_affinity,
+        requested_memory_mb=req_body.requested_memory_mb,
+        requested_memory_min_mb=server.memory_min_mb,
+        requested_cpu_cores=req_body.requested_cpu_cores,
+        default_memory_mb=server.memory_max_mb,
+        default_cpu_cores=server.cpu_cores or None,
+        cpu_affinity=server.cpu_affinity or "",
         max_concurrent_branch_runs=server.max_concurrent_branch_runs,
-        jvm_args=eff_jvm_args,
+        jvm_args=server.java_args or "",
         startup_jar=server.startup_jar or "server.jar",
         check_os_ports=req_body.check_os_ports,
     )
@@ -3152,7 +3411,7 @@ async def send_branch_console_command(
     return BranchConsoleCommandResponse(**payload)
 
 
-# --- P5-3 GitHub sync authenticated routes -----------------------------------
+# --- GitHub sync authenticated routes -----------------------------------
 
 
 @router.get("/github", response_model=GitHubConnectionStatusResponse)
@@ -3337,7 +3596,7 @@ async def redeliver_github_webhook(
     return _github_ingest_response(result)
 
 
-# --- P5-3 public GitHub webhook receiver -------------------------------------
+# --- public GitHub webhook receiver -------------------------------------
 
 
 @github_webhook_router.post(

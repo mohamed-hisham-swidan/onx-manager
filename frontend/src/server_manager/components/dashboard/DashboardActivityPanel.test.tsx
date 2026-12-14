@@ -97,7 +97,7 @@ describe("DashboardActivityPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useActivityStore.getState().clear();
-    useOperationStore.setState({ operations: {}, activeDrawerId: null });
+    useOperationStore.setState({ operations: {}, activeDetailsId: null });
     useToastStore.getState().clear();
     mockApi.listOperations.mockResolvedValue([]);
     mockApi.getServerActivity.mockResolvedValue({ items: [], total: 0, limit: 5, offset: 0 });
@@ -112,7 +112,7 @@ describe("DashboardActivityPanel", () => {
     expect(screen.queryByText(/\[DOCKER\]/i)).not.toBeInTheDocument();
   });
 
-  it("renders persisted operations and opens OperationDrawer on click", async () => {
+  it("renders persisted operations and opens OperationDetailsModal on click", async () => {
     const ops: OperationSummary[] = [
       {
         id: "op-42",
@@ -153,7 +153,7 @@ describe("DashboardActivityPanel", () => {
 
     await waitFor(() => {
       expect(mockApi.getOperation).toHaveBeenCalledWith("op-42");
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-42");
+      expect(useOperationStore.getState().activeDetailsId).toBe("op-42");
     });
   });
 
@@ -269,7 +269,7 @@ describe("DashboardActivityPanel", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows Activity cleared earlier and restores persisted history via Show History", async () => {
+  it("restores cleared history via Show History and opens full history via View history", async () => {
     mockApi.listOperations.mockResolvedValue([
       {
         id: "op-history-1",
@@ -294,33 +294,69 @@ describe("DashboardActivityPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
 
     expect(screen.queryByText("Safe Upgrade")).not.toBeInTheDocument();
-    expect(screen.getByText("Activity cleared earlier")).toBeInTheDocument();
+    expect(screen.queryByText("Activity cleared earlier")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show History" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Show History" }));
 
     expect(await screen.findByText("Safe Upgrade")).toBeInTheDocument();
-    expect(screen.queryByText("Activity cleared earlier")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show History" })).not.toBeInTheDocument();
     expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View history" }));
+    expect(await screen.findByText("Activity history")).toBeInTheDocument();
+    expect(screen.getAllByText("Safe Upgrade").length).toBeGreaterThan(0);
   });
 
-  it("renders Host Storage only when disk capacity is available and omits it for viewers", () => {
+  it("caps the feed and shows every item only in the history modal", async () => {
+    mockApi.listOperations.mockResolvedValue(
+      Array.from({ length: 9 }, (_, i) => ({
+        id: `op-cap-${i}`,
+        type: `history_op_${i}`,
+        target_type: "server",
+        target_id: "srv-1",
+        status: "COMPLETED",
+        current_step_id: null,
+        last_event_seq: 1,
+        failure_code: null,
+        error_message: null,
+        created_at: new Date(Date.now() - i * 60_000).toISOString(),
+        started_at: new Date(Date.now() - i * 60_000).toISOString(),
+        finished_at: new Date(Date.now() - i * 60_000).toISOString(),
+        elapsed_ms: 1000,
+      })),
+    );
+
+    renderPanel();
+
+    expect(await screen.findByText("History Op 0")).toBeInTheDocument();
+    expect(screen.getByText("History Op 5")).toBeInTheDocument();
+    expect(screen.queryByText("History Op 6")).not.toBeInTheDocument();
+    expect(screen.queryByText("History Op 8")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View history" }));
+
+    expect(await screen.findByText("Activity history")).toBeInTheDocument();
+    expect(screen.getAllByText("History Op 8").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("History Op 0").length).toBeGreaterThan(1);
+  });
+
+  it("does not render Host Storage in the activity feed (storage lives on the KPI strip)", () => {
     const { unmount } = renderPanel(sampleServers, sampleHostBudget);
 
-    expect(screen.getByText("Host Storage")).toBeInTheDocument();
-    expect(screen.getByText("80% used")).toBeInTheDocument();
-    expect(
-      screen.getByText(/Disk Free: 20\.0 GB free of 100\.0 GB/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
+    expect(screen.queryByText("80% used")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Disk Free:/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("No public tunnels active")).not.toBeInTheDocument();
     expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
 
     unmount();
     renderPanel(sampleServers, null);
     expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
-    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    expect(screen.queryByText("No public tunnels active")).not.toBeInTheDocument();
   });
 
-  it("lists active public endpoints and copies them with a toast", () => {
+  it("does not duplicate public addresses in an activity endpoint footer", () => {
     const endpointServers: ServerResponse[] = [
       {
         ...sampleServers[0],
@@ -330,27 +366,21 @@ describe("DashboardActivityPanel", () => {
 
     renderPanel(endpointServers, sampleHostBudget);
 
-    expect(screen.getByText("Active Endpoints")).toBeInTheDocument();
-    expect(screen.getByText("tissues-diablo.tun.ply.gg")).toBeInTheDocument();
-
-    fireEvent.click(
-      screen.getByRole("button", {
+    expect(screen.queryByText("Active Endpoints")).not.toBeInTheDocument();
+    expect(screen.queryByText("tissues-diablo.tun.ply.gg")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
         name: "Copy public address tissues-diablo.tun.ply.gg",
       }),
-    );
-
-    expect(
-      useToastStore
-        .getState()
-        .toasts.some((t) => t.title === "Address copied"),
-    ).toBe(true);
+    ).not.toBeInTheDocument();
+    expect(useToastStore.getState().toasts.some((t) => t.title === "Address copied")).toBe(false);
   });
 
   it("formats uppercase operation enums in Title Case, filters deleted-server operations, and resolves plugin hex IDs", async () => {
     mockApi.listOperations.mockResolvedValue([
       {
         id: "op-active-1",
-        type: "RUN_TEST",
+        type: "GENERIC",
         target_type: "server",
         target_id: "srv-1",
         status: "COMPLETED",
@@ -417,11 +447,65 @@ describe("DashboardActivityPanel", () => {
 
     renderPanel();
 
-    expect(await screen.findByText("Isolated Test")).toBeInTheDocument();
+    expect(await screen.findByText("Generic")).toBeInTheDocument();
     expect(screen.getByText("Safe Upgrade")).toBeInTheDocument();
     expect(screen.queryByText("Modpack Install")).not.toBeInTheDocument();
     expect(screen.getByText("Plugin/mod 'SkinsRestorer' disabled")).toBeInTheDocument();
     expect(screen.queryByText(/03b2ea67c4db450faac98f39f021b318/)).not.toBeInTheDocument();
+  });
+
+  it("links activity events to the matching server section", async () => {
+    const baseSec = Math.floor(Date.now() / 1000) - 60;
+    mockApi.getServerActivity.mockResolvedValue({
+      items: [
+        {
+          id: "act-backup-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 30,
+          event_type: "backup.completed",
+          actor_type: "system",
+          actor_id: null,
+          summary: "Backup completed",
+          details: {},
+        },
+        {
+          id: "act-exposure-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 20,
+          event_type: "exposure.changed",
+          actor_type: "user",
+          actor_id: "u1",
+          summary: "Exposure changed",
+          details: {},
+        },
+        {
+          id: "act-start-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 10,
+          event_type: "server.started",
+          actor_type: "user",
+          actor_id: "u1",
+          summary: "Server started",
+          details: {},
+        },
+      ],
+      total: 3,
+      limit: 5,
+      offset: 0,
+    });
+
+    renderPanel();
+
+    const backupLink = await screen.findByRole("link", {
+      name: /Backup completed/i,
+    });
+    expect(backupLink).toHaveAttribute("href", "/servers/srv-1/backups");
+
+    const exposureLink = screen.getByRole("link", { name: /Exposure changed/i });
+    expect(exposureLink).toHaveAttribute("href", "/servers/srv-1/network");
+
+    const activityLink = screen.getByRole("link", { name: /Server started/i });
+    expect(activityLink).toHaveAttribute("href", "/servers/srv-1/activity");
   });
 
   it("deduplicates live PascalCase WebSocket events against persisted dot-case activity logs", async () => {

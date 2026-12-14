@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -65,6 +66,11 @@ async def _isolate_upnp():
         patch("os.kill", side_effect=_fake_kill),
         patch("os.killpg", create=True),
         patch("os.getpgid", return_value=99999, create=True),
+        # Hermetic: never call the real api.ipify.org lookup from tests.
+        # Tests that exercise WAN/public mismatch monkeypatch it explicitly.
+        patch.object(
+            AsyncUPnPService, "_public_ipv4", new=AsyncMock(return_value=None)
+        ),
     ):
         yield
         await get_playit_supervisor().stop()
@@ -126,12 +132,15 @@ class TestAsyncUPnPService:
         assert code == err_code
 
     async def test_attempt_mapping_unsupported_router(self) -> None:
+        # Missing gateway/IGD: discovery returns None.
         service = AsyncUPnPService(timeout=1)
         with patch.object(service, "_discover_igd", return_value=None):
             result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
             assert result.success is False
             assert result.error_code == "UPNP_UNSUPPORTED"
-            assert "UPnP is disabled" in (result.error_message or "")
+            assert "UPnP is unavailable or disabled" in (result.error_message or "")
+            assert "forward TCP 8000 manually" in (result.error_message or "")
+            assert "Enable UPnP" in (result.fix_hint or "")
 
     @pytest.mark.parametrize(
         "wan_ip",
@@ -143,6 +152,7 @@ class TestAsyncUPnPService:
             "100.127.255.254",
             "127.0.0.1",
             "169.254.1.1",
+            "224.0.0.1",
         ],
     )
     async def test_attempt_mapping_rejects_non_public_wan_ips_without_mapping(
@@ -158,9 +168,243 @@ class TestAsyncUPnPService:
             assert result.success is False
             assert result.error_code == "CGNAT_DETECTED"
             assert result.external_ip == wan_ip
+            assert "CGNAT detected" in (result.error_message or "")
             assert wan_ip in (result.error_message or "")
-            assert "Cloudflare" in (result.fix_hint or "")
+            assert "playit.gg" in (result.fix_hint or "")
             mock_upnp.add_port_mapping.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "wan_ip",
+        [
+            "2001:4860:4860::8888",
+            "not-an-ip",
+            "",
+            "   ",
+        ],
+    )
+    async def test_attempt_mapping_rejects_unparseable_wan_without_mapping(
+        self, wan_ip: str
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value=wan_ip)
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "UPNP_UNSUPPORTED"
+            assert result.external_ip is None
+            assert (
+                result.error_message
+                == "Unable to read a valid WAN IPv4 address from your router."
+            )
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    @pytest.mark.parametrize("private_ip", ["192.168.1.1", "100.64.0.1", "10.0.0.1"])
+    async def test_native_gateway_reports_private_wan_without_mapping(
+        self, private_ip: str
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.externalipaddress.return_value = private_ip
+        mock_upnp = _Gateway(native)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "CGNAT_DETECTED"
+            assert result.external_ip == private_ip
+            assert private_ip in (result.error_message or "")
+            native.addportmapping.assert_not_called()
+
+    async def test_native_igd_map_and_delete_only_owned_mapping(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.discover.return_value = 1
+        native.externalipaddress.return_value = "93.184.216.34"
+        with patch("miniupnpc.UPnP", return_value=native):
+            result = await service.attempt_mapping(25565, 25566, description="ONX-test")
+            assert result.success and result.external_port == 25566
+            native.selectigd.assert_called_once()
+            native.addportmapping.assert_called_once_with(
+                25566, "TCP", "192.168.1.22", 25565, "ONX-test", ""
+            )
+            native.getspecificportmapping.return_value = ("192.168.1.22", 25565, "other", True, 0)
+            assert (
+                await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+            )
+            native.deleteportmapping.assert_not_called()
+            native.getspecificportmapping.return_value = (
+                "192.168.1.22", 25565, "ONX-test", True, 0
+            )
+            assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+            native.deleteportmapping.assert_called_once_with(25566, "TCP")
+
+    @pytest.mark.parametrize("deleted", [0, None, ""], ids=["zero", "none", "empty"])
+    async def test_gateway_delete_port_mapping_rejects_unconfirmed_removal(
+        self, deleted: object
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        calls: list[tuple[int, str]] = []
+
+        def _delete(external_port: int, protocol: str) -> object:
+            calls.append((external_port, protocol))
+            return deleted
+
+        native = SimpleNamespace(lanaddr="192.168.1.22", deleteportmapping=_delete)
+        gateway = _Gateway(native)  # type: ignore[arg-type]
+
+        with pytest.raises(RuntimeError, match="Router did not confirm mapping removal"):
+            await gateway.delete_port_mapping(25566, "TCP")
+        assert calls == [(25566, "TCP")]
+
+    @pytest.mark.parametrize("deleted", [1, True], ids=["one", "true"])
+    async def test_gateway_delete_port_mapping_accepts_confirmed_removal(
+        self, deleted: object
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        native = SimpleNamespace(
+            lanaddr="192.168.1.22",
+            deleteportmapping=lambda _port, _proto: deleted,
+        )
+        gateway = _Gateway(native)  # type: ignore[arg-type]
+
+        await gateway.delete_port_mapping(25566, "TCP")
+
+    async def test_delete_mapping_returns_false_when_router_does_not_confirm(self) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = ("192.168.1.22", 25565, "ONX-test", True, 0)
+        native.deleteportmapping.return_value = 0
+        with patch.object(service, "_discover_igd", return_value=_Gateway(native)):
+            assert (
+                await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+                is False
+            )
+        native.deleteportmapping.assert_called_once_with(25566, "TCP")
+
+
+    async def test_attempt_mapping_generic_external_ip_error_is_unsupported(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(side_effect=RuntimeError("router exploded"))
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "UPNP_UNSUPPORTED"
+            assert (
+                result.error_message
+                == "Unable to read a valid WAN IPv4 address from your router."
+            )
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    async def test_attempt_mapping_wan_mismatch_with_observed_public_ip_is_cgnat(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Router WAN is globally routable, but the independently observed
+        # public IPv4 disagrees (upstream NAT/VPN) -> CGNAT_DETECTED.
+        async def _observed() -> str:
+            return "8.8.8.8"
+
+        monkeypatch.setattr(
+            AsyncUPnPService, "_public_ipv4", staticmethod(_observed)
+        )
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "CGNAT_DETECTED"
+            assert result.external_ip == "93.184.216.34"
+            assert "93.184.216.34" in (result.error_message or "")
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    async def test_attempt_mapping_wan_match_with_observed_public_ip_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _observed() -> str:
+            return "93.184.216.34"
+
+        monkeypatch.setattr(
+            AsyncUPnPService, "_public_ipv4", staticmethod(_observed)
+        )
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is True
+            assert result.external_ip == "93.184.216.34"
+            assert result.external_port == 8000
+            mock_upnp.add_port_mapping.assert_awaited_once()
+
+    async def test_attempt_mapping_refusal_is_port_mapping_refused_without_retry(
+        self,
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(side_effect=RuntimeError("403 Forbidden"))
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "PORT_MAPPING_REFUSED"
+            assert result.error_message == "Your router refused the TCP 8000 mapping."
+            # A refusal is terminal: no alternate-port retry.
+            assert mock_upnp.add_port_mapping.await_count == 1
+
+    async def test_attempt_mapping_persistent_conflict_exhausts_alternate_ports(
+        self,
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(
+            side_effect=Exception("ConflictInMappingEntry (718)")
+        )
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "PORT_CONFLICT"
+            assert result.external_ip == "93.184.216.34"
+            assert "alternate" in (result.error_message or "")
+            attempted = [
+                call.kwargs["external_port"]
+                for call in mock_upnp.add_port_mapping.await_args_list
+            ]
+            # Requested port plus MAX_ALTERNATE_PORT_ATTEMPTS (3) alternates.
+            assert attempted == [8000, 8001, 8002, 8003]
+
+    async def test_add_timeout_does_not_open_an_adjacent_port(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        router = MagicMock(lan_address="192.168.1.100")
+        router.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        router.add_port_mapping = AsyncMock(side_effect=TimeoutError)
+        with patch.object(service, "_discover_igd", return_value=router):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+        assert not result.success and result.error_code == "UPNP_TIMEOUT"
+        router.add_port_mapping.assert_awaited_once()
+        assert router.add_port_mapping.await_args.kwargs["external_port"] == 8000
 
     async def test_attempt_mapping_success_conflict_retry_and_delete(self) -> None:
         service = AsyncUPnPService(timeout=1)
@@ -197,7 +441,16 @@ class TestAsyncUPnPService:
             assert "alternate port 8001" in (retry_res.fix_hint or "")
             assert mock_upnp.add_port_mapping.await_count == 2
 
-            assert await service.delete_mapping(external_port=8000) is True
+            mock_upnp.get_specific_port_mapping = AsyncMock(
+                return_value=SimpleNamespace(
+                    description="ONX-Manager-Panel",
+                    internal_port=8000,
+                    lan_address="192.168.1.100",
+                )
+            )
+            assert (
+                await service.delete_mapping(external_port=8000, owner="ONX-Manager-Panel") is True
+            )
             mock_upnp.delete_port_mapping.assert_awaited_once_with(
                 external_port=8000, protocol="TCP"
             )
@@ -227,8 +480,8 @@ class TestServerUPnPCommands:
     async def test_mapping_success_address_format_conflict_retry_and_idempotency(
         self, tmp_path: Path
     ) -> None:
-        await seed_server("srv-upnp-1", "S1", tmp_path / "s1", port=25565)
-        await seed_server("srv-upnp-2", "S2", tmp_path / "s2", port=25565)
+        await seed_server("srv-upnp-1", "S1", tmp_path / "s1", port=25565, status="running")
+        await seed_server("srv-upnp-2", "S2", tmp_path / "s2", port=25565, status="running")
         bus = EventBus()
 
         # 1. Direct success reports bare {ip}:{port} (no http:// scheme) and is idempotent.
@@ -291,7 +544,7 @@ class TestServerUPnPCommands:
         self, tmp_path: Path, error_code: str, message: str
     ) -> None:
         sid = f"srv-err-{error_code.lower()}"
-        await seed_server(sid, "ErrSrv", tmp_path / sid, port=25565)
+        await seed_server(sid, "ErrSrv", tmp_path / sid, port=25565, status="running")
         await _seed_port_forward_exposure(sid)
 
         err_result = UPnPResult(success=False, error_code=error_code, error_message=message)
@@ -315,7 +568,7 @@ class TestServerUPnPCommands:
         assert valid is False and code == "DENY_LIST_VIOLATION"
 
         sid = f"srv-deny-{blocked_port}"
-        await seed_server(sid, "DenySrv", tmp_path / sid, port=blocked_port)
+        await seed_server(sid, "DenySrv", tmp_path / sid, port=blocked_port, status="running")
         with pytest.raises(InvalidValueError, match="deny-list|reserved for internal services"):
             await CreateExposureTargetHandler(EventBus()).handle(
                 CreateExposureTargetCommand(server_id=sid)
@@ -348,7 +601,7 @@ class TestServerUPnPCommands:
             )
 
         # Changing server's game port invalidates stale exposure target on enable.
-        await seed_server("srv-pchg", "PortChange", tmp_path / "pc", port=25565)
+        await seed_server("srv-pchg", "PortChange", tmp_path / "pc", port=25565, status="running")
         bus = EventBus()
         await CreateExposureTargetHandler(bus).handle(
             CreateExposureTargetCommand(server_id="srv-pchg")
@@ -369,7 +622,7 @@ class TestServerUPnPCommands:
             )
 
     async def test_reconcile_recovers_missing_mapping_and_restart(self, tmp_path: Path) -> None:
-        await seed_server("srv-rec", "RecSrv", tmp_path / "rec", port=25565)
+        await seed_server("srv-rec", "RecSrv", tmp_path / "rec", port=25565, status="running")
         await _seed_port_forward_exposure("srv-rec")
         bus = EventBus()
 
@@ -406,7 +659,7 @@ class TestServerUPnPCommands:
         self, tmp_path: Path, cleanup_action: str
     ) -> None:
         sid = f"srv-clean-{cleanup_action}"
-        await seed_server(sid, "CleanSrv", tmp_path / sid, port=25565)
+        await seed_server(sid, "CleanSrv", tmp_path / sid, port=25565, status="running")
         await _seed_port_forward_exposure(sid)
         bus = EventBus()
 
@@ -460,3 +713,90 @@ class TestServerUPnPCommands:
 
             mock_delete.assert_awaited_once()
             assert mock_delete.await_args[0][0] == 25565
+
+
+class TestDeleteMappingNativeProbe:
+    """delete_mapping must prove absence live before reporting detached."""
+
+    def _service_with_native(self, native: object) -> AsyncUPnPService:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        # Patch discovery on the instance to return the native-backed gateway.
+        service._discover_igd = AsyncMock(return_value=_Gateway(native))  # type: ignore[attr-defined,arg-type]
+        return service
+
+    async def test_specific_none_generic_exhausted_live_gateway_returns_true(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = [
+            (8000, "TCP", 8000, "192.168.1.22", "other-app", True, 0),
+            None,
+        ]
+        native.statusinfo.return_value = (True, "Connected", "")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is True
+        native.deleteportmapping.assert_not_called()
+        assert [c.args[0] for c in native.getgenericportmapping.call_args_list] == [0, 1]
+        native.statusinfo.assert_called_once_with()
+
+    async def test_specific_none_generic_conflict_fails_closed(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = [
+            (25566, "TCP", 25565, "192.168.1.22", "ONX-test", True, 0),
+        ]
+        native.statusinfo.return_value = (True, "Connected", "")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "statusinfo", [(False, "Disconnected", ""), None, ("", "Connected", "")],
+        ids=["false", "none", "empty"],
+    )
+    async def test_specific_none_gateway_liveness_unconfirmed_fails_closed(
+        self, statusinfo: object
+    ) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.return_value = None
+        native.statusinfo.return_value = statusinfo
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "mapping",
+        [
+            ("192.168.1.22", 25565, "foreign-owner", True, 0),
+            ("192.168.1.22", 25599, "ONX-test", True, 0),
+            ("192.168.1.99", 25565, "ONX-test", True, 0),
+        ],
+        ids=["foreign-owner", "internal-mismatch", "lan-mismatch"],
+    )
+    async def test_foreign_or_conflicting_mapping_fails_closed(self, mapping: tuple) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = mapping
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+        native.getgenericportmapping.assert_not_called()
+
+    async def test_transport_failure_fails_closed(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = RuntimeError("soap transport down")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    async def test_missing_gateway_fails_closed(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        service._discover_igd = AsyncMock(return_value=None)  # type: ignore[attr-defined]
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False

@@ -38,8 +38,7 @@ def _reject_shell_metachars(value: str, field: str) -> None:
 def default_provider_for_platform() -> str:
     """Return the default provider type for the current platform.
 
-    Per OD-v8.6-1 / Phase P6 Docker-only consolidation, Docker is the sole
-    supported runtime on POSIX and Windows hosts.
+    Docker is the sole supported runtime on POSIX and Windows hosts.
     """
     return "docker"
 
@@ -127,6 +126,21 @@ FORBIDDEN_JVM_HOOK_FLAGS = (
 )
 
 
+def validate_jvm_token(arg: str, field: str) -> None:
+    _reject_shell_metachars(arg, field)
+    if not arg or arg.startswith("@") or any(c.isspace() for c in arg):
+        raise InvalidValueError(
+            field=field,
+            value=arg,
+            reason="Expected a single JVM token, not an argument file",
+        )
+    for forbidden_flag in FORBIDDEN_JVM_HOOK_FLAGS:
+        if arg.lower().startswith(forbidden_flag.lower()):
+            raise InvalidValueError(
+                field=field, value=arg, reason=f"Disallowed JVM flag: {forbidden_flag}"
+            )
+
+
 @dataclass(frozen=True)
 class JavaArguments:
     args: tuple[str, ...]
@@ -140,14 +154,7 @@ class JavaArguments:
                     value=arg,
                     reason="Invalid JVM argument (must start with '-')",
                 )
-            for forbidden_flag in FORBIDDEN_JVM_HOOK_FLAGS:
-                if arg.lower().startswith(forbidden_flag.lower()):
-                    raise InvalidValueError(
-                        field="java_args",
-                        value=arg,
-                        reason=f"Disallowed JVM flag: {forbidden_flag}",
-                    )
-            _reject_shell_metachars(arg, "java_args")
+            validate_jvm_token(arg, "java_args")
         object.__setattr__(self, "args", validated)
 
     def __str__(self) -> str:
@@ -328,7 +335,7 @@ class LaunchConfiguration:
         if isinstance(self.jvm_flags, list):
             object.__setattr__(self, "jvm_flags", tuple(self.jvm_flags))
         for flag in self.jvm_flags:
-            _reject_shell_metachars(flag, "jvm_flags")
+            validate_jvm_token(flag, "jvm_flags")
 
     def effective_command(self) -> list[str]:
         if self.startup_command is not None:

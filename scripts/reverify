@@ -1,41 +1,4 @@
 #!/usr/bin/env bash
-# Local verification: six repository checks, backend pytest, and frontend
-# typecheck, lint, test, and build. Stop at the first failing step.
-
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-
-echo "=== Re-verification cadence: backend ==="
-(
-    cd backend
-    echo "--- version propagation ---"
-    python ../scripts/check-version-propagation
-    echo "--- DB compatibility floor / migration head ---"
-    python ../scripts/check-db-revision
-    echo "--- Ruff baseline ---"
-    python ../scripts/check-ruff-baseline
-    echo "--- route/permission contract ---"
-    python ../scripts/check-route-contract
-    echo "--- PowerShell BOM encoding ---"
-    python ../scripts/check-ps1-bom
-    echo "--- stray database check (advisory gate) ---"
-    python ../scripts/check-stray-db
-    echo "--- full backend test suite ---"
-    python -m pytest -q
-)
-
-echo "=== Re-verification cadence: frontend ==="
-(
-    cd frontend
-    echo "--- typecheck ---"
-    npm run typecheck
-    echo "--- lint ---"
-    npm run lint
-    echo "--- test ---"
-    npm run test
-    echo "--- build ---"
-    npm run build
-)
-
-echo "=== Re-verification cadence: all checks passed ==="
+exec python3 "$(dirname "$0")/repo-checks.py" reverify

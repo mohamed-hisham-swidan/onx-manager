@@ -64,14 +64,62 @@ class TreeDiff:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        def _diff_pair(diff: dict[str, str] | None) -> tuple[str, str]:
+            if not diff:
+                return "", ""
+            return diff.get("old", diff.get("from", "")), diff.get("new", diff.get("to", ""))
+
+        version_changed = self.server_type is not None or self.minecraft_version is not None
+        st_from, st_to = _diff_pair(self.server_type)
+        mc_from, mc_to = _diff_pair(self.minecraft_version)
+
+        def _label(loader: str, mc: str) -> str | None:
+            parts = [loader.strip().capitalize(), mc.strip()]
+            label = " ".join(p for p in parts if p)
+            return label or None
+
+        source_version = _label(st_from, mc_from) if version_changed else None
+        target_version = _label(st_to, mc_to) if version_changed else None
+
+        config_paths = (
+            set(self.configs.added) | set(self.configs.removed) | set(self.configs.modified)
+        )
+        settings_paths = {
+            "server.properties",
+            "config/onx-runtime.json",
+            "server-icon.png",
+        }
+        settings_changed_count = len(config_paths & settings_paths)
+        plugins_mods_changed = (
+            len(self.mods.added) + len(self.mods.removed) + len(self.mods.modified)
+        )
+
         return {
             "has_changes": self.has_changes,
             "server_type": self.server_type,
+            "loader_version": None,
             "minecraft_version": self.minecraft_version,
             "java_args": self.java_args,
             "configs": self.configs.to_dict(),
             "env_vars": self.env_vars.to_dict(),
             "mods": self.mods.to_dict(),
+            "version_changed": version_changed,
+            "loader_changed": self.server_type is not None,
+            "core_jar_changed": False,
+            "source_version": source_version,
+            "target_version": target_version,
+            "runtime_changes": (
+                f"{source_version} → {target_version}"
+                if version_changed and source_version and target_version
+                else None
+            ),
+            "plugins_mods_changed": plugins_mods_changed,
+            "config_files_changed": len(
+                [p for p in config_paths if p != "onx-jars.lock.json"]
+            ),
+            "settings_changed": settings_changed_count > 0,
+            "settings_changed_count": settings_changed_count,
+            "commits_ahead": 0,
         }
 
 

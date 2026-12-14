@@ -287,6 +287,7 @@ export function InstallModal({
   const versionsQuery = useProjectVersions(selectedServerId, project.project_id, {
     enabled: isOpen && !!selectedServerId,
     limit: 50,
+    ...(branch ? { branch } : {}),
   });
 
   const versionsResponse: PluginVersionsResponse | undefined = versionsQuery.data;
@@ -460,10 +461,13 @@ export function InstallModal({
     return branches.find((b) => b.name !== "main")?.name ?? "main";
   }, [gitBacked, manualBranch, branch, branches]);
 
+  const mainIsProtected =
+    branches.find((b) => b.name === "main")?.is_protected === true;
   const isMainBlocked = Boolean(
     isAdvancedServer &&
       !branchesLoading &&
       !branchesError &&
+      mainIsProtected &&
       ((gitBacked && targetBranch === "main") ||
         (hasBranchesApi && branches.length > 0 && !gitBacked && targetBranch === undefined)),
   );
@@ -841,7 +845,8 @@ export function InstallModal({
         {incompatibleRequestedServer && (
           <div
             data-testid="incompatible-server-notice"
-            className="flex items-start gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+            role="status"
+            className="notice-warning flex items-start gap-2"
           >
             <Icon name="alert" size={15} className="mt-0.5 shrink-0" />
             <span>
@@ -851,7 +856,7 @@ export function InstallModal({
         )}
 
         {compatibleServers.length === 0 ? (
-          <div className="rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs text-status-warning">
+          <div role="status" className="notice-warning">
             <div className="flex items-start gap-2">
               <Icon name="alert" size={16} className="mt-0.5 shrink-0" />
               <div>
@@ -937,7 +942,8 @@ export function InstallModal({
             {isAdvancedServer && hasBranchesApi && branchesError && (
               <div
                 data-testid="install-modal-branches-error"
-                className="flex items-center justify-between gap-2 rounded-xl border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger"
+                role="alert"
+                className="notice-danger flex items-center justify-between gap-2"
               >
                 <span>Failed to verify branches: {branchesError}</span>
                 <button
@@ -968,7 +974,7 @@ export function InstallModal({
                 >
                   {branches.map((b) => (
                     <option key={b.name} value={b.name}>
-                      {b.name} {b.name === "main" ? "(protected)" : ""}
+                      {b.name} {b.is_protected ? "(protected)" : ""}
                     </option>
                   ))}
                 </select>
@@ -1000,7 +1006,7 @@ export function InstallModal({
                 <div className="h-16 animate-pulse rounded-xl bg-surface-muted" />
               </div>
             ) : versionsQuery.isError ? (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-status-danger-border bg-status-danger-bg px-3 py-2.5 text-xs text-status-danger">
+              <div role="alert" className="notice-danger flex items-center justify-between gap-2">
                 <span>{errorMessage(versionsQuery.error)}</span>
                 {typeof (versionsQuery as { refetch?: () => unknown }).refetch === "function" && (
                   <button
@@ -1092,11 +1098,8 @@ export function InstallModal({
                           ? "install-mismatch-warning"
                           : "install-missing-build-notice"
                     }
-                    className={`flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs ${
-                      compatibilityNotice.kind === "missing"
-                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
-                        : "border-status-warning-border bg-status-warning-bg text-status-warning"
-                    }`}
+                    role={compatibilityNotice.kind === "missing" ? "alert" : "status"}
+                    className={`flex items-start gap-2 ${compatibilityNotice.kind === "missing" ? "notice-danger" : "notice-warning"}`}
                   >
                     <Icon name="alert" size={15} className="mt-0.5 shrink-0" />
                     <span>{compatibilityNotice.text}</span>
@@ -1154,7 +1157,8 @@ export function InstallModal({
             {requiredDependencies.length > 0 && (
               <div
                 data-testid="install-modal-dependencies"
-                className="rounded-xl border border-status-warning-border bg-status-warning-bg p-3 text-xs space-y-2"
+                role="status"
+                className="notice-warning space-y-2"
               >
                 <div className="flex items-center justify-between gap-2 font-semibold text-status-warning">
                   <span className="inline-flex items-center gap-1.5">

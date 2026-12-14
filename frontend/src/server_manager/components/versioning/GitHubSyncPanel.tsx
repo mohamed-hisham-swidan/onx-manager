@@ -204,8 +204,7 @@ export function GitHubSyncPanel({
           )}
         </div>
         <p className="text-xs text-text-muted">
-          Connect a private GitHub repository using a fine-grained PAT or
-          per-server Ed25519 deploy key for fetch-first 1:1 branch sync.
+          Connect a private GitHub repository with an access token or deploy key to sync branches.
         </p>
       </section>
     );
@@ -257,7 +256,7 @@ export function GitHubSyncPanel({
       aria-label="GitHub Repository Sync"
       className={PANEL_CLASS}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col items-start gap-3 xl:flex-row xl:flex-wrap xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <Icon
             name="version-branch"
@@ -276,7 +275,7 @@ export function GitHubSyncPanel({
           {status.remote_url && (
             <span
               title={status.remote_url}
-              className="max-w-[18rem] truncate rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary"
+              className="max-w-full sm:max-w-[24rem] truncate rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary"
             >
               {status.remote_url}
             </span>
@@ -366,7 +365,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-reauth-banner"
-          className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex flex-wrap items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -400,7 +399,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-nff-conflict-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+          className="notice-warning flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -433,7 +432,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-push-rejected-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -489,7 +488,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-generic-error-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -515,7 +514,7 @@ export function GitHubSyncPanel({
 
       <div
         data-testid="github-branch-sync-strip"
-        className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-[11px]"
+        className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border-subtle bg-surface-page px-3 py-2.5 text-xs"
       >
         <Icon name="version-branch" size={13} className="text-text-muted" />
         <span className="font-semibold text-text-secondary">

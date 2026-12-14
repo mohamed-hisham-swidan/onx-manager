@@ -111,6 +111,7 @@ class ServerResponse(BaseResponse):
     provisioning_error: str | None = None
     provisioning_retryable: bool = False
     startup_timeout_seconds: int | None = None
+    effective_startup_timeout_seconds: int | None = None
     mode: str = "simple"
     max_memory_mb: int | None = None
     cpu_cores: float | None = None
@@ -191,6 +192,13 @@ class RuntimeDiagnosticsResponse(BaseResponse):
     port_owner: str | None = None
     tmux_session: str | None = None
     jvm_command: str | None = None
+    internal_ip: str | None = None
+    container_id: str | None = None
+    container_name: str | None = None
+    java_version: str | None = None
+    rcon_port: int | None = None
+    started_at: float | None = None
+    image: str | None = None
     owner_conflicts: list[dict] = []
     validation_chain: list[str] = []
 

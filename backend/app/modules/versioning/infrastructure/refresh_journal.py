@@ -1,4 +1,4 @@
-"""Two-tier refresh journal: fsynced JSON mirror plus DB authority (P2-5c).
+"""Two-tier refresh journal: fsynced JSON mirror plus DB authority.
 
 The ``refresh_journals`` table is the authoritative record: it enforces one
 active row per server and its ``fencing_token`` column provides compare-and-swap
@@ -18,12 +18,12 @@ import logging
 import os
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
-from sqlalchemy import CursorResult, Engine, create_engine, delete, select, update
+from sqlalchemy import CursorResult, Engine, delete, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,6 +39,8 @@ from app.core.host_state import (
     resolve_host_state_layout,
     validate_server_segment,
 )
+from app.core.persistence.db import create_engine
+from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.models import RefreshJournalModel
 
@@ -47,7 +49,9 @@ logger = logging.getLogger(__name__)
 TERMINAL_PHASES = frozenset({"COMPLETED", "ROLLED_BACK", "FAILED_CLEAN", "UPGRADE_CONFIRMED"})
 ACTIVE_PHASES = frozenset(
     {
+        "QUIESCING",
         "QUIESCED",
+        "BACKING_UP",
         "BACKED_UP",
         "STAGING",
         "CARRYING",
@@ -58,6 +62,7 @@ ACTIVE_PHASES = frozenset(
         "VERIFYING_HEALTH",
         "ROLLING_BACK",
         "ROLLBACK_REQUIRED",
+        "RECOVERY_REQUIRED",
         "SWAP_ROLLED_BACK",
         "SWAP_COMPLETED",
     }
@@ -65,6 +70,7 @@ ACTIVE_PHASES = frozenset(
 ALL_PHASES = TERMINAL_PHASES | ACTIVE_PHASES
 
 JOURNAL_FILENAME = "refresh.json"
+RECOVERY_FENCE_FILENAME = "recovery-required.json"
 
 
 def _utcnow() -> datetime:
@@ -155,6 +161,7 @@ class RefreshJournalRecord:
     error: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    runtime_liveness: RuntimeLiveness | None = None  # Disk-only quiesce evidence.
 
     def __post_init__(self) -> None:
         if not isinstance(self.journal_id, str) or not self.journal_id:
@@ -198,6 +205,16 @@ class RefreshJournalRecord:
             "error": self.error or None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "runtime_liveness": (
+                {
+                    "state": self.runtime_liveness.state,
+                    "cause": self.runtime_liveness.cause,
+                    "identity": self.runtime_liveness.identity,
+                    "override_allowed": self.runtime_liveness.override_allowed,
+                }
+                if self.runtime_liveness is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -219,6 +236,7 @@ class RefreshJournalRecord:
                 field="refresh_journal",
             )
         try:
+            liveness = data.get("runtime_liveness")
             return cls(
                 journal_id=str(data["journal_id"]),
                 server_id=str(data["server_id"]),
@@ -241,6 +259,16 @@ class RefreshJournalRecord:
                 error=str(data.get("error") or ""),
                 created_at=_parse_datetime(data.get("created_at")),
                 updated_at=_parse_datetime(data.get("updated_at")),
+                runtime_liveness=(
+                    RuntimeLiveness(
+                        state=RuntimeState(liveness["state"]),
+                        cause=liveness.get("cause"),
+                        identity=liveness.get("identity"),
+                        override_allowed=liveness.get("override_allowed", False),
+                    )
+                    if liveness is not None
+                    else None
+                ),
             )
         except KeyError as exc:
             raise ValidationError(
@@ -648,6 +676,7 @@ class RefreshJournalRepository:
         journal_id: str | None = None,
         carried_entries: Sequence[str] | None = None,
         previous_tree_expires_at: datetime | None = None,
+        runtime_liveness: RuntimeLiveness | None = None,
         **kwargs: Any,
     ) -> RefreshJournalRecord:
         values = self._prepare_create(
@@ -674,7 +703,7 @@ class RefreshJournalRepository:
             raise ConflictError(
                 f"An active refresh journal already exists for server '{server_id}'"
             ) from exc
-        record = _record_from_values(values)
+        record = replace(_record_from_values(values), runtime_liveness=runtime_liveness)
         try:
             self._write_json(record)
         except BaseException:
@@ -825,6 +854,7 @@ class RefreshJournalRepository:
         retention_policy: str | None = None,
         pre_upgrade_backup_id: str | None = None,
         class_c_snapshot_id: str | None = None,
+        runtime_liveness: RuntimeLiveness | None = None,
     ) -> RefreshJournalRecord:
         if not isinstance(journal_id, str) or not journal_id:
             raise ValidationError("journal_id must be a non-empty string", field="journal_id")
@@ -865,9 +895,16 @@ class RefreshJournalRepository:
                 self._raise_mismatch(
                     None if row is None else _values_from_model(row), fencing_token
                 )
-            record = _record_from_values(_values_from_model(row))
+            record = replace(
+                _record_from_values(_values_from_model(row)), runtime_liveness=runtime_liveness
+            )
+            if runtime_liveness is not None:
+                # Never project QUIESCED to SQLite if its stop evidence has
+                # not made it to the durable refresh journal.
+                self._write_json(record)
             await session.commit()
-        self._write_json(record)
+        if runtime_liveness is None:
+            self._write_json(record)
         return record
 
     # ------------------------------------------------------------------
@@ -1171,7 +1208,9 @@ class RefreshJournalRepository:
             await session.commit()
         if not cast(CursorResult[Any], result).rowcount or record is None:
             return False
-        self._write_json(record)
+        mirrored = self._read_json(record.server_id)
+        if mirrored is None or mirrored.journal_id == record.journal_id:
+            self._write_json(record)
         return True
 
 
@@ -1190,24 +1229,230 @@ def _is_missing_refresh_journal_table(exc: OperationalError) -> bool:
     return "refresh_journals" in message and "no such table" in message
 
 
+@dataclass(frozen=True)
+class ServerRecoveryFence:
+    """Durable per-server RECOVERY_REQUIRED quarantine record on disk."""
+
+    server_id: str
+    reason: str
+    journal_path: str = ""
+    journal_id: str = ""
+    detected_at: str = ""
+    status: str = "RECOVERY_REQUIRED"
+
+
+def recovery_fence_path(layout: HostStateLayout, server_id: str) -> Path:
+    segment = validate_server_segment(server_id)
+    return layout.journal / segment / RECOVERY_FENCE_FILENAME
+
+
+def write_server_recovery_fence(
+    layout: HostStateLayout,
+    server_id: str,
+    *,
+    reason: str,
+    journal_path: str = "",
+    journal_id: str = "",
+) -> ServerRecoveryFence:
+    """Persist a durable per-server RECOVERY_REQUIRED fence under host-state."""
+    segment = validate_server_segment(server_id)
+    fence = ServerRecoveryFence(
+        server_id=segment,
+        reason=(reason or "recovery required")[:512],
+        journal_path=journal_path[:512],
+        journal_id=journal_id[:128],
+        detected_at=_utcnow().isoformat().replace("+00:00", "Z"),
+    )
+    target = recovery_fence_path(layout, segment)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = (
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": fence.status,
+                "server_id": fence.server_id,
+                "reason": fence.reason,
+                "journal_path": fence.journal_path,
+                "journal_id": fence.journal_id,
+                "detected_at": fence.detected_at,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    atomic_write_private(target, payload, mode=0o600, fsync_parent=True)
+    return fence
+
+
+def read_server_recovery_fence(
+    layout: HostStateLayout, server_id: str
+) -> ServerRecoveryFence | None:
+    """Read a per-server RECOVERY_REQUIRED fence; fails closed if corrupt."""
+    segment = validate_server_segment(server_id)
+    target = recovery_fence_path(layout, segment)
+    if not os.path.lexists(target):
+        return None
+    if target.is_symlink() or not target.is_file():
+        return ServerRecoveryFence(
+            server_id=segment,
+            reason="recovery fence file is a symlink or non-regular file",
+            journal_path=str(target),
+        )
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return ServerRecoveryFence(
+            server_id=segment,
+            reason=f"recovery fence file unreadable or corrupt: {exc}",
+            journal_path=str(target),
+        )
+    if not isinstance(data, dict):
+        return ServerRecoveryFence(
+            server_id=segment,
+            reason="recovery fence file is not a JSON object",
+            journal_path=str(target),
+        )
+    return ServerRecoveryFence(
+        server_id=segment,
+        reason=str(data.get("reason") or "server fenced for recovery"),
+        journal_path=str(data.get("journal_path", "")),
+        journal_id=str(data.get("journal_id", "")),
+        detected_at=str(data.get("detected_at", "")),
+        status=str(data.get("status") or "RECOVERY_REQUIRED"),
+    )
+
+
+def clear_server_recovery_fence(layout: HostStateLayout, server_id: str) -> bool:
+    """Remove a per-server RECOVERY_REQUIRED fence once an operator resolves it."""
+    target = recovery_fence_path(layout, server_id)
+    if not os.path.lexists(target):
+        return False
+    target.unlink()
+    return True
+
+
+def list_fenced_servers(layout: HostStateLayout) -> dict[str, ServerRecoveryFence]:
+    """Return all currently fenced servers under ``layout.journal``."""
+    fenced: dict[str, ServerRecoveryFence] = {}
+    journal_root = layout.journal
+    if journal_root.is_symlink() or not journal_root.is_dir():
+        return fenced
+    try:
+        entries = sorted(journal_root.iterdir())
+    except OSError:
+        return fenced
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            segment = validate_server_segment(entry.name)
+        except Exception:
+            continue
+        fence = read_server_recovery_fence(layout, segment)
+        if fence is not None:
+            fenced[segment] = fence
+    return fenced
+
+
+def _check_on_disk_recovery_fence(
+    layout: HostStateLayout,
+    server_id: str,
+    *,
+    allow_journal_id: str | None = None,
+) -> None:
+    """Fail closed if ``server_id`` has a RECOVERY_REQUIRED fence or corrupt/fenced swap journal."""
+    from app.modules.versioning.infrastructure.directory_swap import (
+        PHASE_RECOVERY_REQUIRED,
+        DirectorySwapJournal,
+    )
+
+    try:
+        segment = validate_server_segment(server_id)
+    except Exception:
+        return
+
+    fence = read_server_recovery_fence(layout, segment)
+    if fence is not None:
+        raise RefreshRecoveryRequiredError(
+            segment,
+            journal_id=fence.journal_id,
+            phase="RECOVERY_REQUIRED",
+            reason=fence.reason,
+        )
+
+    server_journal_dir = layout.journal / segment
+    if server_journal_dir.is_symlink() or not server_journal_dir.is_dir():
+        return
+    try:
+        candidates = sorted(server_journal_dir.iterdir())
+    except OSError as exc:
+        raise RefreshRecoveryRequiredError(
+            segment,
+            phase="RECOVERY_REQUIRED",
+            reason=f"journal directory unreadable: {exc}",
+        ) from exc
+
+    for candidate in candidates:
+        name = candidate.name
+        if not (
+            name in ("swap.json", "swap-rollback.json")
+            or (name.startswith("restore-") and name.endswith(".json"))
+        ):
+            continue
+        if candidate.is_symlink():
+            raise RefreshRecoveryRequiredError(
+                segment,
+                phase="RECOVERY_REQUIRED",
+                reason=f"swap/restore journal {name} is a symlink",
+            )
+        try:
+            rec = DirectorySwapJournal(candidate).read()
+        except Exception as exc:
+            raise RefreshRecoveryRequiredError(
+                segment,
+                phase="RECOVERY_REQUIRED",
+                reason=f"swap/restore journal {name} is unreadable or corrupt: {exc}",
+            ) from exc
+        if rec is None:
+            continue
+        if rec.phase == PHASE_RECOVERY_REQUIRED and rec.journal_id != allow_journal_id:
+            raise RefreshRecoveryRequiredError(
+                segment,
+                journal_id=rec.journal_id,
+                phase="RECOVERY_REQUIRED",
+                reason=rec.error or f"swap/restore journal {name} requires recovery",
+            )
+
+
 async def assert_no_unresolved_refresh(
     server_id: str,
     *,
     repository: RefreshJournalRepository | None = None,
+    layout: HostStateLayout | None = None,
     allow_journal_id: str | None = None,
 ) -> None:
-    """Fail closed when ``server_id`` still has a non-terminal refresh journal.
+    """Fail closed when ``server_id`` is fenced in RECOVERY_REQUIRED or has an active journal.
 
-    Start/restart must never replace a tree while a refresh/rollback is
-    unresolved. ``allow_journal_id`` exempts exactly one journal: the active
-    refresh/rollback's own id. A different unresolved journal still blocks.
+    Start/restart/writes must never proceed while a server is fenced in
+    ``RECOVERY_REQUIRED`` or while a refresh/rollback journal is unresolved.
+    ``allow_journal_id`` exempts exactly one journal: the active
+    refresh/rollback's own id. A different unresolved journal or a
+    ``RECOVERY_REQUIRED`` fence still blocks.
 
-    The check is best-effort only for a database whose schema has not been
+    The DB check is best-effort only for a database whose schema has not been
     created yet (bare unit-test fixtures); every other error propagates so boot
     stays fail-closed.
     """
+    eff_layout = layout or (
+        repository._layout if repository is not None else resolve_host_state_layout()
+    )
+    _check_on_disk_recovery_fence(
+        eff_layout, server_id, allow_journal_id=allow_journal_id
+    )
+
     owned = repository is None
-    repo = repository or RefreshJournalRepository(resolve_host_state_layout())
+    repo = repository or RefreshJournalRepository(eff_layout)
     try:
         try:
             record = await repo.get_active_for_server(server_id)
@@ -1223,15 +1468,37 @@ async def assert_no_unresolved_refresh(
             server_id,
             journal_id=record.journal_id,
             phase=record.phase,
+            reason=record.error or "",
         )
+
+
+def assert_server_not_fenced_sync(
+    server_id: str,
+    *,
+    layout: HostStateLayout | None = None,
+    allow_journal_id: str | None = None,
+) -> None:
+    """Synchronous filesystem fence check for write/GC/restore paths."""
+    eff_layout = layout or resolve_host_state_layout()
+    _check_on_disk_recovery_fence(
+        eff_layout, server_id, allow_journal_id=allow_journal_id
+    )
 
 
 __all__ = [
     "ACTIVE_PHASES",
     "ALL_PHASES",
     "JOURNAL_FILENAME",
+    "RECOVERY_FENCE_FILENAME",
     "RefreshJournalRecord",
     "RefreshJournalRepository",
+    "ServerRecoveryFence",
     "TERMINAL_PHASES",
     "assert_no_unresolved_refresh",
+    "assert_server_not_fenced_sync",
+    "clear_server_recovery_fence",
+    "list_fenced_servers",
+    "read_server_recovery_fence",
+    "recovery_fence_path",
+    "write_server_recovery_fence",
 ]

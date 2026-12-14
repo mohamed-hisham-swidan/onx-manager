@@ -42,11 +42,16 @@ class CreateAlertRuleRequest(BaseModel):
 async def get_metrics(
     server_id: str = Query(...),
     limit: int = Query(default=100, ge=1, le=10000),
-    query_bus: QueryBus = Depends(get_query_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.view")),
+    branch: str | None = Query(default=None),
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
+    _current_user: dict = Depends(require_server_permission("server.{id}.view")),  # noqa: B008
 ) -> list[dict]:
-    q = GetMetricsQuery(server_id=server_id, limit=limit)
-    points = await query_bus.ask(q)
+    if branch and branch.strip() not in ("", "main"):
+        from app.tasks.definitions.metrics_collector import get_branch_metrics
+
+        points = get_branch_metrics(server_id, branch.strip(), limit)
+    else:
+        points = await query_bus.ask(GetMetricsQuery(server_id=server_id, limit=limit))
     return [
         {
             "tps": p.tps,
@@ -69,8 +74,8 @@ async def get_metrics(
 async def create_alert_rule(
     server_id: str,
     body: CreateAlertRuleRequest,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.settings")),
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
+    _current_user: dict = Depends(require_server_permission("server.{id}.settings")),  # noqa: B008
 ) -> dict:
     cmd = CreateAlertRuleCommand(
         server_id=server_id,
@@ -87,8 +92,8 @@ async def create_alert_rule(
 @router.get("/alerts", response_model=list[dict])
 async def list_alerts(
     server_id: str | None = None,
-    session: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),  # noqa: B008
+    current_user: dict = Depends(get_current_user),  # noqa: B008
 ) -> list[dict]:
     repo = SQLAlertRuleRepository(session)
     if server_id:
@@ -125,8 +130,8 @@ async def list_alerts(
 
 @router.get("/host-resources", response_model=dict)
 async def get_host_resources(
-    session: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),  # noqa: B008
+    current_user: dict = Depends(get_current_user),  # noqa: B008
 ) -> dict:
     global_role = str(current_user.get("global_role") or "").lower()
     raw_roles = {str(r).lower() for r in current_user.get("roles", [])}
@@ -140,17 +145,17 @@ async def get_host_resources(
             status_code=403,
             detail="Permission denied: host resources require admin, owner, or server_admin role",
         )
-    budget = await ResourceBudgetService.get_budget(session)
-    if session.info.pop("reconciled_branch_runtimes", None):
-        await session.commit()
+    budget = await ResourceBudgetService.get_budget(session, reconcile=False)
     return budget.to_dict()
 
 
 @router.delete("/alerts/{alert_rule_id}", status_code=204)
 async def delete_alert_rule(
     alert_rule_id: str,
-    session: AsyncSession = Depends(get_db),
-    _current_user: dict = Depends(require_alert_rule_permission("settings:write")),
+    session: AsyncSession = Depends(get_db),  # noqa: B008
+    _current_user: dict = Depends(  # noqa: B008
+        require_alert_rule_permission("settings:write")  # noqa: B008
+    ),
 ) -> None:
     repo = SQLAlertRuleRepository(session)
     await repo.delete(alert_rule_id)

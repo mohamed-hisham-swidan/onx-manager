@@ -1,7 +1,61 @@
 "use strict";
 
+function cleanErrorMessage(message) {
+  if (typeof message !== "string") return message;
+  let cleaned = message.trim();
+  // Strip the Electron IPC wrapper, e.g.
+  // "Error invoking remote method 'desktop:connect-remote': Error: Could not reach ..."
+  cleaned = cleaned.replace(
+    /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,
+    "",
+  );
+  cleaned = cleaned.replace(/^Error:\s*/, "");
+  return cleaned;
+}
+
+const APPEARANCE_MODES = ["dark", "light"];
+const APPEARANCE_SKINS = ["graphite", "azure", "emerald", "amethyst", "amber", "crimson"];
+const APPEARANCE_CORNERS = ["rounded", "sharp"];
+const DEFAULT_APPEARANCE = { mode: "dark", skin: "graphite", corners: "rounded" };
+
+function normalizeAppearance(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  return {
+    mode: APPEARANCE_MODES.includes(source.mode) ? source.mode : DEFAULT_APPEARANCE.mode,
+    skin: APPEARANCE_SKINS.includes(source.skin) ? source.skin : DEFAULT_APPEARANCE.skin,
+    corners: APPEARANCE_CORNERS.includes(source.corners)
+      ? source.corners
+      : DEFAULT_APPEARANCE.corners,
+  };
+}
+
+function applyAppearance(appearance, doc) {
+  const normalized = normalizeAppearance(appearance);
+  const target = doc || (typeof document !== "undefined" ? document : null);
+  const root = target && target.documentElement ? target.documentElement : null;
+  if (!root) return normalized;
+  if (typeof root.setAttribute === "function") {
+    root.setAttribute("data-mode", normalized.mode);
+    root.setAttribute("data-skin", normalized.skin);
+    root.setAttribute("data-corners", normalized.corners);
+  }
+  if (root.dataset) {
+    root.dataset.mode = normalized.mode;
+    root.dataset.skin = normalized.skin;
+    root.dataset.corners = normalized.corners;
+  }
+  if (root.classList && typeof root.classList.toggle === "function") {
+    root.classList.toggle("dark", normalized.mode === "dark");
+  }
+  return normalized;
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { cleanErrorMessage, normalizeAppearance, applyAppearance, DEFAULT_APPEARANCE };
+}
+
 (function initLauncher() {
-  const api = window.onxDesktop;
+  const api = typeof window !== "undefined" ? window.onxDesktop : undefined;
   if (!api) return;
 
   const backendDot = document.getElementById("backend-dot");
@@ -13,8 +67,10 @@
   const localError = document.getElementById("local-error");
   const backendLogs = document.getElementById("backend-logs");
   const btnConnectLocal = document.getElementById("btn-connect-local");
+  const btnStopLocal = document.getElementById("btn-stop-local");
   const btnRestartLocal = document.getElementById("btn-restart-local");
   const btnToggleLogs = document.getElementById("btn-toggle-logs");
+  const chkAutoStartLocal = document.getElementById("chk-auto-start-local");
 
   const remoteForm = document.getElementById("remote-form");
   const remoteNameInput = document.getElementById("remote-name");
@@ -24,18 +80,39 @@
   const btnConnectRemote = document.getElementById("btn-connect-remote");
   const savedRemotesWrap = document.getElementById("saved-remotes-wrap");
   const savedRemotesList = document.getElementById("saved-remotes");
+  const btnToggleAddRemote = document.getElementById("btn-toggle-add-remote");
+  const addRemoteChevron = document.getElementById("add-remote-chevron");
 
   let hasLocalInstall = true;
   let currentPlatform = "linux";
   let setupCommand = "";
   let copyResetTimer = null;
   let lastDisplayedRemoteError = null;
+  let testProbeSeq = 0;
+  let editingId = null;
+
+  function resetRemoteForm() {
+    editingId = null;
+    remoteForm.reset();
+    remoteUrlInput.readOnly = false;
+    remoteUrlInput.removeAttribute("title");
+    btnConnectRemote.textContent = "Connect & Save";
+    remoteStatus.style.display = "none";
+    ++testProbeSeq;
+    btnTestRemote.disabled = false;
+  }
+
+  remoteUrlInput.addEventListener("input", () => {
+    ++testProbeSeq;
+    btnTestRemote.disabled = false;
+    remoteStatus.style.display = "none";
+  });
 
   function getZeroGitInstallCommand(platform) {
     if (platform === "win32") {
       return 'Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"; Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force; cd onx-manager-master; powershell -ExecutionPolicy Bypass -File .\\install.ps1';
     }
-    return "curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash";
+    return "curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash -s -- --mode=local";
   }
 
   function isMissingVenvError(message) {
@@ -55,6 +132,12 @@
     }
   }
 
+  function updateStopButtonVisibility(status) {
+    if (!btnStopLocal) return;
+    const canStop = status === "starting" || status === "running";
+    btnStopLocal.style.display = canStop ? "inline-flex" : "none";
+  }
+
   function renderBackendStatus(backend) {
     if (!backend) return;
 
@@ -63,7 +146,8 @@
       (backend.status === "stopped" || isMissingVenvError(backend.error))
     ) {
       backendDot.className = "dot";
-      backendStatusText.textContent = "Local backend not installed";
+      backendStatusText.textContent = "Local Panel not installed";
+      updateStopButtonVisibility("stopped");
       if (localSplash) {
         localSplash.style.display = "none";
       }
@@ -73,28 +157,29 @@
     }
 
     backendDot.className = `dot ${backend.status}`;
+    updateStopButtonVisibility(backend.status);
     if (backend.status === "running") {
       backendStatusText.textContent = `Running on 127.0.0.1:${backend.port}`;
       if (localSplash) {
         localSplash.style.display = "none";
       }
     } else if (backend.status === "starting") {
-      backendStatusText.textContent = "Starting local backend...";
+      backendStatusText.textContent = "Starting Local Panel...";
       if (localSplash) {
         localSplash.style.display = "block";
         localSplash.textContent =
-          "Launching local ONX panel service and preparing your dashboard...";
+          "Launching Local Panel and preparing your dashboard...";
       }
     } else if (backend.status === "error") {
       backendStatusText.textContent =
         backend.error && backend.error.includes("exited unexpectedly")
-          ? "Backend crashed unexpectedly"
-          : "Backend failed to start";
+          ? "Local Panel crashed unexpectedly"
+          : "Local Panel failed to start";
       if (localSplash) {
         localSplash.style.display = "none";
       }
     } else {
-      backendStatusText.textContent = "Stopped";
+      backendStatusText.textContent = "Local Panel stopped";
       if (localSplash) {
         localSplash.style.display = "none";
       }
@@ -102,7 +187,7 @@
 
     if (backend.error) {
       localError.style.display = "block";
-      localError.textContent = backend.error;
+      localError.textContent = cleanErrorMessage(backend.error);
     } else {
       localError.style.display = "none";
       localError.textContent = "";
@@ -112,16 +197,51 @@
   function showRemoteMessage(text, kind) {
     remoteStatus.style.display = "block";
     remoteStatus.className = `alert ${kind || ""}`;
-    remoteStatus.textContent = text;
+    remoteStatus.textContent = cleanErrorMessage(text);
+  }
+
+  function setAddRemoteFormOpen(open) {
+    remoteForm.style.display = open ? "block" : "none";
+    if (btnToggleAddRemote) {
+      btnToggleAddRemote.setAttribute("aria-expanded", String(open));
+    }
+    if (addRemoteChevron) {
+      addRemoteChevron.textContent = open ? "▾" : "▸";
+    }
+  }
+
+  if (btnToggleAddRemote) {
+    btnToggleAddRemote.addEventListener("click", () => {
+      const open = remoteForm.style.display === "none" || editingId !== null;
+      resetRemoteForm();
+      setAddRemoteFormOpen(open);
+      if (open) remoteNameInput.focus();
+    });
+  }
+
+  async function connectRemote(profile) {
+    const result = await api.connectRemote(profile);
+    if (result?.committed) {
+      resetRemoteForm();
+      renderSavedRemotes(result.store.remotes);
+    }
   }
 
   function renderSavedRemotes(remotes) {
     if (!Array.isArray(remotes) || remotes.length === 0) {
       savedRemotesWrap.style.display = "none";
       savedRemotesList.innerHTML = "";
+      if (btnToggleAddRemote) {
+        btnToggleAddRemote.style.display = "none";
+      }
+      setAddRemoteFormOpen(true);
       return;
     }
     savedRemotesWrap.style.display = "block";
+    if (btnToggleAddRemote) {
+      btnToggleAddRemote.style.display = "inline-flex";
+    }
+    setAddRemoteFormOpen(false);
     savedRemotesList.innerHTML = "";
     for (const item of remotes) {
       const row = document.createElement("div");
@@ -146,22 +266,67 @@
       openBtn.addEventListener("click", async () => {
         showRemoteMessage(`Connecting to ${item.url}...`);
         try {
-          await api.connectRemote({ id: item.id, name: item.name, url: item.url });
+          await connectRemote({
+            id: item.id,
+            name: item.name,
+            url: item.url,
+          });
         } catch (err) {
           showRemoteMessage(err.message || "Failed to connect", "error");
         }
+      });
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "ghost";
+      testBtn.textContent = "Test";
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        const seq = ++testProbeSeq;
+        btnTestRemote.disabled = false;
+        showRemoteMessage(`Checking ${item.name}…`);
+        try {
+          const result = await api.probeRemote(item.url);
+          if (seq !== testProbeSeq) return;
+          showRemoteMessage(result.ok ? `${item.name} is reachable` : result.error, result.ok ? "ok" : "error");
+        } catch {
+          if (seq === testProbeSeq) showRemoteMessage("Could not test this panel.", "error");
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => {
+        resetRemoteForm();
+        editingId = item.id;
+        remoteNameInput.value = item.name;
+        remoteUrlInput.value = item.url;
+        remoteUrlInput.readOnly = true;
+        remoteUrlInput.title = "Use Add Remote Panel for a different address.";
+        btnConnectRemote.textContent = "Save & Connect";
+        setAddRemoteFormOpen(true);
+        remoteNameInput.focus();
       });
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.textContent = "Remove";
       delBtn.addEventListener("click", async () => {
-        const updated = await api.deleteRemote(item.id);
-        renderSavedRemotes(updated.remotes);
+        delBtn.disabled = true;
+        try {
+          const updated = await api.deleteRemote(item.id);
+          resetRemoteForm();
+          renderSavedRemotes(updated.remotes);
+        } catch {
+          showRemoteMessage("Could not remove the panel. Close its session and try again.", "error");
+          delBtn.disabled = false;
+        }
       });
 
-      actions.appendChild(openBtn);
-      actions.appendChild(delBtn);
+      delBtn.className = "ghost remove";
+      actions.append(testBtn, editBtn, delBtn, openBtn);
       row.appendChild(meta);
       row.appendChild(actions);
       savedRemotesList.appendChild(row);
@@ -209,7 +374,7 @@
     try {
       await api.connectLocal();
     } catch (err) {
-      const msg = err.message || "Failed to start local backend.";
+      const msg = cleanErrorMessage(err.message || "Failed to start Local Panel.");
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";
@@ -223,12 +388,26 @@
     }
   });
 
+  if (btnStopLocal) {
+    btnStopLocal.addEventListener("click", async () => {
+      btnStopLocal.disabled = true;
+      try {
+        await api.stopLocal();
+      } catch (err) {
+        localError.style.display = "block";
+        localError.textContent = cleanErrorMessage(err.message || "Failed to stop Local Panel.");
+      } finally {
+        btnStopLocal.disabled = false;
+      }
+    });
+  }
+
   btnRestartLocal.addEventListener("click", async () => {
     btnRestartLocal.disabled = true;
     try {
       await api.restartBackend();
     } catch (err) {
-      const msg = err.message || "Failed to restart local backend.";
+      const msg = cleanErrorMessage(err.message || "Failed to restart Local Panel.");
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";
@@ -242,11 +421,33 @@
     }
   });
 
+  if (chkAutoStartLocal) {
+    chkAutoStartLocal.addEventListener("change", async () => {
+      const desired = Boolean(chkAutoStartLocal.checked);
+      chkAutoStartLocal.disabled = true;
+      try {
+        const updated = await api.setAutoStartLocal(desired);
+        if (updated && typeof updated.autoStartLocal === "boolean") {
+          chkAutoStartLocal.checked = updated.autoStartLocal;
+        }
+      } catch {
+        chkAutoStartLocal.checked = !desired;
+      } finally {
+        chkAutoStartLocal.disabled = false;
+      }
+    });
+  }
+
   btnToggleLogs.addEventListener("click", async () => {
     const isOpen = backendLogs.classList.toggle("open");
+    btnToggleLogs.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
-      const lines = await api.getBackendLogs();
-      backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no backend output captured yet)";
+      try {
+        const lines = await api.getBackendLogs();
+        backendLogs.textContent = lines.length ? lines.join("\n") : "No output yet.";
+      } catch {
+        backendLogs.textContent = "Logs unavailable. Close and reopen to try again.";
+      }
     }
   });
 
@@ -256,16 +457,18 @@
       showRemoteMessage("Enter a remote panel URL first.", "error");
       return;
     }
+    const seq = ++testProbeSeq;
     btnTestRemote.disabled = true;
     showRemoteMessage("Checking remote ONX panel...");
     try {
       const res = await api.probeRemote(url);
+      if (seq !== testProbeSeq) return;
       if (res.ok) {
         const authLabel =
           res.authMode === "local_zero_login"
             ? "Passwordless Local"
-            : res.authMode === "jwt"
-              ? "JWT Login"
+            : res.authMode === "jwt" || res.authMode === "cookie_session"
+              ? "Session Login"
               : null;
         const meta = [
           res.version ? `v${res.version}` : null,
@@ -279,9 +482,12 @@
         showRemoteMessage(res.error || "Remote panel did not respond as ONX Manager.", "error");
       }
     } catch (err) {
+      if (seq !== testProbeSeq) return;
       showRemoteMessage(err.message || "Probe failed.", "error");
     } finally {
-      btnTestRemote.disabled = false;
+      if (seq === testProbeSeq) {
+        btnTestRemote.disabled = false;
+      }
     }
   });
 
@@ -291,9 +497,9 @@
     const name = remoteNameInput.value.trim();
     if (!url) return;
     btnConnectRemote.disabled = true;
-    showRemoteMessage(`Connecting to ${url}...`);
+    showRemoteMessage("Connecting to panel…");
     try {
-      await api.connectRemote({ name, url });
+      await connectRemote({ id: editingId || undefined, name, url });
     } catch (err) {
       showRemoteMessage(err.message || "Failed to connect to remote panel.", "error");
     } finally {
@@ -303,11 +509,32 @@
 
   function applyStatePayload(payload) {
     if (!payload) return;
+    if (payload.store?.remotes) {
+      if (editingId && (payload.target?.mode === "remote" ||
+          !payload.store.remotes.some((remote) => remote.id === editingId))) resetRemoteForm();
+      renderSavedRemotes(payload.store.remotes);
+    }
+    if (payload.appearance) {
+      applyAppearance(payload.appearance);
+    } else if (payload.store?.appearance) {
+      applyAppearance(payload.store.appearance);
+    }
     if (typeof payload.hasLocalInstall === "boolean") {
       hasLocalInstall = payload.hasLocalInstall;
     }
     if (payload.platform) {
       currentPlatform = payload.platform;
+    }
+    if (chkAutoStartLocal) {
+      const pref =
+        typeof payload.autoStartLocal === "boolean"
+          ? payload.autoStartLocal
+          : typeof payload.store?.autoStartLocal === "boolean"
+            ? payload.store.autoStartLocal
+            : null;
+      if (pref !== null) {
+        chkAutoStartLocal.checked = pref;
+      }
     }
     renderLocalSetupCard(hasLocalInstall, currentPlatform);
     if (payload.backend) {
@@ -317,6 +544,14 @@
       if (payload.remoteError !== lastDisplayedRemoteError) {
         lastDisplayedRemoteError = payload.remoteError;
         showRemoteMessage(payload.remoteError, "error");
+      }
+    } else if (Array.isArray(payload.migrationErrors) && payload.migrationErrors.length > 0) {
+      const summary = payload.migrationErrors
+        .map((m) => `${m.name || m.url}: ${m.error}`)
+        .join("\n");
+      if (summary !== lastDisplayedRemoteError) {
+        lastDisplayedRemoteError = summary;
+        showRemoteMessage(`Some legacy remote profiles were skipped:\n${summary}`, "error");
       }
     } else {
       lastDisplayedRemoteError = null;
@@ -329,6 +564,7 @@
 
   api.getState().then((state) => {
     applyStatePayload(state);
-    renderSavedRemotes(state.store?.remotes || []);
+  }).catch(() => {
+    showRemoteMessage("Could not load saved panels. Reopen the connection manager.", "error");
   });
 })();

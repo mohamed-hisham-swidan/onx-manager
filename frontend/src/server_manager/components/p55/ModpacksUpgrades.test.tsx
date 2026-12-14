@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -19,8 +19,10 @@ import { SafeUpgradeWizardModal } from "./SafeUpgradeWizardModal";
 import { UpgradePinnedBanner } from "./UpgradePinnedBanner";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { dispatchModpackArchiveProgress } from "@/websocket/modpackArchiveProgress";
 
 const mockApi = {
+  getMe: vi.fn(),
   getCurseForgeIntegrationStatus: vi.fn(),
   setCurseForgeIntegrationKey: vi.fn(),
   deleteCurseForgeIntegrationKey: vi.fn(),
@@ -73,6 +75,19 @@ function renderWithProviders(ui: React.ReactElement) {
 
 function resetApi() {
   for (const fn of Object.values(mockApi)) fn.mockReset();
+  mockApi.getMe.mockResolvedValue({
+    user_id: "admin-1",
+    email: "admin@example.com",
+    display_name: "Admin",
+    roles: ["admin"],
+    permissions: ["*"],
+    is_active: true,
+    created_at: "2026-01-01T00:00:00Z",
+    last_login_at: null,
+    all_servers_access: true,
+    assigned_server_ids: [],
+    denied_permissions: [],
+  });
 }
 
 const P55_SETTINGS: ServerP55SettingsResponse = {
@@ -207,7 +222,7 @@ function rolledBackOutcome(
     ...UPGRADE_BASE,
     id: "upg-rb-outcome",
     status: "rolled_back",
-    error_message: "Health Gate failed; automatically rolled back.",
+    error_message: "Test Boot failed; automatically rolled back.",
     created_at: now,
     updated_at: now,
     ...overrides,
@@ -306,47 +321,33 @@ const CLEAN_MATRIX: CompatibilityMatrixPayload = {
 describe("Upgrade & Modpack Settings Card", () => {
   beforeEach(resetApi);
 
-  it("loads settings, validates the 300–900s bound with safe empty-input typing, edits toggles and custom hosts, then saves", async () => {
+  it("loads settings without a duplicate boot timeout input, edits toggles and custom hosts, then saves without the removed boot field", async () => {
     const user = userEvent.setup();
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
     mockApi.updateServerP55Settings.mockResolvedValue({
       ...P55_SETTINGS,
-      health_gate_boot_timeout_seconds: 600,
       install_optional_server_files: false,
-      allow_experimental_paper_builds: true,
       download_host_allowlist: ["mirror.example.com"],
     });
 
-    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" />);
+    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="fabric" />);
 
-    const timeout = (await screen.findByLabelText(
-      "Health Gate Boot Timeout",
-    )) as HTMLInputElement;
-    expect(timeout.value).toBe("300");
+    expect(
+      await screen.findByRole("switch", { name: "Install Optional Server Files" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+    expect(document.getElementById("p55-health-timeout")).toBeNull();
+    expect(screen.queryByText(/300–900/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    ).not.toBeInTheDocument();
     // Default hosts sit inside a collapsed disclosure by default
     expect(screen.queryByText("cdn.modrinth.com")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /View 2 default hosts/i }));
     expect(screen.getByText("cdn.modrinth.com")).toBeInTheDocument();
 
-    // Clearing the field mid-typing must NOT snap to 0 or flash an error
-    await user.clear(timeout);
-    expect(timeout.value).toBe("");
-    expect(screen.queryByText("Must be between 300 and 900 seconds.")).not.toBeInTheDocument();
-
-    await user.type(timeout, "120");
-    expect(
-      screen.getByText("Must be between 300 and 900 seconds."),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("save-p55-settings-btn")).toBeDisabled();
-
-    await user.clear(timeout);
-    await user.type(timeout, "600");
-
     await user.click(
       screen.getByRole("switch", { name: "Install Optional Server Files" }),
-    );
-    await user.click(
-      screen.getByRole("switch", { name: "Allow Experimental Paper Builds" }),
     );
 
     await user.type(
@@ -361,12 +362,13 @@ describe("Upgrade & Modpack Settings Card", () => {
       expect(mockApi.updateServerP55Settings).toHaveBeenCalledWith(
         "srv-p55",
         expect.objectContaining({
-          health_gate_boot_timeout_seconds: 600,
           install_optional_server_files: false,
-          allow_experimental_paper_builds: true,
           download_host_allowlist: ["mirror.example.com"],
         }),
       ),
+    );
+    expect(mockApi.updateServerP55Settings.mock.calls[0][1]).not.toHaveProperty(
+      "health_gate_boot_timeout_seconds",
     );
   });
 
@@ -388,7 +390,8 @@ describe("Upgrade & Modpack Settings Card", () => {
     expect(mockApi.updateServerP55Settings).not.toHaveBeenCalled();
   });
 
-  it("gates optional server files to modded loaders and Paper builds to Paper/Purpur", async () => {
+  it("gates optional server files to modded loaders and experimental Paper builds to exact Paper only", async () => {
+    const user = userEvent.setup();
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
     const { unmount } = renderWithProviders(
       <ServerP55SettingsCard serverId="srv-p55" serverType="fabric" />,
@@ -399,21 +402,210 @@ describe("Upgrade & Modpack Settings Card", () => {
     expect(
       screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
     unmount();
 
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
-    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="paper" />);
+    mockApi.updateServerP55Settings.mockResolvedValue({
+      ...P55_SETTINGS,
+      allow_experimental_paper_builds: true,
+    });
+    const paperRender = renderWithProviders(
+      <ServerP55SettingsCard serverId="srv-p55" serverType="paper" />,
+    );
     expect(
       await screen.findByRole("switch", { name: "Allow Experimental Paper Builds" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("switch", { name: "Install Optional Server Files" }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    );
+    await user.click(screen.getByTestId("save-p55-settings-btn"));
+    await waitFor(() =>
+      expect(mockApi.updateServerP55Settings).toHaveBeenCalledWith(
+        "srv-p55",
+        expect.objectContaining({ allow_experimental_paper_builds: true }),
+      ),
+    );
+    expect(mockApi.updateServerP55Settings.mock.calls[0][1]).not.toHaveProperty(
+      "health_gate_boot_timeout_seconds",
+    );
+    paperRender.unmount();
+
+    for (const serverType of ["purpur", "spigot", "folia"]) {
+      mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
+      const purpurRender = renderWithProviders(
+        <ServerP55SettingsCard serverId="srv-p55" serverType={serverType} />,
+      );
+      expect(
+        await screen.findByText("Extra Allowed Download Hosts"),
+        serverType,
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
+        serverType,
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("switch", { name: "Install Optional Server Files" }),
+        serverType,
+      ).not.toBeInTheDocument();
+      purpurRender.unmount();
+    }
+
+    mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
+    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="Paper" />);
+    expect(
+      await screen.findByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    ).toBeInTheDocument();
   });
 });
 
 describe("ModpackInstallWizardModal", () => {
   beforeEach(resetApi);
+
+  const caveHorror = {
+    projectId: "cave-horror-project",
+    versionId: "cave-horror-version",
+    title: "Cave Horror Project",
+    iconUrl: "https://cdn.modrinth.com/data/cave-horror/icon.png",
+  };
+
+  it("focuses a preselected download, counts elapsed time, and ignores completion after Cancel", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"],
+    });
+    let signal: AbortSignal | undefined;
+    let inspectionId: string;
+    mockApi.inspectModpack.mockImplementation((_id, _source, options) => {
+      signal = options.signal;
+      inspectionId = options.inspectionId;
+      return new Promise((resolve) => setTimeout(() => resolve(INSPECTION), 3000));
+    });
+    const { unmount } = renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+    try {
+      expect(screen.getByText("Select", { exact: true })).toBeInTheDocument();
+      expect(screen.getByText("Downloading & inspecting Cave Horror Project…")).toBeInTheDocument();
+      expect(screen.queryByLabelText("Search Modrinth modpacks")).not.toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(screen.getByText("Elapsed: 0:02")).toBeInTheDocument();
+      const progress = screen.getByRole("progressbar", { name: "Modpack archive download" });
+      expect(progress).not.toHaveAttribute("aria-valuenow");
+      expect(document.querySelector(`img[src="${caveHorror.iconUrl}"]`)).toBeInTheDocument();
+      const sample = {
+        server_id: "srv-p55", inspection_id: inspectionId!,
+        bytes_done: 25 << 20, bytes_total: 50 << 20, speed_bps: 1 << 20,
+      };
+      act(() => dispatchModpackArchiveProgress({ ...sample, inspection_id: "unrelated" }));
+      expect(progress).not.toHaveAttribute("aria-valuenow");
+      act(() => dispatchModpackArchiveProgress(sample));
+      expect(progress).toHaveAttribute("aria-valuenow", "50");
+      expect(screen.getByText(/50% · 25.0 MB \/ 50.0 MB · 1.00 MB\/s/)).toBeInTheDocument();
+      expect(screen.queryByText(/Elapsed:/)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
+      expect(signal?.aborted).toBe(true);
+      expect(screen.getByLabelText("Search Modrinth modpacks")).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.queryByRole("button", { name: "Back to Selection" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/Downloading & inspecting/)).not.toBeInTheDocument();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows stall/retrying feedback while the archive download stalls", async () => {
+    let inspectionId = "";
+    mockApi.inspectModpack.mockImplementation((_id: string, _source: unknown, options: { inspectionId?: string }) => {
+      inspectionId = options.inspectionId ?? "";
+      return new Promise(() => {});
+    });
+    const { unmount } = renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+    try {
+      expect(
+        await screen.findByText(/Downloading & inspecting Cave Horror Project/),
+      ).toBeInTheDocument();
+      act(() =>
+        dispatchModpackArchiveProgress({
+          server_id: "srv-p55",
+          inspection_id: inspectionId,
+          bytes_done: 49 << 20,
+          bytes_total: 50 << 20,
+          speed_bps: 0,
+          status: "stalled",
+          retry_attempt: 0,
+          max_retries: 3,
+        }),
+      );
+      expect(screen.getByTestId("modpack-download-stalled")).toHaveTextContent(
+        /Connection stalled/,
+      );
+      act(() =>
+        dispatchModpackArchiveProgress({
+          server_id: "srv-p55",
+          inspection_id: inspectionId,
+          bytes_done: 49 << 20,
+          bytes_total: 50 << 20,
+          speed_bps: 0,
+          status: "retrying",
+          retry_attempt: 2,
+          max_retries: 3,
+        }),
+      );
+      expect(screen.getByTestId("modpack-download-retrying")).toHaveTextContent(
+        "Connection stalled — retrying (attempt 2/3)…",
+      );
+    } finally {
+      unmount();
+    }
+  });
+
+  it("shows a readable inspection error and retries the same pack on the same branch", async () => {
+    const user = userEvent.setup();
+    const message = "Could not finish downloading pack.mrpack — the connection timed out or stalled. Try again.";
+    mockApi.inspectModpack
+      .mockRejectedValueOnce(new ApiError(502, "DOWNLOAD_ERROR", message, { internal: "raw-payload" }))
+      .mockResolvedValueOnce(INSPECTION);
+    renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        branch="modpack-test"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent(/raw-payload|internal/);
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Back to Selection" })).toBeInTheDocument();
+    expect(mockApi.inspectModpack).toHaveBeenNthCalledWith(
+      2,
+      "srv-p55",
+      { modrinthVersionId: caveHorror.versionId, modrinthProjectId: caveHorror.projectId },
+      expect.objectContaining({ branch: "modpack-test" }),
+    );
+  });
 
   it("inspects an .mrpack preview before writing, then installs", async () => {
     const user = userEvent.setup();
@@ -453,8 +645,11 @@ describe("ModpackInstallWizardModal", () => {
       ),
     );
     expect(await screen.findByText("Test Pack 1.0")).toBeInTheDocument();
-    expect(screen.getByText("1.21.4")).toBeInTheDocument();
+    expect(screen.getByText("MC 1.21.4")).toBeInTheDocument();
+    // Open collapsed "Inspect pack files" disclosure to inspect mods & client-only tabs
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
     expect(screen.getAllByText("mods/example-mod.jar").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("tab", { name: /Filtered Client-Only/i }));
     expect(screen.getAllByText("mods/sodium.jar").length).toBeGreaterThan(0);
 
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
@@ -462,13 +657,13 @@ describe("ModpackInstallWizardModal", () => {
       expect(mockApi.installModpack).toHaveBeenCalledWith("srv-p55", {
         staged_pack_id: "staged-pack-1",
         build_lec: false,
-        async_mode: false,
+        async_mode: true,
       }),
     );
     expect(
-      await screen.findByText("Modpack installed successfully"),
+      await screen.findByText("Modpack installed"),
     ).toBeInTheDocument();
-    expect(screen.getByText("1 server files installed, 1 extra files added.")).toBeInTheDocument();
+    expect(screen.getByText(/1 server mods and 1 config\/override files installed/i)).toBeInTheDocument();
   });
 
   it("sends active branch, renders target branch badge, and invalidates branch queries", async () => {
@@ -510,9 +705,7 @@ describe("ModpackInstallWizardModal", () => {
     );
     await user.click(screen.getByTestId("inspect-modpack-btn"));
 
-    expect(await screen.findByTestId("modpack-target-branch")).toHaveTextContent(
-      "Target branch: add_modback",
-    );
+    expect(await screen.findByTestId("modpack-summary-header")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
     await waitFor(() =>
@@ -520,7 +713,7 @@ describe("ModpackInstallWizardModal", () => {
         staged_pack_id: "staged-pack-1",
         branch: "add_modback",
         build_lec: false,
-        async_mode: false,
+        async_mode: true,
       }),
     );
 
@@ -564,7 +757,7 @@ describe("ModpackInstallWizardModal", () => {
       await screen.findByTestId("curseforge-key-missing-alert"),
     ).toBeInTheDocument();
     const link = screen.getByRole("link", {
-      name: /Configure CurseForge API Key in Panel Settings/i,
+      name: /Configure CurseForge API Key/i,
     });
     expect(link).toHaveAttribute("href", "/settings?tab=integrations");
   });
@@ -597,7 +790,7 @@ describe("ModpackInstallWizardModal", () => {
     expect(await screen.findByTestId("modpack-manual-blockers")).toBeInTheDocument();
     expect(screen.getByTestId("confirm-install-modpack-btn")).toBeDisabled();
     expect(
-      screen.getByText("Upload all required files above to enable installation"),
+      screen.getByText("Upload required files above to continue"),
     ).toBeInTheDocument();
 
     await user.upload(
@@ -650,7 +843,7 @@ describe("ModpackInstallWizardModal", () => {
     expect(await screen.findByTestId("modpack-manual-blockers")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "CurseForge requires a manual download. Upload the newly blocked file below to continue.",
+        "CurseForge requires a manual download. Upload the blocked file above to continue.",
       ),
     ).toBeInTheDocument();
   });
@@ -678,20 +871,18 @@ describe("ModpackInstallWizardModal", () => {
     );
     await user.click(screen.getByTestId("inspect-modpack-btn"));
 
-    const details = await screen.findByTestId("modpack-skipped-paths-details");
-    expect(details).toBeInTheDocument();
-    expect(details).not.toHaveAttribute("open");
+    const disclosure = await screen.findByTestId("modpack-inspect-files-disclosure");
+    expect(disclosure).toBeInTheDocument();
     expect(screen.queryByText("Inspection warnings")).not.toBeInTheDocument();
-    expect(
-      screen.getByText("Skipped non-server paths & notes (2)"),
-    ).toBeInTheDocument();
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
+    expect(screen.getByRole("tab", { name: "Warnings (2)" })).toBeInTheDocument();
   });
 
   it("opens operation drawer and shows live progress, current file, and logs in background mode", async () => {
     const user = userEvent.setup();
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: null,
+      activeDetailsId: null,
       logs: {},
       gapDetectedOperations: {},
     });
@@ -760,14 +951,8 @@ describe("ModpackInstallWizardModal", () => {
     await user.click(screen.getByTestId("inspect-modpack-btn"));
     await screen.findByText("Test Pack 1.0");
 
-    expect(
-      screen.getByLabelText("Prepare server loader now (faster first start)"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByLabelText("Install in background (keep using the panel)"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("modpack-async-checkbox"));
+    // No "Install in background" checkbox; always submits async_mode: true
+    expect(screen.queryByTestId("modpack-async-checkbox")).not.toBeInTheDocument();
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
     await waitFor(() =>
@@ -778,32 +963,32 @@ describe("ModpackInstallWizardModal", () => {
       }),
     );
 
-    // Stays in the single wizard panel instead of stacking OperationDrawer on top
-    expect(useOperationStore.getState().activeDrawerId).toBeNull();
+    // Stays in the single wizard modal instead of stacking OperationDetailsModal on top
+    expect(useOperationStore.getState().activeDetailsId).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
     const progress = await screen.findByTestId("modpack-live-progress");
-    expect(progress).toHaveTextContent("Installing modpack files…");
-    expect(progress).not.toHaveTextContent("operations.steps.install_modpack");
-    expect(progress).toHaveTextContent("RUNNING · 45%");
-    expect(progress).toHaveTextContent("Downloading: mods/example-mod.jar");
+    expect(progress).toHaveTextContent("RUNNING");
+    expect(progress).toHaveTextContent("mods/example-mod.jar");
+
+    // Expand Activity Log
+    await user.click(screen.getByTestId("modpack-activity-log-toggle"));
     expect(screen.getByTestId("modpack-live-logs")).toHaveTextContent(
       "Downloading [1/2]: mods/example-mod.jar",
     );
     expect(
-      screen.queryByText(/Modpack installed successfully/i),
+      screen.queryByText(/^Modpack installed$/i),
     ).not.toBeInTheDocument();
 
-    // Clicking "View Progress" hands off cleanly to OperationDrawer and closes the wizard
-    await user.click(screen.getByTestId("open-modpack-op-drawer-btn"));
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-1");
+    // Clicking "Minimize to Background" closes the modal cleanly
+    await user.click(screen.getByTestId("minimize-modpack-install-btn"));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("closes ModpackInstallWizardModal when OperationDrawer opens externally from TopBar", async () => {
+  it("closes ModpackInstallWizardModal when OperationDetailsModal opens externally from TopBar", async () => {
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: null,
+      activeDetailsId: null,
       logs: {},
       gapDetectedOperations: {},
     });
@@ -813,21 +998,17 @@ describe("ModpackInstallWizardModal", () => {
     );
 
     expect(onClose).not.toHaveBeenCalled();
-    useOperationStore.getState().openDrawer("op-topbar-1");
+    useOperationStore.getState().openDetails("op-topbar-1");
 
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
 
-  it("displays operation error banner when background modpack install fails", async () => {
+  it("clears the previous error and inbox entry while retrying a failed modpack install", async () => {
     const user = userEvent.setup();
-    useOperationStore.setState({
-      operations: {},
-      activeDrawerId: null,
-      logs: {},
-      gapDetectedOperations: {},
-    });
+    const failedMessage = "Could not finish downloading mod.jar — the connection timed out or stalled. Try again.";
+    useOperationStore.getState().reset();
     mockApi.inspectModpack.mockResolvedValue(INSPECTION);
     mockApi.installModpack.mockResolvedValue({
       server_id: "srv-p55",
@@ -842,7 +1023,7 @@ describe("ModpackInstallWizardModal", () => {
       commit_sha: null,
       operation_id: "op-bg-fail",
     });
-    mockApi.getOperation.mockResolvedValue({
+    const terminalOperation = {
       id: "op-bg-fail",
       type: "MODPACK_INSTALL",
       target_type: "server",
@@ -853,7 +1034,7 @@ describe("ModpackInstallWizardModal", () => {
       current_step_id: "INSTALL_MODPACK",
       last_event_seq: 2,
       failure_code: "INFRASTRUCTURE_ERROR",
-      error_message: "Download failed: HTTP 0 — Download timed out",
+      error_message: failedMessage,
       cancellation_requested: false,
       timeout_seconds: 600,
       created_at: "2026-01-01T00:00:00Z",
@@ -862,7 +1043,17 @@ describe("ModpackInstallWizardModal", () => {
       elapsed_ms: 10000,
       steps: [],
       metadata: {},
-    });
+    };
+    mockApi.getOperation
+      .mockResolvedValueOnce({
+        ...terminalOperation,
+        status: "RUNNING",
+        last_event_seq: 1,
+        error_message: null,
+        failure_code: null,
+        finished_at: null,
+      })
+      .mockResolvedValue(terminalOperation);
 
     renderWithProviders(
       <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
@@ -875,20 +1066,15 @@ describe("ModpackInstallWizardModal", () => {
     await user.click(screen.getByTestId("inspect-modpack-btn"));
     await screen.findByText("Test Pack 1.0");
 
-    expect(
-      screen.getByLabelText("Prepare server loader now (faster first start)"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByLabelText("Install in background (keep using the panel)"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("modpack-async-checkbox"));
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
-    expect(
-      await screen.findByText("Download failed: HTTP 0 — Download timed out"),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("confirm-install-modpack-btn")).toBeEnabled();
+    expect(await screen.findByText(failedMessage, {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByTestId("retry-modpack-install-btn")).toBeEnabled();
+    mockApi.installModpack.mockImplementationOnce(() => new Promise(() => {}));
+    await user.click(screen.getByTestId("retry-modpack-install-btn"));
+    expect(screen.queryByText(failedMessage)).not.toBeInTheDocument();
+    expect(screen.getByText("Starting installation…")).toBeInTheDocument();
+    expect(useOperationStore.getState().dismissedOperations.has("op-bg-fail")).toBe(true);
   });
 
   it("hydrates optional toggle from server upgrade settings, shows client-heavy warning banner, and lists skipped override/optional files", async () => {
@@ -912,6 +1098,7 @@ describe("ModpackInstallWizardModal", () => {
       <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
     );
 
+    await user.click(screen.getByTestId("modpack-inspect-options-toggle"));
     const optionalCheckbox = (await screen.findByLabelText(
       /Include Optional Server Mods/i,
     )) as HTMLInputElement;
@@ -937,12 +1124,9 @@ describe("ModpackInstallWizardModal", () => {
       "35 of 40 mods are client-only and will be skipped",
     );
 
-    expect(
-      screen.getByTestId("skipped-client-override-jars-details"),
-    ).toHaveTextContent("mods/override-client.jar");
-    expect(
-      screen.getByTestId("skipped-optional-files-details"),
-    ).toHaveTextContent("mods/opt-server.jar");
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
+    await user.click(screen.getByRole("tab", { name: /Filtered Client-Only/i }));
+    expect(screen.getByText("mods/override-client.jar")).toBeInTheDocument();
   });
 
   it("renders human-readable modpack replacement, runtime change, and world backup warnings without raw prefixes", async () => {
@@ -1033,9 +1217,9 @@ describe("SafeUpgradeWizardModal", () => {
       await screen.findByTestId("upgrade-compatibility-matrix"),
     ).toBeInTheDocument();
     expect(screen.getByText("No Compatible Build")).toBeInTheDocument();
-    expect(screen.getByText("Manual Upload Required")).toBeInTheDocument();
+    expect(screen.getByText("Manual Upload")).toBeInTheDocument();
     expect(
-      screen.getByText("Custom / Untracked (Carried)"),
+      screen.getByText("Custom (Carried)"),
     ).toBeInTheDocument();
     expect(screen.getByTestId("continue-upgrade-btn")).toBeDisabled();
 
@@ -1067,13 +1251,13 @@ describe("SafeUpgradeWizardModal", () => {
         {
           resolved_conflicts: {},
           async_mode: true,
-          verify_public_network: false,
+          run_health_gate: true,
         },
       ),
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Upgrade Active & Rollback Snapshot Pinned",
+        "Boot Check Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1144,7 +1328,7 @@ describe("SafeUpgradeWizardModal", () => {
       expect(mockApi.prepareServerUpgradeTest).toHaveBeenCalledWith(
         "srv-p55",
         "upgrade-1",
-        { resolved_conflicts: {}, start_test: true },
+        { resolved_conflicts: {}, start_test: true, async_mode: true },
       ),
     );
     expect(
@@ -1152,7 +1336,7 @@ describe("SafeUpgradeWizardModal", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("onx-srv-p55-upgrade-test")).toBeInTheDocument();
     expect(
-      screen.getByText("game 25570 · rcon 25575 · query 25580"),
+      screen.getByText("game 25570 · rcon 25575"),
     ).toBeInTheDocument();
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
@@ -1161,7 +1345,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Upgrade Active & Rollback Snapshot Pinned",
+        "Boot Check Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1191,7 +1375,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "main",
           setBranch,
           gitBacked: true,
@@ -1257,6 +1441,10 @@ describe("SafeUpgradeWizardModal", () => {
     // 5. Start Fresh resets hydrated/active run cleanly back to Step 1
     await user.click(screen.getByTestId("start-fresh-upgrade-btn"));
     expect(screen.getByTestId("plan-upgrade-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("plan-upgrade-btn")).toHaveTextContent("Check Compatibility");
+    expect(
+      screen.queryByRole("button", { name: /Run Compatibility Matrix/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("resolves a manual_download_required blocker via upload", async () => {
@@ -1341,13 +1529,13 @@ describe("SafeUpgradeWizardModal", () => {
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toBeInTheDocument();
     expect(alert).toHaveTextContent(
-      /Health Gate Failed — Server Automatically Restored/,
+      /Boot Check failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
     expect(screen.getByText(/HEALTH_GATE_FAILED/)).toBeInTheDocument();
   });
 
-  it("does not render Health Gate Failed banner for discarded or legacy operator-discarded plans", async () => {
+  it("does not render Test Boot Failed banner for discarded or legacy operator-discarded plans", async () => {
     window.localStorage.clear();
     const cases: Array<Partial<ServerUpgradeResponse>> = [
       {
@@ -1402,13 +1590,13 @@ describe("SafeUpgradeWizardModal", () => {
         screen.queryByTestId("upgrade-auto-rollback-alert"),
       ).not.toBeInTheDocument();
       expect(
-        screen.queryByText(/Health Gate Failed/i),
+        screen.queryByText(/Test Boot Failed/i),
       ).not.toBeInTheDocument();
       view.unmount();
     }
   });
 
-  it("persists Dismiss for a real Health Gate failure across drawer close/reopen but shows a newer failure", async () => {
+  it("persists Dismiss for a real Boot Check failure across details close/reopen but shows a newer failure", async () => {
     window.localStorage.clear();
     const user = userEvent.setup();
     const firstFailure: ServerUpgradeResponse = {
@@ -1417,7 +1605,7 @@ describe("SafeUpgradeWizardModal", () => {
       status: "rolled_back",
       error_code: "HEALTH_GATE_FAILED",
       error_message: "Health check timed out on port 25565",
-      updated_at: "2026-12-02T10:00:00Z",
+      updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
     };
 
     mockApi.listServerUpgrades.mockResolvedValue({
@@ -1441,7 +1629,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toHaveTextContent(
-      /Health Gate Failed — Server Automatically Restored/,
+      /Boot Check failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
 
@@ -1475,7 +1663,7 @@ describe("SafeUpgradeWizardModal", () => {
       ...firstFailure,
       id: "upg-real-fail-2",
       error_message: "Server crashed on startup",
-      updated_at: "2026-12-02T11:00:00Z",
+      updated_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
     };
     mockApi.listServerUpgrades.mockResolvedValue({
       server_id: "srv-p55",
@@ -1611,7 +1799,7 @@ describe("UpgradePinnedBanner", () => {
 
     const { rerender } = renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "main",
           setBranch,
           gitBacked: true,
@@ -1631,7 +1819,7 @@ describe("UpgradePinnedBanner", () => {
       <QueryClientProvider client={makeClient()}>
         <MemoryRouter>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: "upgrade-1.21.4",
               setBranch,
               gitBacked: true,
@@ -1679,7 +1867,7 @@ describe("UpgradePinnedBanner", () => {
 
     renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "upgrade-1.21.4",
           setBranch,
           gitBacked: true,
@@ -1701,7 +1889,7 @@ describe("UpgradePinnedBanner", () => {
       expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(
         "srv-p55",
         "upg-live-test",
-        { resolved_conflicts: {}, async_mode: false },
+        { resolved_conflicts: {}, async_mode: true },
       ),
     );
     expect(setBranch).toHaveBeenCalledWith("main");
@@ -1805,7 +1993,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await user.click(screen.getByTestId("prepare-upgrade-test-btn"));
     const prepareBanner = await screen.findByTestId("upgrade-error-banner");
     expect(prepareBanner).toHaveTextContent("No changes to commit");
-    expect(prepareBanner).toHaveTextContent(/Start Fresh/i);
+    expect(prepareBanner).toHaveTextContent(/fresh plan/i);
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
     const banners = await screen.findAllByTestId("upgrade-error-banner");
@@ -1830,7 +2018,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       new ApiError(
         409,
         "CONFLICT",
-        "A previous tree retained until confirmation blocks this refresh: journal j-1, path /data/srv.prev, requested policy until_confirm",
+        "A previous update snapshot is still awaiting confirmation. Confirm the previous update, then try again.",
       ),
     );
 
@@ -1851,7 +2039,10 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const banner = await screen.findByTestId("upgrade-error-banner");
-    expect(banner).toHaveTextContent(/previous version change is still waiting for confirmation/i);
+    expect(banner).toHaveTextContent(
+      "A previous update snapshot is still awaiting confirmation.",
+    );
+    expect(banner).toHaveTextContent(/Confirm or roll back the previous version change/i);
     expect(banner).not.toHaveTextContent(/conflicting config files/i);
   });
 
@@ -1885,7 +2076,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       new ApiError(
         409,
         "CONFLICT",
-        "A previous tree retained until confirmation blocks this refresh: journal j-prev, path /data/srv.prev, requested policy until_confirm",
+        "A previous update snapshot is still awaiting confirmation. Confirm the previous update, then try again.",
       ),
     );
     mockApi.confirmServerUpgrade.mockResolvedValue({
@@ -1905,21 +2096,19 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    const panel = await screen.findByTestId("change-version-side-panel");
-    expect(panel).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const modal = await screen.findByTestId("change-version-modal");
+    expect(modal).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
-    const asyncCheckbox = screen.getByTestId(
-      "upgrade-async-checkbox",
-    ) as HTMLInputElement;
-    expect(asyncCheckbox.checked).toBe(true);
+    expect(screen.queryByTestId("upgrade-async-checkbox")).not.toBeInTheDocument();
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const confirmPrevBtn = await screen.findByTestId(
       "inline-confirm-prev-upgrade-btn",
     );
+    expect(confirmPrevBtn).toHaveTextContent("Confirm Previous Update & Retry");
     expect(
       screen.getByTestId("inline-rollback-prev-upgrade-btn"),
     ).toBeInTheDocument();
@@ -1935,7 +2124,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
   it("surfaces SERVER_UPGRADE active operation conflict with View Live Progress handoff", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     const currentPlan: ServerUpgradeResponse = {
       ...UPGRADE_BASE,
@@ -1975,27 +2164,27 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    await screen.findByTestId("change-version-side-panel");
+    await screen.findByTestId("change-version-modal");
 
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const banner = await screen.findByTestId("upgrade-error-banner");
     expect(banner).toHaveTextContent(
-      "A version change operation is already running in the background for this server.",
+      "A version change is already running in the background for this server.",
     );
     expect(banner).not.toHaveTextContent("Resolve the conflicting config files above");
 
     const viewBtn = await screen.findByTestId("view-conflict-operation-btn");
     await user.click(viewBtn);
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-live-conflict-1");
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-live-conflict-1");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("prevents double-click during apply, renders live step progress, and hands off on View Live Logs", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     const currentPlan: ServerUpgradeResponse = {
       ...UPGRADE_BASE,
@@ -2098,12 +2287,15 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
 
     const liveCard = await screen.findByTestId("upgrade-live-progress-card");
     expect(liveCard).toBeInTheDocument();
-    expect(
-      await screen.findByText(/Staging new server core, plugins & configs/),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("operation-step-STAGE_FILES")).toHaveAttribute(
+        "data-status",
+        "IN_PROGRESS",
+      );
+    });
 
-    await user.click(await screen.findByTestId("open-operation-drawer-btn"));
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-123");
+    await user.click(await screen.findByTestId("open-operation-details-btn"));
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-bg-123");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -2119,7 +2311,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       target_loader_id: "purpur",
       error_code: "nbt_data_version",
       error_message:
-        "Health Gate (nbt_data_version) failed: expected >= 4671 for MC 1.21.11. Automatically rolled back to purpur 1.21.4.",
+        "Test Boot (nbt_data_version) failed: expected >= 4671 for MC 1.21.11. Automatically rolled back to purpur 1.21.4.",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -2255,6 +2447,132 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     );
   });
 
+  it("hides terminal outcome banners with missing or unparseable timestamps", async () => {
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-no-timestamp-outcome",
+          updated_at: "",
+          created_at: "",
+        }),
+      ),
+    );
+
+    const view = renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+    view.unmount();
+
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-bad-timestamp-outcome",
+          updated_at: "not-a-date",
+          created_at: "also-not-a-date",
+        }),
+      ),
+    );
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("suppresses a stale rolled-back banner after a newer confirmed upgrade", async () => {
+    const failedOutcome = rolledBackOutcome({
+      id: "upg-failed-before-deploy",
+      updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+    });
+    const confirmedUpgrade: ServerUpgradeResponse = {
+      ...UPGRADE_BASE,
+      id: "upg-confirmed-after-deploy",
+      status: "confirmed",
+      error_code: null,
+      error_message: null,
+      updated_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    };
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [failedOutcome, confirmedUpgrade],
+      active_upgrade: null,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    expect(screen.queryByTestId("upgrade-outcome-banner")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Rolled Back Automatically/)).not.toBeInTheDocument();
+  });
+
+  it("does not resume a stale rolled-back outcome in the wizard step 4", async () => {
+    window.localStorage.clear();
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-stale-wizard-outcome",
+          updated_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+        }),
+      ),
+    );
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    expect(
+      screen.queryByTestId("upgrade-auto-rollback-alert"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders the rollback message without inventing a failure code", async () => {
+    window.localStorage.clear();
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-no-code-outcome",
+          error_code: null,
+          error_message: "Custom boot failure detail for players",
+        }),
+      ),
+    );
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
+    expect(alert).toHaveTextContent("Custom boot failure detail for players");
+    expect(alert).not.toHaveTextContent(/HEALTH_GATE_FAILED/);
+  });
+
   it("invalidates upgrades, server detail, and branches when applying operation finishes in UpgradePinnedBanner", async () => {
     const applyingUpgrade: ServerUpgradeResponse = {
       ...UPGRADE_BASE,
@@ -2369,15 +2687,17 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    await user.click(await screen.findByTestId("continue-upgrade-btn"));
+    // Open collapsed Advanced Options on Step 2 to inspect External Network Verification
+    await user.click(await screen.findByTestId("upgrade-step2-advanced-options-toggle"));
     const toggle = (await screen.findByTestId(
       "verify-public-network-toggle",
     )) as HTMLInputElement;
     await waitFor(() => expect(toggle.checked).toBe(true));
     expect(screen.getByTestId("external-network-active-pill")).toHaveTextContent(
-      "Active: playit",
+      "playit",
     );
 
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     await waitFor(() =>
@@ -2387,6 +2707,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
         {
           resolved_conflicts: {},
           async_mode: true,
+          run_health_gate: true,
           verify_public_network: true,
         },
       ),

@@ -23,7 +23,7 @@ const fs: NodeFs = require("node:fs");
 const path: NodePath = require("node:path");
 
 /**
- * Palette Ratchet Test (Phase 5)
+ * Palette Ratchet Test
  *
  * Enforces migration from hardcoded Tailwind color utilities (e.g. bg-blue-600,
  * text-gray-500) and raw hex color literals to semantic design tokens.
@@ -43,42 +43,12 @@ const SRC_ROOT = path.resolve(process.cwd().endsWith("frontend") ? "src" : "fron
 
 // Explicit allowlist mapping relative paths to allowed bounds and justifications.
 const ALLOWLIST: Record<string, AllowlistEntry> = {
-  // Loader badges
-  "components/ui/LoaderBadge.tsx": {
-    maxHex: 0,
-    maxPalette: 60,
-    reason: "Vanilla loader badge semantic color variants (teal, purple, sky)",
-  },
-
   // Brand Assets & Visual Identity
-  "components/brand/BrandLogo.tsx": {
-    maxHex: 10,
+  "components/ui/BrandIcon.tsx": {
+    maxHex: 5,
     maxPalette: 0,
-    reason: "Brand SVG gradient stops and fallback colors",
+    reason: "Official third-party brand-mark fills (Discord, GitHub, Cloudflare, playit.gg, Ko-fi)",
   },
-  "components/brand/VoxelBanner.tsx": {
-    maxHex: 15,
-    maxPalette: 0,
-    reason: "Voxel artwork geometric gradient stops",
-  },
-
-  // Preserved strictly for unit test class assertions
-  "server_manager/components/PanelExposureSection.tsx": {
-    maxHex: 0,
-    maxPalette: 1,
-    reason: "Preserved bg-red-600 for PanelExposureSection.test.tsx and ServerExposurePage.test.tsx button.bg-red-600 selector",
-  },
-  "server_manager/components/versioning/CommitTimeline.tsx": {
-    maxHex: 0,
-    maxPalette: 1,
-    reason: "Preserved dark:bg-gray-800 for ServerVersioningPage.test.tsx assertions",
-  },
-  "server_manager/pages/ServerExposurePage.tsx": {
-    maxHex: 0,
-    maxPalette: 2,
-    reason: "Preserved bg-red-600 hover:bg-red-700 for ServerExposurePage.test.tsx button.bg-red-600 selector",
-  },
-
   // Data constants & mock fallbacks
   "server_manager/data/platforms.ts": {
     maxHex: 20,
@@ -188,7 +158,8 @@ describe("Phase 5: Palette Ratchet & Semantic Token Compliance", () => {
       const rel = path.relative(SRC_ROOT, file).replace(/\\/g, "/");
       const isCore = coreDirs.some((dir) => rel.startsWith(dir));
       if (!isCore) continue;
-      if (rel === "components/ui/LoaderBadge.tsx") continue; // Documented exception for vanilla test contract
+      // Explicit brand-mark exceptions stay capped by the allowlist bounds above.
+      if (ALLOWLIST[rel]) continue;
 
       const content = fs.readFileSync(file, "utf8");
       const hex = content.match(HEX_COLOR_REGEX) || [];

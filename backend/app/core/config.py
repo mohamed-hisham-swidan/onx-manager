@@ -30,6 +30,7 @@ class AppSettings(BaseSettings):
     allow_insecure_keys: bool = False
     cors_origins: list[str] = ["*"]
     rate_limit_per_minute: int = 60
+    trust_cloudflare_header: bool = False
     idempotency_ttl_hours: int = 24
     circuit_breaker_timeout_seconds: int = 30
     circuit_breaker_max_failures: int = 5
@@ -56,9 +57,10 @@ class AppSettings(BaseSettings):
     s3_prefix: str = ""
     panel_bind_host: str = "127.0.0.1"
     panel_bind_port: int = 8000
+    panel_origin: str = ""
     metrics_interval_seconds: float = 5.0
     post_running_grace_seconds: float = 30.0
-    import_max_zip_size_mb: int = 0
+    import_max_zip_size_mb: int = 1024
     files_max_upload_size_mb: int = 512
     import_staging_dir: str = "data/staging"
     docker_default_image: str = "eclipse-temurin:21-jre-jammy"
@@ -73,7 +75,7 @@ class AppSettings(BaseSettings):
     host_state_dir: str = ""
     host_state_host_dir: str = ""
     test_artifact_retention_hours: float = 24.0
-    server_startup_timeout_seconds: int = 120
+    server_startup_timeout_seconds: int = 600
     test_boot_timeout_seconds: int = 120
     advanced_mode_enabled: bool = Field(default_factory=lambda: os.name == "posix")
     deployment_profile: Literal["local", "vps"] = "vps"
@@ -90,6 +92,19 @@ class AppSettings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("panel_origin", mode="before")
+    @classmethod
+    def _validate_panel_origin(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("panel_origin must be a string")
+        if value == "":
+            return ""
+        from app.core.browser_authority import validate_canonical_origin
+
+        return validate_canonical_origin(value)
 
     @classmethod
     def settings_customise_sources(

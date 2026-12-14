@@ -1,10 +1,8 @@
-"""Simple server baseline adoption service.
-
-P2-1 Core Substrate — B4d
-"""
+"""Simple server baseline adoption service."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import os
@@ -20,7 +18,7 @@ from app.core.exceptions import (
 )
 from app.core.host_state import ensure_host_state_layout, validate_server_segment
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.modules.server.domain.aggregate import ServerId, ServerMode
+from app.modules.server.domain.aggregate import Server, ServerId, ServerMode
 from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.versioning.application.loader_ref import derive_loader_ref
 from app.modules.versioning.application.lockfile_service import LockfileService
@@ -178,6 +176,12 @@ async def ensure_simple_baseline_lockfile(
     async with UnitOfWork() as uow:
         server = await SQLServerRepository(uow.session).get(ServerId(server_id))
 
+    return await asyncio.to_thread(_ensure_baseline_from_disk, server_id, server, reconcile_addons)
+
+
+def _ensure_baseline_from_disk(
+    server_id: str, server: Server, reconcile_addons: bool
+) -> BaselineAdoptionResult:
     # Step 3: check mode
     if server.mode != ServerMode.SIMPLE:
         return BaselineAdoptionResult(status="skipped", reason="not_simple")
@@ -226,7 +230,7 @@ async def ensure_simple_baseline_lockfile(
             )
 
     # Step 7: scan server tree
-    report = scan_server_tree(server_root)
+    report = scan_server_tree(server_root, prune_worlds=True)
     if report.truncated:
         raise ValidationError(
             "Server tree scan was truncated due to limit thresholds; cannot adopt baseline"

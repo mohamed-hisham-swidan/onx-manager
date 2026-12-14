@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useMemo, useState } from "react";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
 import {
   MARKETPLACE_PAGE_SIZE,
@@ -29,6 +28,7 @@ import type { PluginVersionResponse } from "@/types";
 export interface ProjectVersionsListProps {
   projectId: string;
   serverId?: string;
+  branch?: string;
   onInstallVersion?: (version: PluginVersionResponse) => void;
 }
 
@@ -73,11 +73,16 @@ function releaseKey(version: string): string | null {
 export function ProjectVersionsList({
   projectId,
   serverId,
+  branch,
   onInstallVersion,
 }: ProjectVersionsListProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const urlPage = Math.max(1, Number(searchParams.get("page")) || 1);
-  const offset = (urlPage - 1) * MARKETPLACE_PAGE_SIZE;
+  const [pageState, setPageState] = useState<{ projectId: string; page: number }>({
+    projectId,
+    page: 1,
+  });
+  const currentPage = pageState.projectId === projectId ? pageState.page : 1;
+  const setCurrentPage = (nextPage: number) => setPageState({ projectId, page: nextPage });
+  const offset = (currentPage - 1) * MARKETPLACE_PAGE_SIZE;
   const { data: servers } = useServersList();
   const lastUsedServerId = useLastUsedServerStore((s) => s.lastUsedServerId);
 
@@ -103,7 +108,7 @@ export function ProjectVersionsList({
   const serverVersionsQuery = serverVersionsHook(
     targetServer?.server_id ?? "",
     projectId,
-    { enabled: useServerQuery, offset },
+    { enabled: useServerQuery, offset, ...(branch ? { branch } : {}) },
   );
   const globalVersionsQuery = useMarketplaceProjectVersions(
     projectId,
@@ -123,13 +128,7 @@ export function ProjectVersionsList({
   const [expandedCards, setExpandedCards] = useState<Set<string>>(() => new Set());
   const [expandedNotes, setExpandedNotes] = useState<Set<string>>(() => new Set());
 
-  useEffect(() => {
-    if (versionsData && urlPage > totalPages) {
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set("page", String(totalPages));
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [versionsData, urlPage, totalPages, searchParams, setSearchParams]);
+  const clampedPage = Math.min(currentPage, totalPages);
 
   const uniqueLoaders = useMemo(() => {
     const seen = new Set<string>();
@@ -420,7 +419,15 @@ export function ProjectVersionsList({
         <div
           className="overflow-hidden rounded-xl border border-border-subtle bg-surface-card divide-y divide-border-subtle"
           data-testid="project-versions-list"
+          role="table"
+          aria-label="Project releases"
         >
+          <div role="row" className="hidden grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_7rem_10rem] items-center gap-3 bg-surface-muted px-4 py-2 text-xs font-medium text-text-secondary xl:grid">
+            <span role="columnheader">Version</span>
+            <span role="columnheader">Minecraft &amp; loaders</span>
+            <span role="columnheader">Published</span>
+            <span role="columnheader" className="text-right">Actions</span>
+          </div>
           {filteredVersions.map((v) => {
             const isRecommended = recommendedVersion?.version_id === v.version_id;
             const channel = getVersionChannel(v);
@@ -431,8 +438,8 @@ export function ProjectVersionsList({
             const isExpanded = expandedCards.has(v.version_id);
             const isNotesOpen = expandedNotes.has(v.version_id);
             const hasNotes = Boolean(v.changelog && v.changelog.trim().length > 0);
-            const visiblePrimary = isExpanded ? primaryList : primaryList.slice(0, 4);
-            const hiddenReleaseCount = Math.max(0, primaryList.length - 4);
+            const visiblePrimary = isExpanded ? primaryList : primaryList.slice(0, 2);
+            const hiddenReleaseCount = Math.max(0, primaryList.length - 2);
             const hasHiddenSnapshots =
               releasePills.length > 0 && snapshots.length > 0 && !showSnapshots;
             const visibleSnapshots =
@@ -448,9 +455,8 @@ export function ProjectVersionsList({
                   isRecommended ? "bg-accent-primary/5" : "hover:bg-surface-hover/40"
                 }`}
               >
-                <div className="flex flex-col gap-3 md:grid md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_auto] md:items-center md:gap-4">
-                  {/* Left: Version number + Channel badge + Recommended */}
-                  <div className="min-w-0 space-y-1">
+                <div role="row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_7rem_10rem]">
+                  <div role="cell" className="col-span-full min-w-0 space-y-1 [overflow-wrap:anywhere] xl:col-span-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-semibold text-text-primary break-words">
                         {v.version_number}
@@ -476,22 +482,8 @@ export function ProjectVersionsList({
                     )}
                   </div>
 
-                  {/* Middle: Platforms, MC version range pills, file & date */}
-                  <div className="min-w-0 space-y-1.5">
+                  <div role="cell" className="col-span-full min-w-0 space-y-1 xl:col-span-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {v.loaders.map((loader) => {
-                        const display = getLoaderDisplay(loader);
-                        return (
-                          <span
-                            key={loader}
-                            className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-primary"
-                          >
-                            <Icon name={display.icon} size={11} className="shrink-0 text-text-secondary" />
-                            {display.label}
-                          </span>
-                        );
-                      })}
-
                       {visiblePrimary.map((gv) => (
                         <span
                           key={gv}
@@ -510,47 +502,29 @@ export function ProjectVersionsList({
                         </span>
                       ))}
 
-                      {(hiddenReleaseCount > 0 || hasHiddenSnapshots) && (
+                      {(hiddenReleaseCount > 0 || hasHiddenSnapshots || v.loaders.length > 3) && (
                         <button
                           type="button"
                           onClick={() => toggleExpanded(v.version_id)}
                           className="rounded-md border border-border-subtle px-2 py-0.5 text-[11px] font-medium text-text-muted hover:border-border-hover hover:text-text-primary transition-colors cursor-pointer"
                         >
-                          {isExpanded
-                            ? "Show less"
-                            : hiddenReleaseCount > 0 && hasHiddenSnapshots
-                              ? `+${hiddenReleaseCount} more · +${snapshots.length} snapshots`
-                              : hiddenReleaseCount > 0
-                                ? `+${hiddenReleaseCount} more`
-                                : `+${snapshots.length} snapshots`}
+                          {isExpanded ? "Show less" : hiddenReleaseCount || v.loaders.length > 3 ? "Show all" : `+${snapshots.length} snapshots`}
                         </button>
                       )}
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-text-muted">
-                      {primary && (
-                        <span className="inline-flex items-center gap-1 truncate max-w-full">
-                          <Icon name="file" size={11} className="shrink-0" />
-                          <span className="truncate">
-                            {primary.filename || "file"} ({formatBytes(primary.size_bytes)})
-                          </span>
-                        </span>
-                      )}
-                      {v.date_published && (
-                        <span
-                          className="inline-flex items-center gap-1 shrink-0"
-                          title={fullDate}
-                        >
-                          <Icon name="clock" size={11} className="shrink-0" />
-                          <span>{relativeDate || fullDate}</span>
-                        </span>
-                      )}
-                    </div>
+                    <p className="text-xs text-text-secondary [overflow-wrap:anywhere]">
+                      {(isExpanded ? v.loaders : v.loaders.slice(0, 3)).map((loader) => getLoaderDisplay(loader).label).join(", ")}
+                    </p>
+                    {primary && (
+                      <p className="truncate text-[11px] text-text-muted" title={primary.filename}>
+                        {primary.filename || "file"} ({formatBytes(primary.size_bytes)})
+                      </p>
+                    )}
                   </div>
-
-                  {/* Right: Notes + Install */}
-                  {(hasNotes || onInstallVersion) && (
-                    <div className="flex items-center justify-end gap-2 shrink-0">
+                  <div role="cell" className="text-xs text-text-muted">
+                    {v.date_published && <time dateTime={v.date_published} title={fullDate}>{relativeDate || fullDate}</time>}
+                  </div>
+                  <div role="cell" className="flex flex-wrap items-center justify-end gap-2">
                       {hasNotes && (
                         <button
                           type="button"
@@ -577,8 +551,7 @@ export function ProjectVersionsList({
                           Install
                         </button>
                       )}
-                    </div>
-                  )}
+                  </div>
                 </div>
 
                 {hasNotes && isNotesOpen && (
@@ -595,7 +568,13 @@ export function ProjectVersionsList({
         </div>
       )}
 
-      {totalVersions > 0 && <Pagination totalItems={totalVersions} />}
+      {totalVersions > 0 && (
+        <Pagination
+          totalItems={totalVersions}
+          page={clampedPage}
+          onPageChange={setCurrentPage}
+        />
+      )}
     </div>
   );
 }

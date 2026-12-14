@@ -3,7 +3,7 @@ import logging
 import time
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.core.persistence.db import database
 from app.modules.monitoring.infrastructure.collector import MetricsCollector
@@ -35,6 +35,10 @@ async def evict_server_from_collector(server_id: str) -> None:
         await collector.evict_server(server_id)
 
 
+def get_branch_metrics(server_id: str, branch: str, limit: int):
+    return _collector.branch_metrics(server_id, branch, limit) if _collector else []
+
+
 async def run_metrics_collection_task(params: dict[str, Any]) -> dict[str, Any]:
     if _collection_lock.locked():
         logger.debug("Metrics collection already in progress — skipping overlapping cycle")
@@ -52,29 +56,48 @@ async def _run_collection(_params: dict[str, Any]) -> dict[str, Any]:
         return {"server_count": 0, "results": {}}
 
     test_ids: list[str] = []
+    branches = []
     try:
         async with database.session_factory() as session:
-            stmt = select(ServerModel.id).where(ServerModel.status == "running")
+            stmt = select(ServerModel.id).where(
+                or_(
+                    ServerModel.status == "running",
+                    and_(
+                        ServerModel.status == "starting",
+                        ServerModel.external_id.is_not(None),
+                        ServerModel.external_id != "",
+                    ),
+                )
+            )
             result = await session.execute(stmt)
             server_ids = [row[0] for row in result]
             collector.set_known_servers(server_ids)
 
-            from app.modules.versioning.infrastructure.models import ServerTestRunModel
+            from app.modules.versioning.infrastructure.models import (
+                ServerRuntimeModel,
+                ServerTestRunModel,
+            )
 
             stmt_test = select(ServerTestRunModel.id).where(
                 ServerTestRunModel.status.in_(["BOOTING", "RUNNING"])
             )
             res_test = await session.execute(stmt_test)
             test_ids = [row[0] for row in res_test]
+            runtimes = await session.scalars(
+                select(ServerRuntimeModel).where(
+                    ServerRuntimeModel.branch_name.notin_(("main", "")),
+                    ServerRuntimeModel.status.in_(("starting", "running")),
+                )
+            )
+            branches = list(runtimes)
     except Exception:
         logger.exception("Failed to refresh known servers from DB")
 
-    try:
-        if test_ids:
-            results = await collector.collect_all(test_ids=test_ids)
-        else:
-            results = await collector.collect_all()
-    except TypeError:
+    if branches:
+        results = await collector.collect_all(test_ids=test_ids, branches=branches)
+    elif test_ids:
+        results = await collector.collect_all(test_ids=test_ids)
+    else:
         results = await collector.collect_all()
 
     prometheus = _prometheus

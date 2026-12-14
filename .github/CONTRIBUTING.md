@@ -7,8 +7,8 @@ Thanks for your interest in contributing to ONX Manager! This guide covers the d
 ## Getting Started
 
 1. Fork the repository and clone your fork.
-2. Run `./scripts/bootstrap` from the repository root to set up the environment (venv, dependencies, migrations), or follow the [Development Guide](../docs/DEVELOPMENT.md).
-3. Start the dev environment via `python3 launcher.py --dev` (or run backend `uvicorn` + frontend `npm run dev` directly).
+2. Follow the [Development Guide](../docs/DEVELOPMENT.md) for runtime versions, bootstrap, migrations, and the dev launcher.
+3. Use the [Testing Guide](../docs/testing.md) for isolated tests and platform-specific checks.
 4. Read the [System Architecture](../docs/architecture/ARCHITECTURE.md) before making cross-module changes.
 
 ---
@@ -66,7 +66,7 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `style`, `ci`
 ## Governance & Decision Process
 
 - **Routine fixes & small features**: Open a pull request against `master` with tests and passing quality gates.
-- **Significant architectural or contract changes**: Open an issue first to discuss design trade-offs. Accepted architectural decisions are documented in the [ADR index](../docs/decisions/README.md).
+- **Significant architectural or contract changes**: Open an issue first to discuss trade-offs. See the [ADR index](../docs/decisions/README.md) for accepted architectural decisions and the [contract index](../contracts/README.md) for what CI enforces.
 - **Versioning**: Public releases follow SemVer 2.0.0 (see the [Versioning Policy](../docs/VERSIONING.md)).
 
 
@@ -74,13 +74,13 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `style`, `ci`
 
 ## Quality Gates
 
-Use the [Testing Guide](../docs/testing.md) for the six repository CI gates and the backend, frontend, and desktop checks. Run the checks for the code you changed before submitting a PR.
+Use the [Testing Guide](../docs/testing.md#quality-gates) for repository and platform gates. For docs-only changes, run `./scripts/check-docs-sync`; the standalone Docs Sync job always runs on PRs.
 
 ### PR Checklist
 
-- [ ] Relevant backend/frontend tests added and passing
-- [ ] All 6 repo CI quality gates pass
-- [ ] Frontend `typecheck`, `lint`, `test`, and `build` pass cleanly
+- [ ] Relevant behavioral tests pass without unexpected external HTTP or leftover timers
+- [ ] Applicable [CI gates](../docs/testing.md#quality-gates) are covered and verification is recorded
+- [ ] Docs-only changes pass `./scripts/check-docs-sync`
 - [ ] Documentation updated if API routes, env vars, or architecture changed
 
 ---

@@ -1,20 +1,8 @@
 from __future__ import annotations
 
 import enum
-import math
 from dataclasses import dataclass, field
 from typing import Any
-
-
-class TestRunStatus(enum.StrEnum):
-    __test__ = False
-
-    PENDING = "PENDING"
-    BOOTING = "BOOTING"
-    RUNNING = "RUNNING"
-    PASSED = "PASSED"
-    FAILED = "FAILED"
-    CANCELLED = "CANCELLED"
 
 
 class RuntimeStatus(enum.StrEnum):
@@ -65,17 +53,6 @@ class PathClassification(enum.StrEnum):
     EPHEMERAL = "ephemeral"
 
 
-class BotTech(enum.StrEnum):
-    AUTO = "auto"
-    MINEFLAYER = "mineflayer"
-    FAKEPLAYER_NEXT = "fakeplayer_next"
-
-
-class PlacementMode(enum.StrEnum):
-    SIDECAR = "sidecar"
-    IN_CONTAINER = "in_container"
-
-
 @dataclass(frozen=True)
 class ModReference:
     filename: str
@@ -89,6 +66,8 @@ class ModReference:
 
 def normalize_server_type_str(value: Any) -> str:
     """Normalize ServerType enum or persisted 'ServerType.X' strings to lowercase slug."""
+    if value is None:
+        return ""
     raw = value.value if hasattr(value, "value") else str(value)
     if raw.startswith("ServerType."):
         raw = raw[len("ServerType.") :]
@@ -105,142 +84,45 @@ class CommitManifest:
     mods: list[dict[str, Any]] = field(default_factory=list)  # list of ModReference dicts
     env_vars: dict[str, str] = field(default_factory=dict)
     java_args: str = ""
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "server_type": normalize_server_type_str(self.server_type),
-            "minecraft_version": str(self.minecraft_version),
+        result: dict[str, Any] = {
             "configs": self.configs,
             "mods": self.mods,
             "env_vars": self.env_vars,
             "java_args": self.java_args,
         }
+        server_type = normalize_server_type_str(self.server_type)
+        if server_type:
+            result["server_type"] = server_type
+        minecraft_version = str(self.minecraft_version or "").strip()
+        if minecraft_version:
+            result["minecraft_version"] = minecraft_version
+        if self.source_branch:
+            result["source_branch"] = self.source_branch
+        if self.restored_from_sha:
+            result["restored_from_sha"] = self.restored_from_sha
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CommitManifest:
+        raw = data if isinstance(data, dict) else {}
+        raw_type = raw.get("server_type")
+        raw_version = raw.get("minecraft_version")
         return cls(
-            server_type=normalize_server_type_str(data.get("server_type", "vanilla")),
-            minecraft_version=data.get("minecraft_version", "1.21.1"),
-            configs=data.get("configs", {}),
-            mods=data.get("mods", []),
-            env_vars=data.get("env_vars", {}),
-            java_args=data.get("java_args", ""),
-        )
-
-
-@dataclass(frozen=True)
-class AssertionRulesConfig:
-    """Declarative validation rules applied against test execution outcomes."""
-
-    min_connected_bots_ratio: float | None = None
-    max_disconnects: int = 0
-    min_boot_seconds: float = 0.0
-    max_boot_seconds: float | None = None
-    disallow_crash_reports: bool = True
-    disallow_error_logs: bool = False
-    required_log_markers: list[str] = field(default_factory=list)
-    forbidden_log_markers: list[str] = field(default_factory=list)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> AssertionRulesConfig:
-        if not data:
-            return cls()
-        raw_ratio = data.get("min_connected_bots_ratio")
-        ratio = float(raw_ratio) if raw_ratio is not None else None
-        if ratio is not None and not 0.0 <= ratio <= 1.0:
-            raise ValueError(f"min_connected_bots_ratio must be between 0.0 and 1.0, got {ratio}")
-        max_disc = int(data.get("max_disconnects", 0))
-        if max_disc < 0:
-            raise ValueError(f"max_disconnects cannot be negative, got {max_disc}")
-        min_boot = float(data.get("min_boot_seconds", 0.0))
-        if min_boot < 0:
-            raise ValueError(f"min_boot_seconds cannot be negative, got {min_boot}")
-        max_boot = data.get("max_boot_seconds")
-        max_boot_val = float(max_boot) if max_boot is not None else None
-        if max_boot_val is not None and max_boot_val < min_boot:
-            raise ValueError(
-                f"max_boot_seconds ({max_boot_val}) cannot be less than "
-                f"min_boot_seconds ({min_boot})"
-            )
-        return cls(
-            min_connected_bots_ratio=ratio,
-            max_disconnects=max_disc,
-            min_boot_seconds=min_boot,
-            max_boot_seconds=max_boot_val,
-            disallow_crash_reports=bool(data.get("disallow_crash_reports", True)),
-            disallow_error_logs=bool(data.get("disallow_error_logs", False)),
-            required_log_markers=list(data.get("required_log_markers", [])),
-            forbidden_log_markers=list(data.get("forbidden_log_markers", [])),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "min_connected_bots_ratio": self.min_connected_bots_ratio,
-            "max_disconnects": self.max_disconnects,
-            "min_boot_seconds": self.min_boot_seconds,
-            "max_boot_seconds": self.max_boot_seconds,
-            "disallow_crash_reports": self.disallow_crash_reports,
-            "disallow_error_logs": self.disallow_error_logs,
-            "required_log_markers": self.required_log_markers,
-            "forbidden_log_markers": self.forbidden_log_markers,
-        }
-
-
-@dataclass(frozen=True)
-class BotVerificationConfig:
-    """Resolved configuration for a bot verification run."""
-
-    bot_count: int = 10
-    duration_minutes: int = 15
-    bot_tech: BotTech = BotTech.AUTO
-    placement_mode: PlacementMode = PlacementMode.SIDECAR
-    join_stagger_seconds: float = 3.0
-    connect_grace_seconds: float = 60.0
-    watchdog_overrun_minutes: float = 5.0
-    duration_seconds: float = 900.0
-    watchdog_overrun_seconds: float = 300.0
-    assertion_rules: AssertionRulesConfig = field(default_factory=AssertionRulesConfig)
-
-    def __post_init__(self) -> None:
-        # Reconcile duration_seconds and duration_minutes
-        if self.duration_seconds == 900.0 and self.duration_minutes != 15:
-            object.__setattr__(self, "duration_seconds", float(self.duration_minutes * 60))
-        elif self.duration_seconds != 900.0:
-            object.__setattr__(
-                self, "duration_minutes", max(1, math.ceil(self.duration_seconds / 60.0))
-            )
-
-        # Reconcile watchdog_overrun_seconds and watchdog_overrun_minutes
-        if self.watchdog_overrun_seconds == 300.0 and self.watchdog_overrun_minutes != 5.0:
-            object.__setattr__(
-                self, "watchdog_overrun_seconds", float(self.watchdog_overrun_minutes * 60)
-            )
-        elif self.watchdog_overrun_seconds != 300.0:
-            object.__setattr__(
-                self, "watchdog_overrun_minutes", self.watchdog_overrun_seconds / 60.0
-            )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "bot_count": self.bot_count,
-            "duration_minutes": self.duration_minutes,
-            "duration_seconds": self.duration_seconds,
-            "bot_tech": (
-                self.bot_tech.value
-                if isinstance(self.bot_tech, BotTech)
-                else self.bot_tech
+            server_type=normalize_server_type_str(raw_type) if raw_type else "",
+            minecraft_version=str(raw_version).strip() if raw_version else "",
+            configs=raw.get("configs", {}),
+            mods=raw.get("mods", []),
+            env_vars=raw.get("env_vars", {}),
+            java_args=raw.get("java_args", ""),
+            source_branch=str(raw["source_branch"]) if raw.get("source_branch") else None,
+            restored_from_sha=(
+                str(raw["restored_from_sha"]) if raw.get("restored_from_sha") else None
             ),
-            "placement_mode": (
-                self.placement_mode.value
-                if isinstance(self.placement_mode, PlacementMode)
-                else self.placement_mode
-            ),
-            "join_stagger_seconds": self.join_stagger_seconds,
-            "connect_grace_seconds": self.connect_grace_seconds,
-            "watchdog_overrun_minutes": self.watchdog_overrun_minutes,
-            "watchdog_overrun_seconds": self.watchdog_overrun_seconds,
-            "assertion_rules": self.assertion_rules.to_dict(),
-        }
+        )
 
 
 @dataclass(frozen=True)
@@ -256,6 +138,8 @@ class Tree:
     mods: list[dict[str, Any]] = field(default_factory=list)
     env_vars: dict[str, str] = field(default_factory=dict)
     java_args: str = ""
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
     @classmethod
     def from_manifest(cls, manifest: CommitManifest) -> Tree:
@@ -270,6 +154,8 @@ class Tree:
             mods=list(manifest.mods),
             env_vars=dict(manifest.env_vars),
             java_args=manifest.java_args,
+            source_branch=manifest.source_branch,
+            restored_from_sha=manifest.restored_from_sha,
         )
 
     def to_manifest(self) -> CommitManifest:
@@ -280,6 +166,8 @@ class Tree:
             mods=list(self.mods),
             env_vars=dict(self.env_vars),
             java_args=self.java_args,
+            source_branch=self.source_branch,
+            restored_from_sha=self.restored_from_sha,
         )
 
 

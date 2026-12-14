@@ -2,6 +2,8 @@
 
 These records explain enduring choices in ONX Manager: the problem, the decision, and its consequences.
 
+Decision status describes this checkout. Implementation does not constitute owner sign-off or a tagged release; see the [release roadmap](../roadmap/v0.1.1.md).
+
 | ID | Title | Date | Status |
 |---|---|---|---|
 | 0001 | [Modular Monolith with Hexagonal Boundaries](0001-modular-monolith.md) | 2026-07-22 | Accepted |
@@ -23,3 +25,7 @@ These records explain enduring choices in ONX Manager: the problem, the decision
 | 0017 | [Two-Tier Backups and Safe Restore](0017-two-tier-encrypted-backups.md) | 2026-11-21 | Accepted |
 | 0018 | [Electron Shell and Local Backend Supervision](0018-electron-desktop-shell-and-supervision.md) | 2026-11-23 | Accepted |
 | 0019 | [Portable Installer Runtimes](0019-portable-installer-runtimes.md) | 2026-11-30 | Accepted |
+| 0020 | [Opt-in World Rehearsal and Chunk Error Scanning](0020-opt-in-world-rehearsal-and-chunk-error-scanning.md) | 2026-12-07 | Accepted |
+| 0021 | [Transactional Recovery and Fail-Closed Liveness](0021-transactional-recovery-and-fail-closed-liveness.md) | 2026-12-07 | Accepted — Implemented; release acceptance pending |
+| 0022 | [Cookie Sessions, CSRF, and WebSocket Tickets](0022-cookie-sessions-csrf-and-ws-tickets.md) | 2026-12-07 | Accepted — Implemented; release acceptance pending |
+| 0023 | [HTTPS Ingress, Private API, and Async Operations](0023-https-ingress-private-api-and-async-operations.md) | 2026-12-07 | Accepted — Implemented; release acceptance pending |

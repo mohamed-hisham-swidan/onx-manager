@@ -1,7 +1,7 @@
 {
   "name": "onx-manager",
-  "version": "0.1.0",
-  "description": "ONX Manager — Minecraft server management panel and desktop shell",
+  "version": "0.1.1",
+  "description": "ONX Manager \u2014 Minecraft server management panel and desktop shell",
   "license": "AGPL-3.0-only",
   "private": true,
   "scripts": {

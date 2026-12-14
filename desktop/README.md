@@ -1,26 +1,27 @@
 # ONX Manager Desktop App
 
-Lightweight Electron wrapper around ONX Manager (`v0.1.0`) designed with strict resource hygiene:
+The Electron app (locked to **45.6.1** in this checkout) opens the same ONX Manager web panel in a native window. Use the system tray to open the window, switch connections, restart the Local Panel, or quit.
 
-- **Single window + system tray** (`Open`, `Switch Connection`, `Restart Local Backend`, `Quit`) and native edit context menu
-- **Zero duplicated frontend code** — serves the standard ONX React SPA directly
-- **Dual connection modes**:
-  1. **Local Mode (Default)**: Silently starts and supervises your local Python 3.12 ONX backend in the background (`uvicorn --loop asyncio` for cross-platform DNS stability on modern Linux/systemd, no console popups), waits for `/health`, and loads the GUI directly (`ONX_DEPLOYMENT_PROFILE=local`). If the local backend ever exits unexpectedly or fails to load, Electron automatically recovers back to `launcher.html` with the captured crash reason, logs, and a one-click **Restart Local Backend** action.
-  2. **Remote Mode**: Connect to any VPS or friend's shared ONX Manager URL (including Cloudflare Tunnels). Stops any unused local backend automatically to free RAM/CPU.
+- **Local Panel:** Starts an existing installation and waits for it to be ready. **Start Local Panel automatically** is on by default and remembers your choice. Closing the window keeps the Local Panel running in the background. Reopen ONX Manager to return to the same process. On the launcher, **Stop Panel** cancels startup or stops a running Local Panel. If the Local Panel exits unexpectedly, the launcher shows the reason, logs, and a **Restart Local Panel** action.
+- **Remote VPS:** Enter the canonical HTTPS panel root URL, not an `/api` endpoint, subpath or raw Compose backend port. Use [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress); the Node connection probe and browser renderer must trust the certificate. The probe is followed by a panel load before committing the switch; this does not replace login or WebSocket acceptance. Switching connections leaves the Local Panel running. Use **Stop Local Panel and Quit** in the tray to shut down both the backend and desktop app.
 
 ## Prerequisites & Standalone Installers
 
-- **Remote Mode (Out of the Box):** The standalone `.exe` (Windows) or `.AppImage` (Linux) connects to any **Remote VPS** or shared ONX Manager URL immediately — no local Python runtime or backend setup is needed.
-- **Standalone Local Mode:** Install the host backend first (`.\install.ps1 -Mode local` on Windows or `./install.sh --mode=local` on Linux/macOS).
+- **Remote VPS:** The standalone `.exe` (Windows) or `.AppImage` (Linux) needs only the remote panel URL.
+- **Local Panel:** Install it once with `.\install.ps1 -Mode local` on Windows or `./install.sh --mode=local` on Linux/macOS.
   - The Desktop App looks for the local installation under `%LOCALAPPDATA%\onx-manager` (Windows) or `~/.local/share/onx-manager` (Linux/macOS). The installer uses that location or links a custom Local installation there.
-  - If you open the Desktop App before installing a local backend, the launcher displays a **first-run setup card** with a **one-click copy** setup command for your platform (while still letting you connect to any Remote VPS immediately).
+  - If the Local Panel isn’t installed, the launcher shows the one-time setup command with a **Copy Command** button. Remote VPS connections still work.
+  - The Windows installer creates an **ONX Manager (Web)** shortcut for opening the panel in a browser, separate from the desktop app.
 - **Windows SmartScreen:** `v0.1.0` desktop binaries are unsigned, so Windows SmartScreen may show a warning on first launch (*More info → Run anyway*).
+- **macOS:** Source and optional unsigned CI build only; no signed release or verified native deployment parity.
 
 ## Running & Testing
 
+Use Node.js 20.19+ within 20.x or, preferably, Node.js 22.13+ within 22.x for combined frontend and desktop development. See the [development prerequisites](../docs/DEVELOPMENT.md#prerequisites) for the exact locked frontend test range.
+
 ```bash
 cd desktop
-npm install
+npm ci
 npm run lint     # Syntax checks for Electron entry points and helpers
 npm test         # Unit tests via Node's built-in test runner
 npm start        # Self-heals Electron binary if needed and launches the desktop shell
@@ -38,7 +39,9 @@ Modern npm versions block package `postinstall` scripts (including `electron`'s 
 
 If `desktop/node_modules` lives on a filesystem mounted with `noexec` (`EACCES`), `ensure-electron.js` prints instructions to copy `dist/` to an executable folder and set `ELECTRON_OVERRIDE_DIST_PATH`.
 
-Press `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) or select **Switch Connection** from the system tray menu at any time to switch between Local Mode and saved Remote servers.
+Use **Switch Connection** in the panel, the system tray, or `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS).
+
+The launcher and panel use separate sandboxed windows and preloads. The launcher has an in-memory partition; Local Panel has a dedicated persistent partition, and each saved remote profile has its own persistent partition even when origins match. Cookies stay in those panel profiles; there is no native `safeStorage` grant. Removing a saved profile clears that profile's local browser data, not server-side sessions.
 
 ## Packaging Installers
 

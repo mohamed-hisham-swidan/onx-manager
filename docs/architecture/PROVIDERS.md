@@ -11,7 +11,6 @@ The server manager abstracts Minecraft runtime management behind the `ServerProv
 | Provider Class | Status | Target Environment | Process Isolation Model |
 |---|---|---|---|
 | **`DockerProvider`** | **Active local runtime** | Docker daemon | Hardened containers (`--cap-drop=ALL`, non-root `--user`, `--pids-limit=2048`), bridge networking, native and DooD deployments. |
-| `SSHProvider` | *Inactive; not registered or available as a deployment option* | Remote Linux (implementation only) | AsyncSSH remote sessions with remote `tmux` session management. |
 
 > **Docker-Only Runtime:** Legacy host-process providers (`LocalLinuxProvider` / tmux and `LocalWindowsProvider`) were removed; existing local servers migrate via Docker migration tooling (`backend/app/modules/server/application/services/docker_migration.py`).
 
@@ -71,3 +70,7 @@ Location: `backend/app/modules/server/infrastructure/providers/docker.py`
     host-side paths using `ONX_HOST_DATA_DIR` environment variable for sibling mounts.
 
 See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) for deployment choices.
+
+## Panel Shutdown and Orphan Handling
+
+Panel shutdown leaves games running; startup checks ownership before reattaching supervision. **Safe Drain / Stop All** is an Owner action with a target preview and per-server results. The inactive SSH provider was removed; legacy `tmux` and `/proc` checks still identify owned processes. Do not blanket-prune Docker resources or treat a diagnostic report as deletion authorization.

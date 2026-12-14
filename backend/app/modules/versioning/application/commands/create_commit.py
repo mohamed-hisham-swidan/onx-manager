@@ -64,10 +64,12 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
         *,
         out_events: list[DomainEvent] | None = None,
     ) -> CommandResult:
+        from app.core.host_state import resolve_host_state_layout
         from app.core.persistence.db import database
         from app.modules.activity.infrastructure.repository import SQLActivityRepository
         from app.modules.server.infrastructure.repository import SQLServerRepository
         from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
         from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
 
         events: list[DomainEvent] = []
@@ -84,7 +86,12 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
             max_retries = 3
             for attempt in range(max_retries):
                 try:
-                    async with database.session_factory() as session:
+                    async with (
+                        RepoLeaseManager(locks_dir=resolve_host_state_layout().locks).acquire(
+                            command.server_id, holder="create-commit"
+                        ),
+                        database.session_factory() as session,
+                    ):
                         await ensure_versioning_allowed(command.server_id, session=session)
                         server_repo = self._server_repo or SQLServerRepository(session)
                         versioning_repo = self._versioning_repo or SQLVersioningRepository(session)
@@ -169,16 +176,9 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
         """Run the native Git Save & Commit path for an Advanced repository."""
         from app.modules.versioning.domain.events import CommitCreatedEvent
         from app.modules.versioning.domain.value_objects import BranchStatus
-        from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
         from app.modules.versioning.infrastructure.git_save_commit import (
             GitSaveCommitService,
         )
-
-        if command.branch_name == MAIN_BRANCH:
-            raise BranchProtectedError(
-                "Direct commits to branch 'main' are forbidden; "
-                "commit to a working branch and merge instead"
-            )
 
         branch = await versioning_repo.get_branch_by_name(command.server_id, command.branch_name)
         if branch is None:
@@ -200,27 +200,45 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
             context.server_root,
             command.branch_name,
             command.message,
+            main_direct_commit_allowed=branch.can_commit_directly() or command.force,
         )
 
         from app.modules.versioning.domain.value_objects import (
             CommitManifest,
             normalize_server_type_str,
         )
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            lockfile_identity_from_runner,
+        )
 
-        # D-7: project native Git commit into SQLite so DB-backed queries see it.
+        # Project native Git commit into SQLite so DB-backed queries see it.
+        # Identity comes from the commit lockfile, falling back to stored
+        # server fields only when the lockfile is unavailable.
         if result.commit_id:
             if await versioning_repo.get_commit(result.commit_id) is None:
+
+                def _lockfile_identity() -> tuple[str, str]:
+                    try:
+                        commit_runner = context.service.open_runner(
+                            str(server.id), context.server_root
+                        )
+                        return lockfile_identity_from_runner(commit_runner, result.commit_id)
+                    except Exception:  # noqa: BLE001 - fall back to stored fields
+                        return "", ""
+
+                lock_loader, lock_mc = await asyncio.to_thread(_lockfile_identity)
                 commit = ServerCommit(
                     id=result.commit_id,
                     server_id=command.server_id,
                     branch_id=branch.id,
-                    message=command.message,
+                    message=result.message,
                     author_id=command.author_id,
                     parent_commit_id=result.parent_commit_id,
                     parent_commit_ids=[result.parent_commit_id] if result.parent_commit_id else [],
                     manifest=CommitManifest(
-                        server_type=normalize_server_type_str(server.server_type),
-                        minecraft_version=str(server.minecraft_version),
+                        server_type=lock_loader
+                        or normalize_server_type_str(server.server_type),
+                        minecraft_version=lock_mc or str(server.minecraft_version),
                     ),
                 )
                 await versioning_repo.save_commit(commit)

@@ -1,5 +1,5 @@
-"""Wave 1 regression tests: Track D (force-delete & ghost commits),
-Track C (merge dirty-worktree resolution), and Track A (per-branch version/loader isolation).
+"""Regression tests for force-delete, ghost commits, dirty-worktree merge
+resolution, and per-branch version and loader isolation.
 """
 
 from __future__ import annotations
@@ -391,24 +391,36 @@ async def test_track_c_merge_dirty_reject_commit_discard_and_main_protection(
     # Committed content merged cleanly into main
     assert (main_wt / "config" / "committed.yml").read_text(encoding="utf-8") == "keep: true\n"
 
-    # 4. Dirty main STILL rejects even if on_dirty='commit' or 'discard' is requested!
+    # 4. Dirty main: discard still rejects, but commit saves main and merges.
     (main_wt / "config" / "app.yml").write_text("main: dirty\n", encoding="utf-8")
-    for mode in ("commit", "discard"):
-        res_main_dirty = await client.post(
-            f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
-            json={
-                "target_branch_name": "main",
-                "source_branch_name": "feat-discard",
-                "message": f"Should reject dirty main ({mode})",
-                "on_dirty": mode,
-            },
-            headers=header,
-        )
-        assert res_main_dirty.status_code == 409, res_main_dirty.text
-        body = res_main_dirty.json()
-        assert body["code"] == "DIRTY_WORKTREE"
-        assert body["details"]["branch"] == "main"
-        assert "config/app.yml" in body["details"]["dirty_paths"]
+    res_main_discard = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat-discard",
+            "message": "Should reject discarding dirty main",
+            "on_dirty": "discard",
+        },
+        headers=header,
+    )
+    assert res_main_discard.status_code == 409, res_main_discard.text
+    discard_body = res_main_discard.json()
+    assert discard_body["code"] == "DIRTY_WORKTREE"
+    assert discard_body["details"]["branch"] == "main"
+    assert "config/app.yml" in discard_body["details"]["dirty_paths"]
+
+    res_main_commit = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat-discard",
+            "message": "Save dirty main and merge",
+            "on_dirty": "commit",
+        },
+        headers=header,
+    )
+    assert res_main_commit.status_code == 201, res_main_commit.text
+    assert "main: dirty" in (main_wt / "config" / "app.yml").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

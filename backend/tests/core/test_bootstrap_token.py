@@ -194,7 +194,11 @@ class TestBootstrapTokenApiIntegration:
                 },
             )
             assert ok.status_code == 201
-            assert ok.json()["access_token"]
+            assert ok.json()["initialized"] is True
+            assert ok.json()["requires_login"] is True
+            assert "access_token" not in ok.json()
+            assert "refresh_token" not in ok.json()
+            assert not ok.headers.get_list("set-cookie")
             assert not token_file.exists()
 
             after = (await client.get("/api/v1/setup/status")).json()
@@ -312,7 +316,11 @@ class TestBootstrapTokenApiIntegration:
                 },
             )
             assert boot.status_code == 201
-            assert boot.json()["access_token"]
+            assert boot.json()["initialized"] is True
+            assert boot.json()["requires_login"] is True
+            assert "access_token" not in boot.json()
+            assert "refresh_token" not in boot.json()
+            assert not boot.headers.get_list("set-cookie")
 
             status = (await client.get("/api/v1/setup/status")).json()
             assert status["initialized"] is True

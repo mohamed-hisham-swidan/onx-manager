@@ -8,7 +8,6 @@ const mockCreateUser = vi.fn();
 const mockGetSetupStatus = vi.fn();
 const mockVerifyInvite = vi.fn();
 const mockAcceptInvite = vi.fn();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createApiClient: () => ({
@@ -17,11 +16,6 @@ vi.mock("@/services/api", () => ({
     verifyInvite: mockVerifyInvite,
     acceptInvite: mockAcceptInvite,
   }),
-}));
-
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
 }));
 
 function renderRegisterPage(initialRoute = "/register") {
@@ -36,6 +30,7 @@ function renderRegisterPage(initialRoute = "/register") {
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/login" element={<div data-testid="login-page">Login Page</div>} />
           <Route path="/" element={<div data-testid="home-page">Home Page</div>} />
+          <Route path="/setup" element={<p>Owner setup</p>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>
@@ -60,6 +55,17 @@ describe("RegisterPage", () => {
     expect(await screen.findByLabelText(/Username/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/Email/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Create account/i })).toBeInTheDocument();
+  });
+
+  it("sends a fresh Local instance to Owner setup rather than offering registration", async () => {
+    mockGetSetupStatus.mockResolvedValueOnce({
+      initialized: false,
+      access_mode: "LOCAL",
+      deployment_profile: "local",
+    });
+    renderRegisterPage();
+    expect(await screen.findByText("Owner setup")).toBeInTheDocument();
+    expect(mockCreateUser).not.toHaveBeenCalled();
   });
 
   it("registers new user in LOCAL mode", async () => {
@@ -119,10 +125,7 @@ describe("RegisterPage", () => {
     });
     mockAcceptInvite.mockResolvedValueOnce({
       user_id: "u-3",
-      access_token: "acc_tok",
-      refresh_token: "ref_tok",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderRegisterPage("/register?token=valid_token_123");
@@ -144,8 +147,7 @@ describe("RegisterPage", () => {
         email: "invited@test.com",
         password: "password123",
       });
-      expect(mockLogin).toHaveBeenCalledWith("acc_tok", "ref_tok", 900);
-      expect(screen.getByTestId("home-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toBeInTheDocument();
     });
   });
 });

@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-
-echo "=== Lint ==="
-./scripts/lint
-
-echo "=== Type Check ==="
-./scripts/typecheck
-
-echo "=== Test ==="
-./scripts/test
-
-echo "=== All checks passed ==="
+exec python3 "$(dirname "$0")/repo-checks.py" backend

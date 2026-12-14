@@ -1,13 +1,29 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { Link, MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerSettingsPage } from "./ServerSettingsPage";
 import type { ServerDetailResponse } from "@/server_manager/types";
 
 const mockDeleteMutate = vi.fn();
 const mockUpdateMutateAsync = vi.fn();
+const { mockGetServerIsolation, mockIsolateServer } = vi.hoisted(() => ({
+  mockGetServerIsolation: vi.fn(),
+  mockIsolateServer: vi.fn(),
+}));
+
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({
+      ...actual.createAuthenticatedApi(),
+      getServerIsolation: mockGetServerIsolation,
+      isolateServer: mockIsolateServer,
+    }),
+  };
+});
 const mockServer: ServerDetailResponse = {
   server_id: "srv-settings-1",
   name: "Production SMP",
@@ -73,7 +89,7 @@ vi.mock("@/server_manager/components/p55/ServerP55SettingsCard", () => ({
   ServerP55SettingsCard: () => <div data-testid="server-p55-settings-card">P55 Card</div>,
 }));
 
-function renderSettingsPage(serverId = "srv-settings-1") {
+function renderSettingsPage(serverId = "srv-settings-1", roles: string[] = ["owner"]) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   qc.setQueryData(["auth", "me"], {
     user_id: "u1",
@@ -81,14 +97,15 @@ function renderSettingsPage(serverId = "srv-settings-1") {
     email: null,
     display_name: "Admin",
     is_active: true,
-    roles: ["owner"],
-    permissions: ["admin:full"],
+    roles,
+    permissions: roles.includes("owner") || roles.includes("admin") ? ["admin:full"] : [],
     created_at: "",
     last_login_at: null,
   });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[`/servers/${serverId}/settings`]}>
+        <Link to="/servers/second/settings">Second server</Link>
         <Routes>
           <Route path="/servers/:serverId/settings" element={<ServerSettingsPage />} />
           <Route path="/servers" element={<div data-testid="servers-fleet">Servers Fleet</div>} />
@@ -105,6 +122,22 @@ describe("ServerSettingsPage", () => {
     mockError = null;
     mockDeleteMutate.mockClear();
     mockUpdateMutateAsync.mockClear();
+    mockGetServerIsolation.mockReset().mockResolvedValue({ isolated: false });
+    mockIsolateServer.mockReset().mockResolvedValue({ isolated: true });
+  });
+
+  it("retains the new server baseline when an earlier save finishes", async () => {
+    let finish!: () => void;
+    mockUpdateMutateAsync.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    renderSettingsPage();
+    fireEvent.change(screen.getByLabelText("Server Name"), { target: { value: "First edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(mockUpdateMutateAsync).toHaveBeenCalledTimes(1);
+    mockData = { ...mockServer, server_id: "second", name: "Second SMP" };
+    fireEvent.click(screen.getByText("Second server"));
+    expect(await screen.findByDisplayValue("Second SMP")).toBeInTheDocument();
+    await act(async () => finish());
+    expect(screen.queryByTestId("sticky-server-save-bar")).not.toBeInTheDocument();
   });
 
   it("shows loading skeletons while loading", () => {
@@ -139,6 +172,39 @@ describe("ServerSettingsPage", () => {
     expect(screen.getByText('Delete "Production SMP"?')).toBeInTheDocument();
   });
 
+  it.each([["owner"], ["admin"]])(
+    "shows network isolation controls and queries status for %s role",
+    async (role) => {
+      const user = userEvent.setup();
+      renderSettingsPage("srv-settings-1", [role]);
+
+      await user.click(document.getElementById("server-settings-tab-danger")!);
+      expect(
+        await screen.findByRole("button", { name: "Kill Switch" }),
+      ).toBeInTheDocument();
+      expect(mockGetServerIsolation).toHaveBeenCalledWith("srv-settings-1");
+      expect(screen.getByRole("heading", { name: "Kill Switch" })).toBeInTheDocument();
+      expect(screen.getByTestId("server-danger-zone")).toHaveTextContent("Delete Server");
+    },
+  );
+
+  it.each([["viewer"], ["server_admin"]])(
+    "hides network isolation controls and never queries status for %s role",
+    async (role) => {
+      const user = userEvent.setup();
+      renderSettingsPage("srv-settings-1", [role]);
+
+      await user.click(document.getElementById("server-settings-tab-danger")!);
+      expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Kill Switch" })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Kill Switch" }),
+      ).not.toBeInTheDocument();
+      expect(mockGetServerIsolation).not.toHaveBeenCalled();
+      expect(mockIsolateServer).not.toHaveBeenCalled();
+    },
+  );
+
   it("dismisses delete confirmation dialog on cancel", async () => {
     const user = userEvent.setup();
     renderSettingsPage();
@@ -146,13 +212,22 @@ describe("ServerSettingsPage", () => {
     await user.click(document.getElementById("server-settings-tab-danger")!);
     await user.click(screen.getByRole("button", { name: "Delete Server" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-
+    await user.click(screen.getByRole("checkbox", { name: "Delete all backups for this server" }));
+    await user.click(screen.getByRole("checkbox", { name: "Delete saved world snapshots" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockDeleteMutate).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Delete Server" }));
+    expect(screen.getByRole("checkbox", { name: "Delete all backups for this server" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Delete saved world snapshots" })).not.toBeChecked();
   });
 
-  it("triggers delete mutation on confirmation and navigates to fleet", async () => {
+  it.each([
+    [false, false, "archive", "archive"],
+    [true, false, "delete", "archive"],
+    [false, true, "archive", "delete"],
+    [true, true, "delete", "delete"],
+  ])("can delete the server with delete backups=%s and delete snapshots=%s", async (backups, snapshots, backupDisposition, templateDisposition) => {
     const user = userEvent.setup();
     mockDeleteMutate.mockImplementation((_id, options) => {
       options?.onSuccess?.();
@@ -163,10 +238,68 @@ describe("ServerSettingsPage", () => {
     await user.click(document.getElementById("server-settings-tab-danger")!);
     await user.click(screen.getByRole("button", { name: "Delete Server" }));
     const dialogConfirmBtn = screen.getAllByRole("button", { name: "Delete Server" })[1];
+    expect(dialogConfirmBtn).toBeEnabled();
+    const backupOption = screen.getByRole("checkbox", { name: "Delete all backups for this server" });
+    const snapshotOption = screen.getByRole("checkbox", { name: "Delete saved world snapshots" });
+    if (backups) await user.click(backupOption);
+    if (snapshots) await user.click(snapshotOption);
     await user.click(dialogConfirmBtn);
 
-    expect(mockDeleteMutate).toHaveBeenCalledWith("srv-settings-1", expect.any(Object));
+    expect(mockDeleteMutate).toHaveBeenCalledWith(
+      { serverId: "srv-settings-1", artifacts: { backup_disposition: backupDisposition, template_disposition: templateDisposition } },
+      expect.any(Object),
+    );
     expect(screen.getByTestId("servers-fleet")).toBeInTheDocument();
+  });
+
+  it("renders the Memory section without the Host Resource Budget widget", async () => {
+    const user = userEvent.setup();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    qc.setQueryData(["hostResources"], {
+      total_ram_mb: 16384,
+      os_reserve_ram_mb: 2048,
+      allocatable_ram_mb: 14336,
+      allocated_ram_mb: 0,
+      available_ram_mb: 14336,
+      total_cpus: 8,
+      reserved_cpus: 1,
+      allocatable_cpus: 7,
+      allocated_cpus: 0,
+      available_cpus: 7,
+      profile: "local",
+      ram_reserve_override_mb: 0,
+      cpu_reserve_override: 0,
+      allocations: [],
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-settings-1/settings"]}>
+          <Routes>
+            <Route path="/servers/:serverId/settings" element={<ServerSettingsPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await user.click(document.getElementById("server-settings-tab-resources")!);
+    expect(screen.getByTestId("server-settings-tab-resources")).toBeInTheDocument();
+    expect(document.getElementById("srv-setting-min-ram")).toBeInTheDocument();
+    expect(document.getElementById("srv-setting-max-ram")).toBeInTheDocument();
+    expect(screen.getAllByText(/Minimum Memory/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Maximum Memory/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Host Resource Budget|Desktop Safe Reserve|Memory & Host Budget/i)).not.toBeInTheDocument();
   });
 
   it("renders Upgrades & Mode tab with P55 settings and ServerModeConversionCard", async () => {
@@ -180,7 +313,7 @@ describe("ServerSettingsPage", () => {
     expect(screen.getByTestId("server-mode-conversion-card")).toBeInTheDocument();
   });
 
-  it("opens Upgrades & Mode and the Change Version drawer from ?tab=lifecycle&action=change-version", async () => {
+  it("opens Upgrades & Mode and the centered Change Version dialog from ?tab=lifecycle&action=change-version", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(["auth", "me"], {
       user_id: "u1",
@@ -206,6 +339,12 @@ describe("ServerSettingsPage", () => {
     );
 
     expect(await screen.findByTestId("server-settings-tab-lifecycle")).toBeInTheDocument();
-    expect(await screen.findByRole("complementary", { name: "Change Version" })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Change Version" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(screen.getByTestId("change-version-modal")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("complementary", { name: /change version/i }),
+    ).not.toBeInTheDocument();
   });
 });

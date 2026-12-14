@@ -1,3 +1,5 @@
+import type { EditSelection } from "./types/editPreview";
+
 export interface SoftwareInfo {
   type: string;
   name: string;
@@ -28,6 +30,7 @@ export interface ProvisioningStepItem {
 export interface ProvisioningTransferState {
   filename: string;
   bytes_downloaded: number;
+  downloaded_bytes?: number;
   total_bytes: number | null;
   percent: number | null;
   speed_bps: number | null;
@@ -57,11 +60,17 @@ export interface ProvisioningSnapshot {
   minecraft_version?: string;
   mode?: string;
   status: "running" | "completed" | "failed" | string;
+  revision?: number;
+  attempt?: number;
+  run_id?: string;
   started_at: string;
   finished_at?: string | null;
   elapsed_ms: number;
   current_step_id?: string | null;
+  stage?: string | null;
   percent: number | null;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
   message: string;
   error?: string | null;
   failed_step_id?: string | null;
@@ -90,6 +99,7 @@ export interface ServerResponse {
   provisioning_retryable?: boolean;
   provisioning_progress?: ProvisioningSnapshot | null;
   startup_timeout_seconds?: number | null;
+  effective_startup_timeout_seconds?: number | null;
   max_memory_mb?: number | null;
   cpu_cores?: number | null;
   uptime_seconds?: number | null;
@@ -223,7 +233,7 @@ export interface ServerImportRequest {
   import_id: string;
   name: string;
   server_type?: string;
-  minecraft_version?: string;
+  minecraft_version: string;
   min_memory_mb?: number;
   max_memory_mb?: number;
   port?: number;
@@ -239,6 +249,24 @@ export interface ServerImportRequest {
   view_distance?: number;
   simulation_distance?: number;
   mode?: ServerMode;
+}
+
+export interface DeleteServerArtifacts {
+  backup_disposition: "archive" | "delete";
+  template_disposition: "archive" | "delete";
+}
+
+export interface RuntimeDrainTarget {
+  server_id: string;
+  server_name: string;
+  status: string;
+}
+
+export interface RuntimeDrainResult {
+  server_id: string;
+  server_name: string;
+  outcome: "saved_and_exited" | "already_exited" | "unknown" | "changed" | "busy";
+  detail: string | null;
 }
 
 export interface ServerUpdateRequest {
@@ -285,6 +313,12 @@ export const EXPOSURE_STATUS_MAP: Record<import("@/types").ExposureStatusType, E
     label: "Starting...",
     color: "bg-accent-primary/15 text-accent-primary border border-accent-primary/30",
     dotColor: "bg-accent-primary animate-pulse",
+  },
+  PENDING_START: {
+    label: "Waiting to Start",
+    color: "bg-status-warning/15 text-status-warning border border-status-warning/30",
+    dotColor: "bg-status-warning",
+    iconName: "info",
   },
   STOPPING: {
     label: "Stopping...",
@@ -383,6 +417,13 @@ export interface RuntimeDiagnosticsResponse {
   port_owner: string | null;
   tmux_session: string | null;
   jvm_command: string | null;
+  internal_ip?: string | null;
+  container_id?: string | null;
+  container_name?: string | null;
+  java_version?: string | null;
+  rcon_port?: number | null;
+  started_at?: number | null;
+  image?: string | null;
   owner_conflicts: Record<string, unknown>[];
   validation_chain: string[];
 }
@@ -407,6 +448,28 @@ export interface FileContentResponse {
   truncated?: boolean;
   total_size_bytes?: number | null;
   is_compressed?: boolean;
+}
+
+export type ResolveAddonConfigStatus =
+  | "found"
+  | "imported"
+  | "not_generated"
+  | "protected_branch";
+
+export interface ResolveAddonConfigRequest {
+  addon_kind: "plugin" | "mod";
+  candidates: string[];
+  branch?: string | null;
+  import_if_missing?: boolean;
+}
+
+export interface ResolveAddonConfigResponse {
+  status: ResolveAddonConfigStatus;
+  path?: string | null;
+  file?: string | null;
+  highlight?: string | null;
+  imported_files?: number;
+  message?: string | null;
 }
 
 export interface CrashReportSummary {
@@ -464,6 +527,8 @@ export interface CreateBranchRequest {
   name: string;
   head_commit_id?: string | null;
   from_commit?: string | null;
+  /** Move uncommitted edits from this branch (e.g. "main") into the new branch. */
+  move_dirty_from?: string | null;
 }
 
 export interface CommitManifest {
@@ -499,6 +564,8 @@ export interface ServerCommit {
   changes_summary?: Record<string, unknown> | null;
   warnings?: unknown[];
   noop?: boolean;
+  source_branch?: string | null;
+  restored_from_sha?: string | null;
 }
 
 export interface CreateCommitRequest {
@@ -580,27 +647,6 @@ export interface ScanLiveChangesResponse {
   detected_at?: string;
 }
 
-export interface AutoCommitLiveChangesRequest {
-  branch?: string;
-  message?: string;
-}
-
-export interface AutoCommitLiveChangesResponse {
-  commit_id?: string | null;
-  review_id?: string | null;
-  changes?: LiveChangeEntry[];
-}
-
-export interface ImportReviewActionResponse {
-  status: string;
-  success?: boolean;
-  action?: string;
-  review_id?: string;
-  commit_id?: string | null;
-  revert_commit_id?: string | null;
-  message?: string;
-}
-
 export interface ServerTag {
   id: string;
   server_id: string;
@@ -615,6 +661,8 @@ export interface CreateTagRequest {
 }
 
 export interface DictDiff {
+  line_changes?: Record<string, { added: number; removed: number }>;
+  property_changes?: string[];
   added?: Record<string, string>;
   removed?: Record<string, string>;
   modified?: Record<string, { from?: string; to?: string } | Record<string, string>>;
@@ -636,14 +684,25 @@ export interface DiffResponse {
   to_commit_id: string;
   has_changes: boolean;
   server_type: Record<string, string> | null;
+  loader_version?: Record<string, string> | null;
   minecraft_version: Record<string, string> | null;
   java_args: Record<string, string> | null;
   configs: DictDiff;
   env_vars: DictDiff;
   mods: ModDiff;
+  version_changed?: boolean;
+  loader_changed?: boolean;
+  core_jar_changed?: boolean;
+  source_version?: string | null;
+  target_version?: string | null;
+  runtime_changes?: string | null;
+  plugins_mods_changed?: number;
+  config_files_changed?: number;
+  settings_changed?: boolean;
+  settings_changed_count?: number;
+  commits_ahead?: number;
 }
 
-export type TestRunStatus = "PENDING" | "BOOTING" | "RUNNING" | "PASSED" | "FAILED" | "CANCELLED";
 export type RuntimeStatus = "STARTING" | "RUNNING" | "TERMINATED" | "CRASHED";
 
 export interface RuntimeInfo {
@@ -663,99 +722,12 @@ export interface RuntimeInfo {
   created_at: string;
 }
 
-export interface EvidenceBundle {
-  test_id: string;
+export interface VersioningSettings {
   server_id: string;
-  commit_id: string;
-  runtime: Record<string, unknown>;
-  assertions: Record<string, unknown>;
-  crash_analysis: Record<string, unknown>;
-  log_tail: string[];
+  previous_tree_retention: string;
 }
 
-export interface TestDefinition {
-  id: string;
-  server_id: string;
-  name: string;
-  description: string;
-  server_type: string;
-  bot_technology: string;
-  bot_count: number;
-  duration_seconds: number;
-  join_stagger_seconds: number;
-  connect_grace_seconds: number;
-  placement_mode: string;
-  assertion_rules: Record<string, unknown>;
-  timeout_seconds: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface CreateTestDefinitionRequest {
-  name: string;
-  description?: string;
-  server_type?: string;
-  bot_technology?: string;
-  bot_count?: number;
-  duration_seconds?: number;
-  join_stagger_seconds?: number;
-  connect_grace_seconds?: number;
-  placement_mode?: string;
-  assertion_rules?: Record<string, unknown>;
-  timeout_seconds?: number;
-}
-
-export interface ServerTestRun {
-  id: string;
-  server_id: string;
-  commit_id: string;
-  node_id: string;
-  status: TestRunStatus;
-  ephemeral_port: number | null;
-  log_output: string | null;
-  failure_reason: string | null;
-  created_at: string;
-  expires_at: string | null;
-  bot_count: number;
-  duration_minutes: number;
-  placement_mode: string;
-  bot_tech: string;
-  runtime_id?: string | null;
-  test_definition_id?: string | null;
-  artifacts_purged?: boolean;
-  reserved_ram_mb?: number | null;
-  reserved_cores?: number | null;
-  operation_id?: string | null;
-  evidence_bundle?: EvidenceBundle | null;
-}
-
-export interface RunIsolatedTestRequest {
-  commit_id?: string | null;
-  bot_count?: number | null;
-  duration_minutes?: number | null;
-  placement_mode?: string | null;
-  bot_tech?: string | null;
-  test_definition_id?: string | null;
-}
-
-export interface BotSettings {
-  server_id: string;
-  bot_count: number | null;
-  duration_minutes: number | null;
-  bot_tech: string | null;
-  placement_mode: string | null;
-  effective_bot_count: number;
-  effective_duration_minutes: number;
-  effective_bot_tech: string;
-  effective_placement_mode: string;
-  previous_tree_retention?: string;
-}
-
-export interface BotSettingsRequest {
-  bot_count?: number | null;
-  duration_minutes?: number | null;
-  bot_tech?: string | null;
-  placement_mode?: string | null;
+export interface VersioningSettingsRequest {
   previous_tree_retention?: string | number | null;
 }
 
@@ -819,6 +791,14 @@ export interface MergeCommitsResponse {
   files?: string[];
   warnings?: unknown[];
   engine?: string;
+  source_branch?: string | null;
+  restored_from_sha?: string | null;
+  /** Whether a merge into main was also applied to the live server directory. */
+  live_sync?: "applied" | "pending";
+  live_sync_reason?: string;
+  conflicting_files?: string[];
+  server_running?: boolean;
+  operation_id?: string | null;
 }
 
 export interface RefreshJournalSummary {
@@ -847,17 +827,23 @@ export interface RefreshStateResponse {
   previous_tree_retention: string;
   /** Commit actually deployed (COMPLETED/UPGRADE_CONFIRMED journals only). */
   live_commit_sha?: string | null;
+  main_sync_state?: "current" | "sync" | "conflict" | "dirty_main" | "diverged" | null;
 }
 
 export interface RefreshServerRequest {
+  edit_selection?: EditSelection;
   target_main_sha?: string | null;
+  /** Apply to the live tree now (default true). False records the restore without touching live files. */
+  apply_to_live?: boolean;
   retention_policy?: string | number | null;
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   /** Run as a tracked Operation and return `operation_id` immediately. */
   background?: boolean;
-  /** Whether to boot the container and run Health Gate after swapping files. */
+  /** Whether to boot the container and run Boot check after swapping files. */
   run_health_gate?: boolean;
+  /** Start the server after applying files when Boot check is skipped. */
+  start_after_apply?: boolean;
 }
 
 export interface RollbackRefreshRequest {
@@ -866,7 +852,7 @@ export interface RollbackRefreshRequest {
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   background?: boolean;
-  /** Whether to boot the restored server and run Health Gate afterwards. */
+  /** Whether to boot the restored server and run Boot check afterwards. */
   run_health_gate?: boolean;
 }
 
@@ -1036,6 +1022,13 @@ export interface BranchRuntimeStatus {
   runtime_status: string;
   container_provisioned?: boolean;
   container_name?: string | null;
+  pid?: number | null;
+  internal_ip?: string | null;
+  container_id?: string | null;
+  java_version?: string | null;
+  uptime_seconds?: number;
+  restart_count?: number;
+  started_at?: number | null;
   runtime_id: string | null;
   active_commit_sha: string | null;
   data_template_id: string | null;
@@ -1322,6 +1315,8 @@ export interface CurseForgeIntegrationStatusResponse {
   hint: string | null;
 }
 
+export type LecReferenceStatus = "in_use" | "orphaned" | "unused";
+
 export interface LecEntryResponse {
   lec_key: string;
   loader_id: string;
@@ -1336,6 +1331,17 @@ export interface LecEntryResponse {
   ready_on_disk: boolean;
   last_used_at: string | null;
   updated_at: string | null;
+  used_by: { server_id: string; name: string }[];
+  reference_status?: LecReferenceStatus;
+  orphan_server_ids?: string[];
+}
+
+export interface CacheUsageResponse {
+  loader_bytes: number;
+  modpack_bytes: number;
+  modpack_file_count: number;
+  orphaned_server_count?: number;
+  orphaned_bytes?: number;
 }
 
 export interface LecPrewarmRequest {
@@ -1359,12 +1365,17 @@ export interface LecPrewarmResponse {
 
 export interface LecGcRequest {
   min_age_days: number;
+  scope?: "all" | "loaders" | "modpacks";
+  lec_key?: string;
+  confirm_in_use?: boolean;
+  purge_orphans?: boolean;
 }
 
 export interface LecGcResponse {
   pruned_lec_keys: string[];
   pruned_cas_digests: string[];
   freed_bytes: number;
+  pruned_orphan_server_ids?: string[];
 }
 
 export interface ServerP55SettingsUpdateRequest {
@@ -1433,6 +1444,7 @@ export interface InstallPlanPayload {
   version_id: string;
   version_label: string;
   index_sha256: string;
+  modrinth_icon_url?: string;
   mc_version: string;
   loader_id: string;
   loader_version: string;
@@ -1464,6 +1476,8 @@ export interface ModpackInstallRequest {
   build_lec?: boolean;
   fabric_installer_version?: string;
   async_mode?: boolean;
+  excluded_paths?: string[];
+  timeout_seconds?: number | null;
 }
 
 export interface ModpackInstallResponse {
@@ -1505,6 +1519,15 @@ export interface MatrixEntryItem {
   is_blocker: boolean;
 }
 
+export interface UpgradeMergeConflictItem {
+  path: string;
+  key_path?: string | null;
+  reason?: string | null;
+  base?: unknown;
+  ours?: unknown;
+  theirs?: unknown;
+}
+
 export interface CompatibilityMatrixPayload {
   source_mc: string;
   target_mc: string;
@@ -1518,6 +1541,9 @@ export interface CompatibilityMatrixPayload {
   has_blockers: boolean;
   blockers_count: number;
   warnings_count: number;
+  warnings?: string[];
+  downgrade_world_and_config_warning?: string | null;
+  merge_conflicts?: Array<UpgradeMergeConflictItem | string>;
   health_gate_checks?: Array<{
     id: string;
     label: string;
@@ -1551,9 +1577,13 @@ export interface PrepareUpgradeTestRequest {
   resolved_conflicts?: Record<string, string>;
   start_test?: boolean;
   allow_public_test_join?: boolean;
+  force_upgrade_world?: boolean;
+  force_upgrade_timeout_seconds?: number | null;
   requested_memory_mb?: number | null;
   requested_cpu_cores?: number | null;
   check_os_ports?: boolean;
+  async_mode?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface ApplyUpgradeRequest {
@@ -1561,10 +1591,14 @@ export interface ApplyUpgradeRequest {
   async_mode?: boolean;
   verify_public_network?: boolean | null;
   run_health_gate?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface RollbackUpgradeRequest {
   reason: string;
+  async_mode?: boolean;
+  run_health_gate?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface ServerUpgradeResponse {
@@ -1593,9 +1627,10 @@ export interface ServerUpgradeResponse {
   data_template_id: string | null;
   plan: InstallPlanPayload | null;
   matrix: CompatibilityMatrixPayload | null;
+  merge_conflicts?: Array<UpgradeMergeConflictItem | string>;
   manual_blockers: ManualDownloadBlockerItem[] | null;
   pinned_until_confirm: boolean;
-  health_gate_passed: boolean;
+  health_gate_passed: boolean | null;
   reminder_72h_overdue: boolean;
   error_code: string | null;
   error_message: string | null;
@@ -1616,4 +1651,5 @@ export interface ServerUpgradeListResponse {
 export interface PrepareUpgradeTestResponse {
   upgrade: ServerUpgradeResponse;
   runtime: StartBranchRunResponse | null;
+  operation_id?: string | null;
 }

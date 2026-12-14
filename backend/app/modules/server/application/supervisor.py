@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import subprocess
 import time
@@ -36,7 +37,7 @@ class RuntimeSupervisor:
         repo_save: Callable[[Server], Awaitable[None]],
         on_crash: Callable[[str, RuntimeDiagnostics], None] | None = None,
         health_interval: float = 5.0,
-        startup_timeout: float = 120.0,
+        startup_timeout: float = 600.0,
     ) -> None:
         self._server_id = str(server.id)
         self._server_name = server.name
@@ -147,7 +148,8 @@ class RuntimeSupervisor:
             # stalled ~39 min in TestServers::test_stop_server with the only
             # unbounded await in the path being this one.
             logger.warning(
-                'Supervisor task for server "%s" did not exit within %.1fs — detaching (task=%s sid=%s)',
+                'Supervisor task for server "%s" did not exit within %.1fs — '
+                "detaching (task=%s sid=%s)",
                 self._server_name,
                 timeout,
                 task.get_name() if hasattr(task, "get_name") else "?",
@@ -223,7 +225,8 @@ class RuntimeSupervisor:
                 server = await self._repo_get(ServerId(self._server_id))
                 if self._stop_event.is_set():
                     logger.info(
-                        'Concurrent stop detected during RUNNING transition for server "%s" — skipping sid=%s',
+                        'Concurrent stop detected during RUNNING transition for server "%s" — '
+                        "skipping sid=%s",
                         self._server_name,
                         self._server_id,
                     )
@@ -303,6 +306,76 @@ class RuntimeSupervisor:
         )
         return False
 
+    async def _probe_reattach_readiness(self) -> bool | None:
+        """Probe genuine Minecraft readiness when reattaching to a RUNNING row.
+
+        Returns True/False only on definitive evidence. Returns None when the
+        probe is inconclusive (no concrete container handle, provider raises,
+        or a test double returns a non-boolean), so synthetic DB-only rows and
+        mock providers keep their fast path.
+        """
+        handle = self._handle
+        external_id = str(getattr(handle, "external_id", "") or "").strip()
+        metadata = getattr(handle, "metadata", None) or {}
+        container_ref = (
+            external_id
+            or str(metadata.get("container_name") or "").strip()
+            or str(metadata.get("session_name") or "").strip()
+        )
+        if not container_ref:
+            return None
+
+        wait_ready_result: bool | None = None
+        wait_ready = getattr(self._provider, "wait_ready", None)
+        if callable(wait_ready):
+            try:
+                res = wait_ready(
+                    server_id=self._server_id,
+                    handle=handle,
+                    timeout=2.0,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, bool):
+                    if res:
+                        return True
+                    wait_ready_result = False
+            except Exception:
+                wait_ready_result = None
+
+        try:
+            if await self._check_delayed_slp_readiness():
+                return True
+        except Exception:
+            pass
+
+        return False if wait_ready_result is False else None
+
+    async def _demote_running_to_starting(self) -> None:
+        """Persist RUNNING -> STARTING so the deadline monitor governs promotion."""
+        self._startup_verified = False
+        self._initial_running = False
+        try:
+            server = await self._repo_get(ServerId(self._server_id))
+        except Exception:
+            logger.warning(
+                'Could not load server "%s" to demote RUNNING to STARTING sid=%s',
+                self._server_name,
+                self._server_id,
+            )
+            return
+        if server.status == ServerStatus.RUNNING:
+            try:
+                server.revert_to_starting()
+                await self._repo_save(server)
+            except Exception:
+                logger.warning(
+                    'Failed to demote server "%s" from RUNNING to STARTING sid=%s',
+                    self._server_name,
+                    self._server_id,
+                    exc_info=True,
+                )
+
     async def _verify_startup(self) -> None:
         if self._startup_verified:
             alive = await self._provider.verify_process(self._handle)
@@ -313,7 +386,19 @@ class RuntimeSupervisor:
                 if not diag.failure_reason:
                     diag.failure_reason = "Process died during startup verification"
                 await self._handle_crash(diag)
-            return
+                return
+            ready = await self._probe_reattach_readiness()
+            if ready is False:
+                logger.info(
+                    'Server "%s" reattached RUNNING but not boot-ready yet '
+                    "— demoting to STARTING sid=%s",
+                    self._server_name,
+                    self._server_id,
+                )
+                await self._demote_running_to_starting()
+                # Fall through: the deadline loop below now governs promotion.
+            else:
+                return
 
         deadline = self._started_at + self._startup_timeout
         iteration = 0
@@ -722,11 +807,15 @@ class RuntimeSupervisor:
         await self._stop_runtime_on_crash()
         await self._cleanup_os_resources()
 
+        crash_lines = diag.last_log_lines or []
+        if not self._startup_verified:
+            reason = diag.failure_reason or "The Minecraft process exited before it was ready."
+            crash_lines = [f"[ERROR] Server startup failed: {reason}", *crash_lines]
         try:
             server = await self._repo_get(ServerId(self._server_id))
             server.crash(
                 exit_code=diag.exit_code or -1,
-                last_log_lines=diag.last_log_lines or [],
+                last_log_lines=crash_lines,
             )
             await self._repo_save(server)
         except Exception:
@@ -746,7 +835,8 @@ class RuntimeSupervisor:
                 self._on_crash(self._server_id, diag)
             except Exception:
                 logger.exception(
-                    'Crash callback failed server="%s" sid=%s provider=%s handle=%s phase=_handle_crash callback',
+                    'Crash callback failed server="%s" sid=%s provider=%s handle=%s '
+                    "phase=_handle_crash callback",
                     self._server_name,
                     self._server_id,
                     prov_type,
@@ -766,7 +856,7 @@ class RuntimeSupervisor:
         repo_save: Callable[[Server], Awaitable[None]],
         on_crash: Callable[[str, RuntimeDiagnostics], None] | None = None,
         health_interval: float = 5.0,
-        startup_timeout: float = 120.0,
+        startup_timeout: float = 600.0,
     ) -> RuntimeSupervisor:
         sid = str(server.id)
         existing = cls._instances.get(sid)

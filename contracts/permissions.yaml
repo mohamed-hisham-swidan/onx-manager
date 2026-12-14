@@ -117,27 +117,21 @@ permissions:
     scope: server_id
 
   server:version:read:
-    description: View server branches, commit history, and test run status
+    description: View server branches and commit history
     scope: server_id
 
   server:version:commit:
     description: Create server branches and version commits
     scope: server_id
 
-  server:test:execute:
-    description: Launch and discard isolated server tests
-    scope: server_id
 
-  server:test:configure:
-    description: Configure bot verification and test parameters
-    scope: server_id
 
   server:version:branch:protect:
     description: Configure branch protection policies and toggle protected status
     scope: server_id
 
   server:version:branch:bypass_protection:
-    description: Force direct commits to protected branches bypassing test requirements
+    description: Force direct commits to protected branches bypassing protection
     scope: server_id
 
   server:history:read:
@@ -187,6 +181,8 @@ route_permissions:
   "DELETE /api/v1/servers/{server_id}": {permission: "server:delete", status: enforced}
   "POST /api/v1/servers/{server_id}/start": {permission: "server.{id}.power", status: enforced, note: "server-scoped power control (owner/admin/server_admin; viewer denied)"}
   "POST /api/v1/servers/{server_id}/stop": {permission: "server.{id}.power", status: enforced, note: "server-scoped power control (owner/admin/server_admin; viewer denied)"}
+  "GET /api/v1/servers/{server_id}/isolation": {permission: "admin:full", status: enforced, note: "Owner/admin role required"}
+  "POST /api/v1/servers/{server_id}/isolation": {permission: "admin:full", status: enforced, note: "Owner/admin role required for emergency stop and managed route teardown"}
   "POST /api/v1/servers/{server_id}/restart": {permission: "server.{id}.power", status: enforced, note: "server-scoped power control (owner/admin/server_admin; viewer denied)"}
   "POST /api/v1/servers/{server_id}/retry-provisioning": {permission: "server.{id}.settings", status: enforced, note: "retry failed provisioning; server-scoped settings"}
   "POST /api/v1/servers/{server_id}/command": {permission: "server.{id}.console", status: enforced, note: "console command execution; server-scoped via require_server_permission (server admin/dev; viewer denied)"}
@@ -219,13 +215,14 @@ route_permissions:
 
   # files — server-scoped file management
   "GET /api/v1/servers/{server_id}/files": {permission: "server.{id}.files.read", status: enforced}
-  "GET /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files.read", status: enforced, note: "server.properties read denied for all (holds rcon.password); scope=logs uses files.logs"}
+  "GET /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files.read", status: enforced, note: "server.properties read redacts rcon.password; scope=logs uses files.logs"}
   "PUT /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files", status: enforced, note: "server.properties write allowed (accepted boundary: files role == full server file management)"}
   "DELETE /api/v1/servers/{server_id}/files": {permission: "server.{id}.files", status: enforced}
   "POST /api/v1/servers/{server_id}/files/upload": {permission: "server.{id}.files", status: enforced}
-  "GET /api/v1/servers/{server_id}/files/download": {permission: "server.{id}.files.read", status: enforced, note: "server.properties download denied for all (holds rcon.password); scope=logs uses files.logs"}
+  "GET /api/v1/servers/{server_id}/files/download": {permission: "server.{id}.files.read", status: enforced, note: "server.properties download redacts rcon.password; scope=logs uses files.logs"}
 
   "POST /api/v1/servers/{server_id}/files/mkdir": {permission: "server.{id}.files", status: enforced}
+  "POST /api/v1/servers/{server_id}/files/resolve-addon-config": {permission: "server.{id}.files.read", status: enforced, note: "smart plugin/mod config lookup; imports generated Class-B files into a writable branch worktree only when the caller holds files write permission"}
 
   # versioning
   "POST /api/v1/servers/{server_id}/versioning/branches": {permission: "server:version:commit", status: enforced}
@@ -237,9 +234,7 @@ route_permissions:
   "POST /api/v1/servers/{server_id}/versioning/commits": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/commits/merge": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/tags": {permission: "server:version:commit", status: enforced}
-  "POST /api/v1/servers/{server_id}/versioning/tests": {permission: "server:test:execute", status: enforced}
-  "POST /api/v1/servers/{server_id}/versioning/tests/{test_id}/discard": {permission: "server:test:execute", status: enforced}
-  "PUT /api/v1/servers/{server_id}/versioning/settings": {permission: "server:test:configure", status: enforced}
+  "PUT /api/v1/servers/{server_id}/versioning/settings": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/materializations": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/materializations/{mat_id}/edit-mode": {permission: "server:version:commit", status: enforced}
   "PUT /api/v1/servers/{server_id}/versioning/materializations/{mat_id}/files": {permission: "server:version:commit", status: enforced}
@@ -249,17 +244,17 @@ route_permissions:
   "POST /api/v1/servers/{server_id}/versioning/import-review/{review_id}/confirm": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/import-review/{review_id}/dismiss": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/import-review/{review_id}/revert": {permission: "server:version:commit", status: enforced}
-  "POST /api/v1/servers/{server_id}/versioning/test-definitions": {permission: "server:test:configure", status: enforced}
-  "PUT /api/v1/servers/{server_id}/versioning/test-definitions/{id}": {permission: "server:test:configure", status: enforced}
-  "DELETE /api/v1/servers/{server_id}/versioning/test-definitions/{id}": {permission: "server:test:configure", status: enforced}
 
 
 
   # auth
   "POST /api/v1/auth/login": {permission: null, status: not-applicable-public}
   "POST /api/v1/auth/refresh": {permission: null, status: not-applicable-public}
-  "POST /api/v1/auth/logout": {permission: null, status: missing, note: "self-service on own session; auth-only is sufficient, no resource permission needed"}
-  "POST /api/v1/auth/api-keys": {permission: "user:write", status: enforced}
+  "POST /api/v1/auth/logout": {permission: null, status: not-applicable-public, note: "idempotent CSRF-protected browser signout; resolves session from access/refresh cookies"}
+  "GET /api/v1/auth/sessions": {permission: null, status: missing, note: "self-service active browser sessions list; auth-only"}
+  "DELETE /api/v1/auth/sessions/{session_id}": {permission: null, status: missing, note: "self-service revoke single own browser session; auth-only"}
+  "POST /api/v1/auth/sessions/revoke-others": {permission: null, status: missing, note: "self-service revoke other own browser sessions; auth-only"}
+  "POST /api/v1/auth/api-keys": {permission: "user:write", status: enforced, note: "issues onx_ API keys only; validates canonical scopes and optional timezone-aware expires_at (max 1y); enforces caller and live-user privilege ceiling; Cache-Control: no-store"}
   "DELETE /api/v1/auth/api-keys/{api_key_id}": {permission: "user:write", status: enforced}
 
   # users
@@ -312,14 +307,15 @@ route_permissions:
   "POST /api/v1/servers/{server_id}/ports": {permission: "server.{id}.exposure", status: enforced, note: "register companion port; validates deny-list and single port per type"}
   "DELETE /api/v1/servers/{server_id}/ports/{port_id}": {permission: "server.{id}.exposure", status: enforced, note: "204 idempotent; deletes registered companion port and removes associated exposure target"}
 
-  "POST /api/v1/setup/bootstrap": {permission: null, status: not-applicable-public, note: "single-use first-run wizard; rejects with 409/400 once instance initialized"}
-  "POST /api/v1/setup/credentials": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); upgrades passwordless local-admin to explicit username + password credentials"}
+  "POST /api/v1/setup/bootstrap": {permission: null, status: not-applicable-public, note: "single-use first-run wizard; exact Origin + X-ONX-Intent CSRF check; returns 201 nonsecret status without session/cookie; rejects with 409 once instance initialized"}
+  "POST /api/v1/setup/credentials": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); upgrades passwordless local-admin to explicit username + password credentials, revokes sessions and local WS, requires explicit login"}
   "PUT /api/v1/setup/access-mode": {permission: "owner", status: enforced, note: "Owner-only via require_owner() — admin:full alone is NOT sufficient; requires owner role or global.* claim"}
+  "PUT /api/v1/setup/local-capability": {permission: "owner", status: enforced, note: "Local Owner only on direct loopback with verified launcher or CLI capability"}
 
   # invites
-  "POST /api/v1/invites": {permission: "user:write", status: enforced, note: "invitation issuance gated; handler also enforces owner/admin/server privilege checks on requested roles"}
+  "POST /api/v1/invites": {permission: "user:write", status: enforced, note: "invitation issuance gated; enforces presented-credential and live-user delegation ceiling plus target server permissions; returns canonical invite_url with Cache-Control: no-store"}
   "DELETE /api/v1/invites/{invite_id}": {permission: "user:write", status: enforced, note: "revokes an invitation"}
-  "POST /api/v1/invites/accept": {permission: null, status: not-applicable-public, note: "token-based registration replacing open /users self-registration"}
+  "POST /api/v1/invites/accept": {permission: null, status: not-applicable-public, note: "exact Origin + X-ONX-Intent CSRF check; atomic token consume + user creation; returns nonsecret success requiring explicit login"}
 
   # ── Read (GET) routes ───────────────────────────────────────────────────────
   # Public / no permission needed
@@ -329,7 +325,8 @@ route_permissions:
   "GET /redoc": {permission: null, status: not-applicable-public}
   "GET /.well-known/jwks.json": {permission: null, status: not-applicable-public}
   "GET /health": {permission: null, status: not-applicable-public}
-  "GET /metrics": {permission: null, status: not-applicable-public, note: "Prometheus scrape endpoint; intentionally public but exposes operational gauges"}
+  "GET /api/v1/system/connectivity": {permission: null, status: missing, note: "authenticated host internet status"}
+  "GET /metrics": {permission: "admin:full", status: enforced, note: "Prometheus scrape endpoint; Admin or Owner only, no anonymous loopback bypass"}
   "GET /api/v1/servers/available-port": {permission: "server:create", status: enforced, note: "admin/owner port lookup for server creation"}
   "GET /api/v1/software": {permission: null, status: not-applicable-public, note: "static software metadata; auth-only is sufficient"}
   "GET /api/v1/software/{software_type}/versions": {permission: null, status: not-applicable-public, note: "version list; auth-only is sufficient"}
@@ -353,6 +350,7 @@ route_permissions:
   "GET /api/v1/backups": {permission: "backup:read", status: missing}
   "GET /api/v1/backups/{backup_id}": {permission: "backup:read", status: enforced}
   "GET /api/v1/servers/{server_id}/plugins": {permission: "server.{id}.plugins.view", status: enforced}
+  "POST /api/v1/servers/{server_id}/plugins/reconcile": {permission: "server.{id}.plugins", status: enforced}
   "GET /api/v1/servers/{server_id}/plugins/{plugin_id}": {permission: "server.{id}.plugins.view", status: enforced}
   "GET /api/v1/auth/me": {permission: "user:read", status: missing, note: "own profile; auth-only"}
   "GET /api/v1/auth/api-keys": {permission: "user:read", status: missing, note: "API-key metadata incl. permission sets"}
@@ -374,20 +372,19 @@ route_permissions:
   "GET /api/v1/servers/{server_id}/versioning/commits/diff": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/tags": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/tags/{name}": {permission: "server:version:read", status: enforced}
-  "GET /api/v1/servers/{server_id}/versioning/tests": {permission: "server:version:read", status: enforced}
-  "GET /api/v1/servers/{server_id}/versioning/tests/{test_id}": {permission: "server:version:read", status: enforced}
-  "GET /api/v1/servers/{server_id}/versioning/tests/{test_id}/evidence": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/settings": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/preflight": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/materializations": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/materializations/{mat_id}/tree": {permission: "server:version:read", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/materializations/{mat_id}/files": {permission: "server:version:read", status: enforced}
-  "GET /api/v1/servers/{server_id}/versioning/test-definitions": {permission: "server:version:read", status: enforced}
-  "GET /api/v1/servers/{server_id}/versioning/test-definitions/{id}": {permission: "server:version:read", status: enforced}
 
   # operations
   "GET /api/v1/operations": {permission: "server:read", status: enforced}
   "GET /api/v1/operations/{operation_id}": {permission: "server:read", status: enforced}
+  "GET /api/v1/runtime/drain": {permission: "owner", status: enforced, note: "Owner-only via require_owner()"}
+  "POST /api/v1/runtime/drain": {permission: "owner", status: enforced, note: "Owner-only via require_owner()"}
+  "GET /api/v1/update": {permission: "admin:full", status: enforced}
+  "POST /api/v1/update/preview": {permission: "admin:full", status: enforced}
 
 
   # P3-4 new routes
@@ -396,6 +393,7 @@ route_permissions:
   "PUT /api/v1/servers/{server_id}/files/live-state/content": {permission: "server.{id}.files", status: enforced}
   "GET /api/v1/servers/{server_id}/versioning/refresh": {permission: "server:version:read", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/refresh": {permission: "server:version:commit", status: enforced}
+  "GET /api/v1/servers/{server_id}/versioning/refresh/preview": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/rollback": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/upgrade/confirm": {permission: "server:version:commit", status: enforced}
   "POST /api/v1/servers/{server_id}/versioning/refresh/release-pins": {permission: "server:version:commit", status: enforced}
@@ -439,6 +437,7 @@ route_permissions:
   "PUT /api/v1/settings/integrations/curseforge": {permission: "settings:write", status: enforced}
   "DELETE /api/v1/settings/integrations/curseforge": {permission: "settings:write", status: enforced}
   "GET /api/v1/lec/entries": {permission: "settings:read", status: enforced}
+  "GET /api/v1/lec/usage": {permission: "settings:read", status: enforced}
   "POST /api/v1/lec/prewarm": {permission: "settings:write", status: enforced}
   "POST /api/v1/lec/gc": {permission: "settings:write", status: enforced}
   "GET /api/v1/servers/{server_id}/p55-settings": {permission: "server.{id}.view", status: enforced}
@@ -457,12 +456,14 @@ route_permissions:
   # P7-2 conversion routes
   "POST /api/v1/servers/{server_id}/convert/to-advanced": {permission: "server.versioning.manage", status: enforced}
   "POST /api/v1/servers/{server_id}/convert/to-simple": {permission: "server.versioning.manage", status: enforced}
+  "GET /api/v1/servers/{server_id}/convert/preview": {permission: "server.versioning.manage", status: enforced}
 
   # ── WebSocket ───────────────────────────────────────────────────────────────
   # Status verified by code trace (2026-08-09). Evidence:
-  #   - Handshake token check BEFORE accept: app/websocket/endpoint.py
-  #   - Per-channel gate at subscribe time: app/websocket/authorization.py
+  #   - Ticket-only handshake check BEFORE accept: app/websocket/endpoint.py
+  #   - Current channel authorization is checked at subscription and before outbound sends.
   #   - RESOLVED (Phase 3, commit b98da77/d096f75): plural/singular permission mismatch fixed
   #     (CHANNEL_PATTERNS uses singular permissions server:read, backup:read, plugin:read, user:read),
   #     admin:full bypass added, 3-part channel validation supported.
-  "WS /ws": {permission: null, status: enforced-external, note: "real handshake + subscription-time channel gate; K1/K2 resolved in Phase 3 (b98da77, d096f75, db1889d)"}
+  "POST /api/v1/ws/ticket": {permission: null, status: missing, note: "self-service single-use WebSocket ticket mint; auth-only (same-origin browser session or approved Local Owner; exact Origin + X-ONX-Intent: 1; rejects API keys)"}
+  "WS /ws": {permission: null, status: enforced-external, note: "ticket-only subprotocol handshake (onx.v1 + ticket.<opaque>), then expiry/revocation and current channel ACL checks; ADR-0022"}

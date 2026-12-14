@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerModsPage } from "./ServerModsPage";
@@ -9,6 +9,7 @@ import { toast } from "@/stores/toastStore";
 import { CUSTOM_MOD_ICONS_STORAGE_KEY } from "@/server_manager/utils/customModIcons";
 
 const mockNavigate = vi.fn();
+const mockResolveAddonConfig = vi.fn();
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -21,6 +22,15 @@ vi.mock("react-router-dom", async () => {
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
 }));
+
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  const client = actual.createApiClient("http://localhost:8000");
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({ ...client, resolveAddonConfig: mockResolveAddonConfig }),
+  };
+});
 
 const mockMods = [
   {
@@ -83,6 +93,7 @@ let mockServersData: Array<{ server_id: string; name: string; server_type?: stri
 let mockIsLoading = false;
 let mockError: Error | null = null;
 const mockUploadMutate = vi.fn();
+const mockUploadMutateAsync = vi.fn();
 const mockToggleMutate = vi.fn();
 const mockUninstallMutate = vi.fn();
 
@@ -100,6 +111,7 @@ vi.mock("@/server_manager/hooks/usePlugins", () => ({
   })),
   useUploadPluginOrMod: vi.fn(() => ({
     mutate: mockUploadMutate,
+    mutateAsync: mockUploadMutateAsync,
     isPending: false,
   })),
   useToggleModState: vi.fn(() => ({
@@ -145,6 +157,15 @@ function renderServerModsPage(initialEntry = "/servers/srv-mc-100/mods") {
 describe("ServerModsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUploadMutateAsync.mockResolvedValue({ name: "uploaded" });
+    mockResolveAddonConfig.mockResolvedValue({
+      status: "found",
+      path: "config",
+      file: "config/sodium.toml",
+      highlight: "sodium.toml",
+      imported_files: 0,
+      message: null,
+    });
     localStorage.clear();
     mockModsData = mockMods;
     mockServersData = [{ server_id: "srv-mc-100", name: "Modded Server" }];
@@ -153,30 +174,62 @@ describe("ServerModsPage", () => {
     useLastUsedServerStore.setState({ lastUsedServerId: "" });
   });
 
-  it("renders the page header and upload zone", () => {
+  it("shows a compact upload action and only shows the overlay during a file drag", () => {
     renderServerModsPage();
     expect(screen.getByRole("heading", { name: "Mods" })).toBeInTheDocument();
     expect(screen.getByText("Browse Marketplace")).toBeInTheDocument();
-    expect(
-      screen.getByText("Drop custom .jar mod file here, or browse"),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).toBeEnabled();
+    const overlay = "mods-full-area-drop-overlay";
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+    fireEvent.dragEnter(document.body, { dataTransfer: { types: ["text/plain"] } });
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+
+    const file = new File(["mod"], "sodium.jar");
+    const drag = { dataTransfer: { types: ["Files"], files: [file] } };
+    fireEvent.dragEnter(document.body, drag);
+    expect(screen.getByTestId(overlay)).toBeInTheDocument();
+    fireEvent.dragLeave(document.body, drag);
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+    fireEvent.dragEnter(document.body, drag);
+    fireEvent.drop(document.body, drag);
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(file);
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
   });
 
-  it("renders mod table with mod name, mod ID, version, and filenames", () => {
+  it("renders mod cards by default with names, IDs, versions, and filenames", () => {
     renderServerModsPage();
-    expect(screen.getByText("Sodium")).toBeInTheDocument();
-    expect(screen.getByText("sodium")).toBeInTheDocument();
-    expect(screen.getByText("0.5.8")).toBeInTheDocument();
-    expect(screen.getByText("JEI")).toBeInTheDocument();
-    expect(screen.getByText("Cloth Config")).toBeInTheDocument();
+    const cards = within(screen.getByRole("list", { name: "Installed mods" }));
+    expect(screen.getByRole("button", { name: "Grid card view" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("table", { name: "Installed mods" })).not.toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "Sodium" })).toBeInTheDocument();
+    expect(cards.getByText("sodium")).toBeInTheDocument();
+    expect(cards.getByText("0.5.8")).toBeInTheDocument();
+    expect(cards.getByText("sodium-fabric-0.5.8.jar")).toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "JEI" })).toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "Cloth Config" })).toBeInTheDocument();
   });
 
-  it("renders loader badges correctly", () => {
+  it.each(["list", "table"] as const)("renders loader badges correctly in the %s", (role) => {
     renderServerModsPage();
-    const table = screen.getByRole("table");
-    expect(table).toHaveTextContent("Fabric");
-    expect(table).toHaveTextContent("Forge");
-    expect(table).toHaveTextContent("NeoForge");
+    if (role === "table") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    const collection = within(screen.getByRole(role, { name: "Installed mods" }));
+    expect(collection.getByText("Fabric")).toBeInTheDocument();
+    expect(collection.getByText("Forge")).toBeInTheDocument();
+    expect(collection.getByText("NeoForge")).toBeInTheDocument();
+  });
+
+  it("switches to List, restores it on return, and switches back to Cards", () => {
+    const { unmount } = renderServerModsPage();
+    fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    expect(within(screen.getByRole("table", { name: "Installed mods" })).getByText("Sodium")).toBeInTheDocument();
+    unmount();
+
+    renderServerModsPage();
+    expect(screen.getByRole("button", { name: "Compact list view" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("table", { name: "Installed mods" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Grid card view" }));
+    expect(screen.getByRole("heading", { name: "Sodium" })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Installed mods" })).not.toBeInTheDocument();
   });
 
   it("renders client-only warning badge when warning is present", () => {
@@ -227,7 +280,7 @@ describe("ServerModsPage", () => {
     const testFile = new File(["dummy content"], "iris-1.7.0.jar", { type: "application/java-archive" });
 
     fireEvent.change(fileInput, { target: { files: [testFile] } });
-    expect(mockUploadMutate).toHaveBeenCalledWith(testFile, expect.any(Object));
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(testFile);
   });
 
   it("rejects non-jar files on upload with toast error", () => {
@@ -236,13 +289,79 @@ describe("ServerModsPage", () => {
     const invalidFile = new File(["not a jar"], "malicious.exe", { type: "application/octet-stream" });
 
     fireEvent.change(fileInput, { target: { files: [invalidFile] } });
-    expect(mockUploadMutate).not.toHaveBeenCalled();
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith("error", "Invalid file", "Only .jar mod files are supported.");
+  });
+
+  it("uploads multiple jar files sequentially with progress feedback", async () => {
+    let resolveFirst: (value: { name: string }) => void = () => {};
+    const firstUpload = new Promise<{ name: string }>((resolve) => {
+      resolveFirst = resolve;
+    });
+    mockUploadMutateAsync
+      .mockImplementationOnce(() => firstUpload)
+      .mockResolvedValueOnce({ name: "second" });
+
+    renderServerModsPage();
+    const fileInput = screen.getByTestId("mod-file-input");
+    const firstFile = new File(["a"], "alpha.jar");
+    const secondFile = new File(["b"], "beta.jar");
+
+    fireEvent.change(fileInput, { target: { files: [firstFile, secondFile] } });
+
+    expect(mockUploadMutateAsync).toHaveBeenCalledTimes(1);
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(firstFile);
+    expect(screen.getByTestId("mods-upload-progress")).toHaveTextContent("Uploading 1 of 2");
+    expect(screen.getByTestId("mods-upload-progress")).toHaveTextContent("alpha.jar");
+
+    resolveFirst({ name: "first" });
+
+    await waitFor(() => {
+      expect(mockUploadMutateAsync).toHaveBeenCalledTimes(2);
+    });
+    expect(mockUploadMutateAsync).toHaveBeenLastCalledWith(secondFile);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mods-upload-progress")).not.toBeInTheDocument();
+    });
+    expect(toast).toHaveBeenCalledWith("success", "Mod uploaded", '"alpha.jar" uploaded successfully.');
+    expect(toast).toHaveBeenCalledWith("success", "Mod uploaded", '"beta.jar" uploaded successfully.');
+  });
+
+  it("reports aggregated failures after a multi-file upload", async () => {
+    mockUploadMutateAsync
+      .mockRejectedValueOnce(new Error("bad jar"))
+      .mockResolvedValueOnce({ name: "ok" });
+
+    renderServerModsPage();
+    const fileInput = screen.getByTestId("mod-file-input");
+    fireEvent.change(fileInput, {
+      target: {
+        files: [new File(["a"], "broken.jar"), new File(["b"], "fine.jar")],
+      },
+    });
+
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith("error", "Upload failed", "broken.jar: bad jar");
+    });
+    expect(mockUploadMutateAsync).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands mrpack drops to the modpack wizard instead of jar upload", async () => {
+    renderServerModsPage();
+    const packFile = new File(["pack"], "example-pack.mrpack");
+    const drag = { dataTransfer: { types: ["Files"], files: [packFile] } };
+    fireEvent.dragEnter(document.body, drag);
+    fireEvent.drop(document.body, drag);
+
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("modpack-install-modal")).toBeInTheDocument();
+    expect(screen.getByText("example-pack.mrpack")).toBeInTheDocument();
   });
 
   it("filters mods by search query", () => {
     renderServerModsPage();
-    const searchInput = screen.getByPlaceholderText("Search mods by name, ID, or file...");
+    const searchInput = screen.getByPlaceholderText("Filter installed mods...");
     fireEvent.change(searchInput, { target: { value: "Sodium" } });
 
     expect(screen.getByText("Sodium")).toBeInTheDocument();
@@ -266,7 +385,7 @@ describe("ServerModsPage", () => {
     expect(screen.getByText("Lithium")).toBeInTheDocument();
 
     const searchInput = screen.getByRole("searchbox", {
-      name: "Search mods by name, ID, or file",
+      name: "Filter installed mods",
     }) as HTMLInputElement;
 
     // Trimmed, case-insensitive match on description
@@ -293,22 +412,22 @@ describe("ServerModsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
     fireEvent.change(searchInput, { target: { value: "lithium-mc1.21.jar" } });
     expect(screen.getByText("Lithium")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     expect(searchInput.value).toBe("");
     expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
   });
 
-  it("opens confirm dialog when clicking delete and triggers uninstall mutation on confirm", () => {
+  it.each(["Cards", "List"])("uses inline two-click Sure? confirmation to uninstall in %s", (view) => {
     renderServerModsPage();
+    if (view === "List") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
     const deleteButton = screen.getByRole("button", { name: "Uninstall Sodium" });
     fireEvent.click(deleteButton);
 
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("Uninstall mod?")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteButton).toHaveTextContent("Sure?");
+    expect(mockUninstallMutate).not.toHaveBeenCalled();
 
-    const confirmButton = screen.getByRole("button", { name: "Uninstall" });
-    fireEvent.click(confirmButton);
-
+    fireEvent.click(deleteButton);
     expect(mockUninstallMutate).toHaveBeenCalledWith("mod-1", expect.any(Object));
   });
 
@@ -316,9 +435,7 @@ describe("ServerModsPage", () => {
     mockModsData = [];
     renderServerModsPage();
     expect(screen.getByText("No mods found")).toBeInTheDocument();
-    expect(
-      screen.getByText("No mods are installed yet. Drop a .jar file in the upload zone above or browse the marketplace."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Upload a mod or browse the marketplace to get started.")).toBeInTheDocument();
   });
 
   it("renders server selector when no serverId in route", () => {
@@ -360,14 +477,14 @@ describe("ServerModsPage", () => {
     expect(screen.queryByTestId("mods-branch-badge")).not.toBeInTheDocument();
   });
 
-  it("shows disabled upload zone (not Uploading mod...) when branch main is protected", () => {
+  it("disables both upload paths on protected main", () => {
     mockServersData = [{ server_id: "srv-1", name: "Fabric Server", server_type: "fabric" }];
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
@@ -377,8 +494,47 @@ describe("ServerModsPage", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.queryByText("Uploading mod...")).not.toBeInTheDocument();
-    expect(screen.getByText("Mod uploads are currently disabled")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).toBeDisabled();
+    expect(screen.getByTestId("mods-main-protected-banner")).toHaveTextContent(
+      "Branch \u201Cmain\u201D is protected",
+    );
+    const drag = { dataTransfer: { types: ["Files"], files: [new File(["mod"], "mod.jar")] } };
+    fireEvent.dragEnter(document.body, drag);
+    expect(screen.queryByTestId("mods-full-area-drop-overlay")).not.toBeInTheDocument();
+    fireEvent.drop(document.body, drag);
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("allows uploads on main when main is not protected", () => {
+    mockServersData = [{ server_id: "srv-1", name: "Fabric Server", server_type: "fabric" }];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
+          <ServerBranchContext.Provider
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: false }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByTestId("mods-main-protected-banner")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).not.toBeDisabled();
   });
 
   it("renders mod icon_url (https and data URI) and resets error state when icon_url updates", () => {
@@ -476,6 +632,10 @@ describe("ServerModsPage", () => {
       });
       expect(localStorage.getItem(CUSTOM_MOD_ICONS_STORAGE_KEY)).toContain(fakeDataUrl);
 
+      fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+      const list = within(screen.getByRole("table", { name: "Installed mods" }));
+      expect(list.getByAltText("Sodium icon")).toHaveAttribute("src", fakeDataUrl);
+
       const resetBtn = screen.getByRole("button", { name: "Reset custom icon" });
       fireEvent.click(resetBtn);
 
@@ -498,6 +658,116 @@ describe("ServerModsPage", () => {
       HTMLCanvasElement.prototype.getContext = origGetContext;
       HTMLCanvasElement.prototype.toDataURL = origToDataURL;
     }
+  });
+
+  it("renders the Installed Mods pill with Config and Uninstall actions and no toggle text label on cards", () => {
+    renderServerModsPage();
+    expect(screen.getByText("Installed Mods")).toBeInTheDocument();
+    expect(screen.getByText("Installed Mods").parentElement?.textContent).toContain("3");
+    expect(screen.getAllByRole("button", { name: "Config" })).toHaveLength(3);
+    expect(screen.getAllByLabelText(/Uninstall/)).toHaveLength(3);
+    expect(screen.queryByText("Enabled")).not.toBeInTheDocument();
+    expect(screen.queryByText("Disabled")).not.toBeInTheDocument();
+  });
+
+  it("resolves config on Config click and navigates to the resolved file", async () => {
+    renderServerModsPage();
+    fireEvent.click(screen.getByTitle("Configure Sodium"));
+    await waitFor(() => {
+      expect(mockResolveAddonConfig).toHaveBeenCalledWith(
+        "srv-mc-100",
+        expect.objectContaining({
+          addon_kind: "mod",
+          candidates: expect.arrayContaining(["sodium", "Sodium"]),
+        }),
+      );
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-mc-100/files?path=config&file=config%2Fsodium.toml&highlight=sodium.toml",
+      );
+    });
+  });
+
+  it("shows the protected-branch message without navigating on Config click", async () => {
+    mockResolveAddonConfig.mockResolvedValue({
+      status: "protected_branch",
+      path: null,
+      file: null,
+      highlight: null,
+      imported_files: 0,
+      message:
+        "Config was generated on the live server. Switch to a branch or unprotect main to import and edit it.",
+    });
+    renderServerModsPage();
+    fireEvent.click(screen.getByTitle("Configure Sodium"));
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith(
+        "info",
+        "Config is on the live server",
+        expect.stringContaining("Config was generated on the live server"),
+      );
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it("reveals the mod jar on card and list-title clicks while inner controls do not reveal", () => {
+    renderServerModsPage();
+    fireEvent.click(screen.getByRole("switch", { name: "Disable Sodium" }));
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Set custom icon for Sodium" }));
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("heading", { name: "Sodium" }));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?path=mods&highlight=sodium-fabric-0.5.8.jar",
+    );
+
+    mockNavigate.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    fireEvent.click(screen.getByText("Sodium"));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?path=mods&highlight=sodium-fabric-0.5.8.jar",
+    );
+  });
+
+  it("reveals the lockfile on a working branch for committed mods", async () => {
+    mockModsData = [
+      { ...mockMods[0], is_committed: true } as unknown as (typeof mockMods)[number],
+    ];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-mc-100/mods"]}>
+          <ServerBranchContext.Provider
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "dev", setBranch: vi.fn(), gitBacked: true }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("heading", { name: "Sodium" }));
+    expect(toast).toHaveBeenCalledWith(
+      "info",
+      "Tracked in lockfile",
+      expect.stringContaining("onx-jars.lock.json"),
+    );
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?highlight=onx-jars.lock.json&branch=dev",
+    );
   });
 });
 

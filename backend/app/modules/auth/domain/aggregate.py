@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 
 from app.core.exceptions import InvalidValueError
 from app.modules.auth.domain.events import (
@@ -310,12 +310,12 @@ class User(AggregateRoot):
                 break
 
 
-class AccessMode(str, Enum):
+class AccessMode(StrEnum):
     LOCAL = "LOCAL"
     GLOBAL = "GLOBAL"
 
 
-class InviteStatus(str, Enum):
+class InviteStatus(StrEnum):
     ACTIVE = "ACTIVE"
     USED = "USED"
     EXPIRED = "EXPIRED"
@@ -331,6 +331,9 @@ class SystemState(AggregateRoot):
         password_configured: bool | None = None,
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
+        *,
+        require_local_capability: bool = False,
+        local_authority_epoch: int = 0,
     ) -> None:
         super().__init__()
         self._id = id
@@ -343,6 +346,8 @@ class SystemState(AggregateRoot):
         )
         self._created_at = created_at or datetime.now(UTC)
         self._updated_at = updated_at or datetime.now(UTC)
+        self._require_local_capability = require_local_capability
+        self._local_authority_epoch = local_authority_epoch
 
     @property
     def id(self) -> str:
@@ -359,6 +364,18 @@ class SystemState(AggregateRoot):
     @property
     def password_configured(self) -> bool:
         return self._password_configured
+
+    @property
+    def require_local_capability(self) -> bool:
+        return self._require_local_capability
+
+    @property
+    def local_authority_epoch(self) -> int:
+        return self._local_authority_epoch
+
+    def set_require_local_capability(self, required: bool) -> None:
+        self._require_local_capability = required
+        self._updated_at = datetime.now(UTC)
 
     @property
     def created_at(self) -> datetime:
@@ -427,7 +444,9 @@ class Invitation(AggregateRoot):
         self._server_ids = list(dict.fromkeys([str(s) for s in raw_server_ids if s]))
         self._server_id = server_id or (self._server_ids[0] if self._server_ids else None)
         self._server_role = server_role
-        self._denied_permissions = list(dict.fromkeys([str(p) for p in (denied_permissions or []) if p]))
+        self._denied_permissions = list(
+            dict.fromkeys([str(p) for p in (denied_permissions or []) if p])
+        )
         self._all_servers_access = bool(all_servers_access)
         self._status = status if isinstance(status, InviteStatus) else InviteStatus(status)
         self._max_uses = max_uses

@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { useParams, useLocation, Link } from "react-router-dom";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
-import { useMarketplaceProject } from "@/server_manager/hooks/usePlugins";
+import { useMarketplaceProject, useProjectVersions } from "@/server_manager/hooks/usePlugins";
+import { useServersList } from "@/server_manager/hooks/useServers";
+import { getLoaderDisplay } from "@/server_manager/utils/compatibility";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { ApiError } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
@@ -11,6 +13,9 @@ import { ProjectVersionsList } from "@/server_manager/components/ProjectVersions
 import { ProjectChangelogList } from "@/server_manager/components/ProjectChangelogList";
 import { MarketplaceMarkdown } from "@/server_manager/components/MarketplaceMarkdown";
 import { InstallModal } from "@/server_manager/components/InstallModal";
+import { ModpackVersionModal } from "@/server_manager/components/ModpackVersionModal";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
+import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import {
   inferProjectTypes,
   platformProjectType,
@@ -38,6 +43,31 @@ function useSafePluginsList(serverId: string, branch?: string): PluginResponse[]
   return hook(serverId, branch)?.data;
 }
 
+function ServerCompatibility({ serverId, projectId, branch }: { serverId: string; projectId: string; branch?: string }) {
+  const server = useServersList().data?.find((item) => item.server_id === serverId);
+  const { data, isLoading, error } = useProjectVersions(serverId, projectId, { branch });
+  const target = branch && branch !== "main" ? `branch ${branch}` : server
+    ? `${getLoaderDisplay(server.server_type).label} ${server.minecraft_version}` : "this server";
+  const compatible = data?.selected && data.notice_kind !== "version_mismatch" && data.notice_kind !== "incompatible";
+  return (
+    <p role="status" className={`mt-2 inline-flex items-center gap-1.5 text-xs font-medium ${compatible ? "text-status-success" : "text-text-secondary"}`}>
+      <Icon name={compatible ? "check" : "info"} size={14} className="shrink-0" />
+      {isLoading ? "Checking compatibility…" : error ? "Could not check compatibility."
+        : compatible ? `Compatible with ${target}` : data?.notice || `No matching build for ${target}.`}
+    </p>
+  );
+}
+
+function safeHttpUrl(url: string | null | undefined) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2.5">
@@ -49,8 +79,8 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 
 function DetailSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="p-5 sm:p-6">
-      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-text-muted">
+    <section className="p-4 sm:p-5">
+      <h3 className="mb-2 text-sm font-semibold text-text-primary">
         {title}
       </h3>
       <dl className="divide-y divide-border-subtle">{children}</dl>
@@ -71,13 +101,22 @@ function DetailTabs({ activeTab, onTabChange }: DetailTabsProps) {
   ];
 
   return (
-    <div className="flex border-b border-border-subtle gap-1" data-testid="detail-tabs">
+    <div
+      role="tablist"
+      aria-label="Project details"
+      className="flex border-b border-border-subtle gap-1"
+      data-testid="detail-tabs"
+    >
       {tabs.map((tab) => {
         const active = activeTab === tab.id;
         return (
           <button
             key={tab.id}
+            id={`detail-tab-${tab.id}`}
+            role="tab"
             type="button"
+            aria-selected={active}
+            aria-controls={`detail-panel-${tab.id}`}
             onClick={() => onTabChange(tab.id)}
             className={`px-4 py-2.5 text-sm border-b-2 -mb-px transition-colors cursor-pointer focus:outline-hidden focus-visible:text-text-primary ${
               active
@@ -111,6 +150,21 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   const effectiveSection: "plugin" | "mod" =
     lockedProjectType ?? (location.pathname.includes("/mods/marketplace") ? "mod" : "plugin");
 
+  const auth = useAuthPermissions();
+  const { isServerLocked } = useServerActiveOperation(effectiveServerId || undefined);
+  const isPermissionLoading = auth.isLoading && !auth.user;
+  const canManageTargetServer =
+    !effectiveServerId ||
+    (!isPermissionLoading && (!auth.user || auth.canManagePlugins(effectiveServerId)));
+  const installDisabled = Boolean(effectiveServerId && (!canManageTargetServer || isServerLocked));
+  const installDisabledReason = isPermissionLoading
+    ? "Checking permissions..."
+    : !canManageTargetServer
+      ? "You do not have permission to install plugins or mods on this server."
+      : isServerLocked
+        ? "Installation is locked while a server operation is running."
+        : undefined;
+
   const [activeTab, setActiveTab] = useState<DetailTab>("description");
   const [installModalState, setInstallModalState] = useState<{
     open: boolean;
@@ -136,25 +190,36 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
       ? `/servers/${encodeURIComponent(routeServerId)}/${effectiveSection === "mod" ? "mods" : "plugins"}/marketplace${location.search}`
       : `/marketplace${location.search}`;
 
-  const effectiveTypes = useMemo(
-    () => (project ? inferProjectTypes(project.project_types, project.loaders) : []),
+  const normalizedProjectTypes = useMemo(
+    () => (project?.project_types ?? []).map((t) => t.trim().toLowerCase()),
     [project],
   );
+  const isModpack =
+    normalizedProjectTypes.includes("modpack") ||
+    (!isInServerShell && searchParams.get("type")?.toLowerCase() === "modpack");
+
+  const effectiveTypes = useMemo<ReadonlyArray<"plugin" | "mod" | "modpack">>(
+    () =>
+      project
+        ? isModpack
+          ? ["modpack"]
+          : inferProjectTypes(project.project_types, project.loaders)
+        : [],
+    [project, isModpack],
+  );
   const isDualModAndPlugin =
-    effectiveTypes.includes("mod") && effectiveTypes.includes("plugin");
+    !isModpack && effectiveTypes.includes("mod") && effectiveTypes.includes("plugin");
   const projectType: "plugin" | "mod" = isInServerShell
     ? effectiveSection
-    : effectiveTypes.includes("mod") && !effectiveTypes.includes("plugin")
+    : !isModpack && effectiveTypes.includes("mod") && !effectiveTypes.includes("plugin")
       ? "mod"
       : "plugin";
 
-  const containerClass = isInServerShell
-    ? "space-y-6"
-    : "mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6";
+  const containerClass = "mx-auto w-full max-w-[1440px] space-y-5";
 
   function buildPlatformHref(loader: string): string {
     const params = new URLSearchParams(location.search);
-    const targetType = platformProjectType(loader, projectType);
+    const targetType = isModpack ? "modpack" : platformProjectType(loader, projectType);
     params.delete("page");
     if (isInServerShell && routeServerId) {
       params.delete("type");
@@ -168,6 +233,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   }
 
   function openInstallModal(version?: PluginVersionResponse) {
+    if (installDisabled && !isModpack) return;
     setInstallModalState({
       open: true,
       initialVersionId: version?.version_id,
@@ -178,7 +244,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   if (!projectId) {
     return (
       <div className={containerClass}>
-        <div className="rounded-xl border border-status-danger-border bg-status-danger-bg p-6 text-sm text-status-danger">
+        <div role="alert" className="notice-danger">
           No project ID specified.
         </div>
       </div>
@@ -253,10 +319,13 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     );
   }
 
-  const primaryType = effectiveTypes[0] || project.project_types[0] || "plugin";
+  const primaryType = isModpack
+    ? "modpack"
+    : effectiveTypes[0] || project.project_types[0] || "plugin";
   const modrinthUrl = `https://modrinth.com/${primaryType}/${project.slug || project.project_id}`;
-  const formattedTypesLabel =
-    effectiveTypes.map((t) => (t === "mod" ? "Mod" : "Plugin")).join(" · ") || "—";
+  const formattedTypesLabel = isModpack
+    ? "Modpack"
+    : effectiveTypes.map((t) => (t === "mod" ? "Mod" : "Plugin")).join(" · ") || "—";
 
   const modalProject: PluginSearchResultResponse = {
     project_id: project.project_id,
@@ -264,7 +333,11 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     title: project.title,
     description: project.description,
     author: project.author,
-    project_types: effectiveTypes.length > 0 ? effectiveTypes : project.project_types,
+    project_types: isModpack
+      ? ["modpack"]
+      : effectiveTypes.length > 0
+        ? [...effectiveTypes]
+        : project.project_types,
     downloads: project.downloads,
     follows: project.follows,
     icon_url: project.icon_url,
@@ -276,6 +349,8 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     date_modified: "",
     color: null,
   };
+  const wikiUrl = safeHttpUrl(project.wiki_url);
+  const sourceUrl = safeHttpUrl(project.source_url);
 
   return (
     <div className={containerClass}>
@@ -288,7 +363,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
           Back to Marketplace
         </Link>
 
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex flex-col gap-4 border-b border-border-subtle pb-5 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-4 min-w-0">
             {project.icon_url ? (
               <img
@@ -303,9 +378,9 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
             )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="truncate text-2xl font-bold text-text-primary">
+                <h1 className="text-2xl font-semibold tracking-tight text-text-primary [overflow-wrap:anywhere]">
                   {project.title}
-                </h2>
+                </h1>
                 {effectiveTypes.map((type) => {
                   const isActiveShellRole = isInServerShell && type === effectiveSection;
                   return (
@@ -335,66 +410,50 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
               {project.description && (
                 <p
                   data-testid="hero-summary"
-                  className="mt-1.5 text-sm text-text-secondary leading-relaxed"
+                  className="mt-1.5 max-w-prose text-sm text-text-secondary leading-relaxed [overflow-wrap:anywhere]"
                 >
                   {project.description}
                 </p>
               )}
-              <p className="mt-1 text-xs text-text-muted">
-                By <span className="font-medium text-text-primary">{project.author}</span>
-              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted">
+                <span>By <span className="font-medium text-text-primary">{project.author}</span></span>
+                {wikiUrl && <a className="hover:text-text-accent hover:underline" href={wikiUrl} target="_blank" rel="noopener noreferrer">Wiki</a>}
+                {sourceUrl && <a className="hover:text-text-accent hover:underline" href={sourceUrl} target="_blank" rel="noopener noreferrer">Source Code</a>}
+                <a href={modrinthUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 hover:text-text-accent hover:underline">
+                  <Icon name="modrinth" size={13} />Modrinth
+                </a>
+              </div>
+              {effectiveServerId && !isModpack && (
+                <ServerCompatibility serverId={effectiveServerId} projectId={project.project_id} branch={effectiveBranch} />
+              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {project.wiki_url && (
-              <a
-                href={project.wiki_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-              >
-                Wiki
-              </a>
-            )}
-            {project.source_url && (
-              <a
-                href={project.source_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-              >
-                Source Code
-              </a>
-            )}
-            <a
-              href={modrinthUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-            >
-              <Icon name="modrinth" size={14} />
-              Modrinth
-            </a>
+          <div className="shrink-0">
             <button
               type="button"
+              disabled={installDisabled && !isModpack}
+              title={!isModpack ? installDisabledReason : undefined}
               onClick={() => openInstallModal()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover cursor-pointer"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent-primary px-5 py-2.5 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <Icon name="plus" size={16} />
-              Install
+              {isModpack ? "Create Server" : "Install"}
             </button>
           </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="lg:col-span-2 space-y-6 min-w-0">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_17rem]">
+        <div className="min-w-0 space-y-4">
           <DetailTabs activeTab={activeTab} onTabChange={setActiveTab} />
 
           {activeTab === "description" && (
             <div
-              className="rounded-xl border border-border-subtle bg-surface-card p-6"
+              id="detail-panel-description"
+              role="tabpanel"
+              aria-labelledby="detail-tab-description"
+              className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-6 [&_p]:max-w-prose"
               data-testid="description-section"
             >
               {project.body ? (
@@ -408,22 +467,35 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
           )}
 
           {activeTab === "changelog" && (
-            <ProjectChangelogList
-              projectId={project.project_id}
-              onInstallVersion={openInstallModal}
-            />
+            <div
+              id="detail-panel-changelog"
+              role="tabpanel"
+              aria-labelledby="detail-tab-changelog"
+            >
+              <ProjectChangelogList
+                projectId={project.project_id}
+                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+              />
+            </div>
           )}
 
           {activeTab === "versions" && (
-            <ProjectVersionsList
-              projectId={project.project_id}
-              serverId={effectiveServerId || undefined}
-              onInstallVersion={openInstallModal}
-            />
+            <div
+              id="detail-panel-versions"
+              role="tabpanel"
+              aria-labelledby="detail-tab-versions"
+            >
+              <ProjectVersionsList
+                projectId={project.project_id}
+                serverId={effectiveServerId || undefined}
+                branch={effectiveBranch}
+                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+              />
+            </div>
           )}
         </div>
 
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
           <CompatibilityCard
             gameVersions={project.game_versions}
             loaders={project.loaders}
@@ -445,17 +517,23 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
         </div>
       </div>
 
-      {installModalState.open && (
-        <InstallModal
-          project={modalProject}
-          projectType={isInServerShell ? effectiveSection : isDualModAndPlugin ? undefined : projectType}
-          serverId={effectiveServerId || undefined}
-          branch={effectiveBranch}
-          initialVersionId={installModalState.initialVersionId}
-          initialVersion={installModalState.initialVersion}
-          onClose={() => setInstallModalState({ open: false })}
-        />
-      )}
+      {installModalState.open &&
+        (isModpack ? (
+          <ModpackVersionModal
+            project={modalProject}
+            onClose={() => setInstallModalState({ open: false })}
+          />
+        ) : (
+          <InstallModal
+            project={modalProject}
+            projectType={isInServerShell ? effectiveSection : isDualModAndPlugin ? undefined : projectType}
+            serverId={effectiveServerId || undefined}
+            branch={effectiveBranch}
+            initialVersionId={installModalState.initialVersionId}
+            initialVersion={installModalState.initialVersion}
+            onClose={() => setInstallModalState({ open: false })}
+          />
+        ))}
     </div>
   );
 }

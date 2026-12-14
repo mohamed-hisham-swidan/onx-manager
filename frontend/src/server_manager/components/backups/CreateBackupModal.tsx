@@ -48,6 +48,7 @@ export function CreateBackupModal({
       size="lg"
       closeOnEscape={!createBackup.isPending}
       closeOnBackdrop={!createBackup.isPending}
+      disableClose={createBackup.isPending}
     >
       {open && (
         <CreateBackupModalForm
@@ -109,7 +110,7 @@ function CreateBackupModalForm({
 
     const body: CreateBackupRequest = {
       server_id: effectiveServerId,
-      backup_type: backupType,
+      backup_type: tier === "tier_2" ? "full" : backupType,
       tier,
     };
     if (tier === "tier_2") {
@@ -131,7 +132,7 @@ function CreateBackupModalForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       {hasNoServers && (
-        <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/60 p-3 text-xs text-status-warning flex items-center gap-2">
+        <div role="status" className="notice-warning flex items-center gap-2">
           <Icon name="alert" size={14} className="shrink-0" />
           <span>No servers available. Create a server before starting a backup.</span>
         </div>
@@ -189,9 +190,9 @@ function CreateBackupModalForm({
             id="create-backup-scope"
             name="backup_type"
             aria-label="Backup scope"
-            value={backupType}
+            value={isTier2 ? "full" : backupType}
             onChange={(e) => setBackupType(e.target.value)}
-            disabled={createBackup.isPending}
+            disabled={createBackup.isPending || isTier2}
             className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-50"
           >
             {BACKUP_SCOPES.map((scope) => (
@@ -200,6 +201,11 @@ function CreateBackupModalForm({
               </option>
             ))}
           </select>
+          {isTier2 && (
+            <p className="mt-1 text-[11px] text-text-muted">
+              Encrypted Archives always capture the full server.
+            </p>
+          )}
         </div>
       </div>
 
@@ -226,7 +232,10 @@ function CreateBackupModalForm({
                   name="tier"
                   value={optionTier}
                   checked={selected}
-                  onChange={() => setTier(optionTier)}
+                  onChange={() => {
+                    setTier(optionTier);
+                    if (optionTier === "tier_2") setBackupType("full");
+                  }}
                   disabled={createBackup.isPending}
                   className="mt-0.5 text-accent-primary focus:ring-accent-primary"
                 />
@@ -304,7 +313,7 @@ function CreateBackupModalForm({
       )}
 
       {error && (
-        <p role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg/60 px-3 py-2 text-xs text-status-danger">
+        <p role="alert" className="notice-danger">
           {error}
         </p>
       )}

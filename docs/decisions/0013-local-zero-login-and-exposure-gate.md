@@ -10,13 +10,9 @@ A panel used only from the same machine should not require a password, but a lat
 
 ## Decision
 
-- Allow passwordless access only in the `local` profile on loopback. Require a loopback peer and Host header, and reject forwarding headers. Block external tunnels and non-loopback binding until credentials are configured (`403 PASSWORD_REQUIRED_FOR_EXPOSURE`).
-- Apply the same local identity check to HTTP and WebSocket connections. For a verified local identity, load the normal authorization context when available. If it cannot be loaded, derive the active local administrator context with all-server access from the verified claims. Without verified claims, reject the passwordless connection.
-
-## Consequences
-
-- Local clients can use live updates without weakening the external access boundary.
-- Operators must configure a password before exposing a passwordless local panel.
+- Preserve automatic Local Owner on loopback by default. Require strict Host, direct loopback peer and bind, and no proxy headers. Browser mutations require exact Origin and intent proof; native callers can present a host-private capability. Capability enforcement can be required on loopback. Credential and exposure changes invalidate affected Local sockets. Use the configured canonical panel origin for invites.
+- **Panel Exposure** and non-loopback panel access require a password. Authorized **Server Exposure** does not require a panel password; warn if `online-mode=false` or no whitelist is enabled. **Off** turns off the managed provider route, not Docker binds. Diagnostic reads observe without reconciling.
+- See [ADR-0022](0022-cookie-sessions-csrf-and-ws-tickets.md) for ticket admission and [ADR-0023](0023-https-ingress-private-api-and-async-operations.md) for the separate ingress layers.
 
 ## Related
 

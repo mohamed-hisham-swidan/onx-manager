@@ -9,16 +9,25 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
 from app.core import config as config_mod
 from app.core.authorization import (
-    compute_effective_global_permissions,
-    resolve_primary_role,
+    load_user_auth_context,
+    load_user_model_with_roles,
+)
+from app.core.browser_authority import (
+    has_any_proxy_headers,
+    parse_sole_host,
+    validate_local_ambient_request,
 )
 from app.core.config import AppSettings, ConfigFactory, get_panel_bind
 from app.core.exceptions import NotFoundError, PasswordRequiredForExposureError
+from app.core.local_capability import (
+    parse_local_capability_header,
+    verify_local_capability,
+)
 from app.modules.auth.domain.aggregate import AccessMode, Role, User
 from app.modules.auth.infrastructure.repository import (
     SQLSystemStateRepository,
@@ -82,38 +91,40 @@ def is_loopback_client_ip(host: str | None) -> bool:
 
 
 def has_proxy_forwarding_headers(headers: Mapping[str, str]) -> bool:
-    """Return True if any reverse-proxy forwarding header is present."""
-    return any(key.lower() in PROXY_FORWARD_HEADERS for key in headers)
+    """Return True if any X-Forwarded-* or known reverse-proxy header is present."""
+    return has_any_proxy_headers(headers)
 
 
-def is_loopback_host_header(headers: Mapping[str, str]) -> bool:
-    """Return True when the HTTP Host header targets loopback (blocks DNS rebinding)."""
-    host_val = next((v for k, v in headers.items() if k.lower() == "host"), None)
-    if not host_val or not host_val.strip():
-        return True
-    cleaned = host_val.strip()
-    if cleaned.startswith("["):
-        end_bracket = cleaned.find("]")
-        if end_bracket == -1:
+def is_loopback_host_header(
+    headers: Mapping[str, str],
+    *,
+    expected_port: int | None = None,
+) -> bool:
+    """Return True only when a sole, valid HTTP Host header targets loopback (and expected port)."""
+    parsed = parse_sole_host(headers)
+    if parsed is None:
+        return False
+    parsed_host, parsed_port = parsed
+    if not is_loopback_bind_host(parsed_host):
+        return False
+    if expected_port is not None:
+        effective_port = parsed_port if parsed_port is not None else 80
+        if effective_port != expected_port:
             return False
-        parsed_host = cleaned[1:end_bracket]
-        remainder = cleaned[end_bracket + 1 :]
-        if remainder and not remainder.startswith(":"):
-            return False
-    elif ":" in cleaned:
-        host_part, port_part = cleaned.rsplit(":", 1)
-        parsed_host = host_part if port_part.isdigit() else cleaned
-    else:
-        parsed_host = cleaned
-    return is_loopback_bind_host(parsed_host)
+    return True
 
 
-def is_strict_loopback_request(client_host: str | None, headers: Mapping[str, str]) -> bool:
+def is_strict_loopback_request(
+    client_host: str | None,
+    headers: Mapping[str, str],
+    *,
+    expected_port: int | None = None,
+) -> bool:
     """Fail-closed check: client socket must be loopback, no proxy headers, loopback Host."""
     return (
         is_loopback_client_ip(client_host)
         and not has_proxy_forwarding_headers(headers)
-        and is_loopback_host_header(headers)
+        and is_loopback_host_header(headers, expected_port=expected_port)
     )
 
 
@@ -130,7 +141,7 @@ def is_local_profile_and_loopback_bound(settings: AppSettings | None = None) -> 
 
 
 def default_bootstrap_access_mode(settings: AppSettings | None = None) -> AccessMode:
-    """Default to GLOBAL (invite-only) on explicit VPS profile or non-loopback binds, LOCAL otherwise."""
+    """Default to invite-only GLOBAL on VPS/non-loopback, LOCAL otherwise."""
     explicit_profile = (
         os.environ.get("ONX_DEPLOYMENT_PROFILE")
         or os.environ.get("MCS_DEPLOYMENT_PROFILE")
@@ -227,15 +238,43 @@ async def resolve_local_auto_auth(
     headers: Mapping[str, str],
     session: AsyncSession,
     settings: AppSettings | None = None,
+    *,
+    connection: HTTPConnection | None = None,
+    method: str | None = None,
+    scheme: str | None = None,
 ) -> dict[str, Any] | None:
     """Resolve `local-admin` security context for strictly loopback local-mode requests.
 
     Fail-closed: returns None unless all local-mode, loopback-bind, strict-loopback-client,
-    and passwordless-state conditions hold.
+    sole Host/port, HTTP intent, Origin/Fetch-Metadata, exposure, and passwordless-state
+    conditions hold.
     """
     if not is_local_profile_and_loopback_bound(settings):
         return None
-    if not is_strict_loopback_request(client_host, headers):
+
+    header_source: HTTPConnection | Mapping[str, str] = (
+        connection if connection is not None else headers
+    )
+    cap_status, cap_token = parse_local_capability_header(header_source)
+    if cap_status == "invalid":
+        return None
+
+    local_capability_verified = False
+    if cap_status == "present":
+        if cap_token is None or not verify_local_capability(cap_token):
+            return None
+        local_capability_verified = True
+
+    authority = validate_local_ambient_request(
+        connection=connection,
+        settings=settings,
+        client_host=client_host,
+        headers=headers,
+        method=method,
+        scheme=scheme,
+        native_capability=local_capability_verified,
+    )
+    if authority is None:
         return None
 
     sys_repo = SQLSystemStateRepository(session)
@@ -248,6 +287,8 @@ async def resolve_local_auto_auth(
         else str(state.access_mode)
     )
     if state.initialized and access_mode_val != AccessMode.LOCAL.value:
+        return None
+    if state.require_local_capability and not local_capability_verified:
         return None
 
     try:
@@ -262,8 +303,12 @@ async def resolve_local_auto_auth(
             and str(panel_row.method).lower() != "none"
         ):
             return None
-    except OperationalError:
-        pass
+    except Exception:
+        logger.warning(
+            "Panel exposure lookup failed during local auto-auth; failing closed",
+            exc_info=True,
+        )
+        return None
 
     if not state.initialized:
         provisioned = await ensure_local_admin_provisioned(session, settings)
@@ -279,6 +324,8 @@ async def resolve_local_auto_auth(
         )
         if access_mode_after != AccessMode.LOCAL.value:
             return None
+        if state.require_local_capability and not local_capability_verified:
+            return None
 
     user_repo = SQLUserRepository(session)
     user: User | None = None
@@ -290,27 +337,19 @@ async def resolve_local_auto_auth(
     if user is None or not user.is_active:
         return None
 
-    roles = [r.name for r in user.roles]
-    # Local zero-login is a synthetic principal, so derive permissions from the
-    # canonical role names exactly like DB-backed contexts do. Alembic seeds
-    # canonical roles with JSON-encoded permission text, which the domain Role
-    # parser does not decode; trusting the raw text here would omit `admin:full`
-    # (and every permission it grants, e.g. `plugin:manage`) for a freshly
-    # provisioned local owner even though password/JWT contexts canonicalize
-    # the same role names correctly.
-    primary_role = resolve_primary_role(roles)
-    permissions = compute_effective_global_permissions(primary_role)
-    if "admin:full" in permissions and "plugin:manage" not in permissions:
-        # `admin:full` already authorizes the marketplace gate, but surface the
-        # action explicitly for consumers that read the permission list directly.
-        permissions = sorted({*permissions, "plugin:manage"})
-    return {
-        "user_id": str(user.user_id),
-        "roles": roles,
-        "permissions": permissions,
-        "scope": ",".join(permissions),
-        "auth_mode": "local_zero_login",
-    }
+    user_model = await load_user_model_with_roles(session, str(user.user_id))
+    if user_model is None or not user_model.is_active:
+        return None
+
+    ctx = await load_user_auth_context(session, user_model)
+    if "admin:full" in ctx.get("permissions", []) and "plugin:manage" not in ctx["permissions"]:
+        ctx["permissions"] = sorted({*ctx["permissions"], "plugin:manage"})
+        ctx["scope"] = ",".join(ctx["permissions"])
+    ctx["auth_mode"] = "local_zero_login"
+    ctx["auth_type"] = "local_zero_login"
+    ctx["local_capability_verified"] = local_capability_verified
+    ctx["local_authority_epoch"] = int(state.local_authority_epoch)
+    return ctx
 
 
 async def require_password_configured_for_exposure(

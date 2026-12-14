@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback, useDeferredValue, type ReactNode } from "react";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -12,7 +13,13 @@ import {
 import { ConnectionState } from "@/websocket/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useClipboard } from "@/hooks/useClipboard";
+import { toast } from "@/stores/toastStore";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
+import {
+  DEFAULT_CONSOLE_SCOPE_STATE,
+  buildConsoleScopeKey,
+  useConsoleUiStore,
+} from "@/stores/consoleUiStore";
 import { Icon } from "@/components/ui/Icon";
 import { CrashReportViewerModal } from "./CrashReportViewerModal";
 import {
@@ -21,10 +28,8 @@ import {
   getLevelTextClass,
   mergeDeduplicatedLines,
   parseConsoleLine,
-  sliceLinesAfterWatermark,
   stripAnsiAndMcFormatting,
   tokenizeConsoleLine,
-  type ConsoleLevelFilter,
 } from "./console/consoleLogParser";
 import { ConsoleToolbar } from "./console/ConsoleToolbar";
 import { ConsoleCommandBar } from "./console/ConsoleCommandBar";
@@ -33,7 +38,6 @@ function useApi() {
   return createAuthenticatedApi();
 }
 
-const MAX_COMMAND_HISTORY = 50;
 const RECENT_CRASH_WINDOW_MS = 10 * 60 * 1000;
 
 interface ServerConsoleProps {
@@ -41,6 +45,7 @@ interface ServerConsoleProps {
   serverName?: string;
   branch?: string;
   serverStatus?: string;
+  unprovisioned?: boolean;
   tps?: number | null;
   players?: number;
   maxPlayers?: number;
@@ -49,6 +54,8 @@ interface ServerConsoleProps {
   port?: number | null;
   compactHeader?: boolean;
   canConsole?: boolean;
+  readOnly?: boolean;
+  readOnlyBadge?: string;
   uptimeSeconds?: number | null;
   updatedAt?: string | null;
 }
@@ -113,6 +120,7 @@ export function ServerConsole({
   serverName,
   branch,
   serverStatus,
+  unprovisioned = false,
   tps,
   players,
   maxPlayers,
@@ -121,23 +129,42 @@ export function ServerConsole({
   port,
   compactHeader = false,
   canConsole = true,
+  readOnly = false,
+  readOnlyBadge,
   uptimeSeconds,
   updatedAt,
 }: ServerConsoleProps) {
   const isBranchMode = Boolean(branch && branch !== "main");
-  const displayAddress = host ? (port ? `${host}:${port}` : host) : null;
+  const displayAddress = !compactHeader && host ? (port ? `${host}:${port}` : host) : null;
   const api = useApi();
   const queryClient = useQueryClient();
   const { copy } = useClipboard();
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const [streamedLines, setStreamedLines] = useState<string[]>([]);
-  const [clearedWatermark, setClearedWatermark] = useState<string[] | null>(null);
-  const [sentCommands, setSentCommands] = useState<string[]>([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [levelFilter, setLevelFilter] = useState<ConsoleLevelFilter>("all");
-  const [showIsoTimestamps, setShowIsoTimestamps] = useState(false);
-  const [followLog, setFollowLog] = useState(true);
+  const consoleScopeKey = buildConsoleScopeKey(serverId, branch);
+  const activeScopeRef = useActiveScopeRef(consoleScopeKey);
+  const scopeState = useConsoleUiStore(
+    (s) => s.scopes[consoleScopeKey] ?? DEFAULT_CONSOLE_SCOPE_STATE,
+  );
+  const {
+    clearedCount,
+    searchQuery,
+    levelFilter,
+    commandHistory,
+    followLog,
+    showIsoTimestamps,
+    streamedLines,
+  } = scopeState;
+  const setClearedCount = useConsoleUiStore((s) => s.setClearedCount);
+  const setSearchQueryStore = useConsoleUiStore((s) => s.setSearchQuery);
+  const setLevelFilterStore = useConsoleUiStore((s) => s.setLevelFilter);
+  const pushCommandHistory = useConsoleUiStore((s) => s.pushCommandHistory);
+  const setFollowLogStore = useConsoleUiStore((s) => s.setFollowLog);
+  const toggleFollowLogStore = useConsoleUiStore((s) => s.toggleFollowLog);
+  const toggleIsoTimestampsStore = useConsoleUiStore((s) => s.toggleIsoTimestamps);
+  const appendStreamedLines = useConsoleUiStore((s) => s.appendStreamedLines);
+  const mergeStreamedLines = useConsoleUiStore((s) => s.mergeStreamedLines);
+  const resetForBoot = useConsoleUiStore((s) => s.resetForBoot);
   const [isCrashModalOpen, setIsCrashModalOpen] = useState(false);
 
   const isWsConnected = useWSStore((s) => s.connected);
@@ -185,25 +212,18 @@ export function ServerConsole({
     hasActiveHealthGateUpgrade;
   const isRunning = serverStatus === "running" || isBooting;
 
-  const consoleScopeKey = `${serverId}:${branch ?? "main"}`;
-  const [prevScopeKey, setPrevScopeKey] = useState(consoleScopeKey);
-  if (prevScopeKey !== consoleScopeKey) {
-    setPrevScopeKey(consoleScopeKey);
-    setStreamedLines([]);
-    setClearedWatermark(null);
-    setSearchQuery("");
-    setLevelFilter("all");
-    setFollowLog(true);
-  }
-
   // Fetch initial console history (with offline fallback on disk).
   // Keep a short 1.5s safety poll while booting with 0 visible lines so early
   // boot stdout across a container swap is never stranded blank.
   const { data: history, refetch: refetchHistory } = useQuery({
     queryKey: queryKeys.console.history(serverId, branch),
     queryFn: async () => {
+      if (unprovisioned) return { lines: [] as string[] };
       try {
-        return await api.getServerConsole(serverId, 200, branch);
+        const tail = await api.getServerConsole(serverId, 200, branch);
+        const previous = queryClient.getQueryData<{ lines: string[] }>(queryKeys.console.history(serverId, branch));
+        if (!previous?.lines.length || (!clearedCount && previous.lines.length <= 200)) return tail;
+        return { ...tail, lines: mergeDeduplicatedLines(previous.lines, tail.lines, previous.lines.length + tail.lines.length) };
       } catch (err) {
         if (isBranchMode && isBooting) {
           return { lines: [] as string[] };
@@ -214,10 +234,7 @@ export function ServerConsole({
     refetchInterval: (query) => {
       const historyCount = query.state.data?.lines?.length ?? 0;
       const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
-      if (isBranchMode) {
-        if (!isRunning) return false;
-        return isBooting && !hasVisibleLines ? 1500 : 3000;
-      }
+      if (isBranchMode) return isRunning ? 2500 : false;
       if (!isRunning) {
         return false;
       }
@@ -231,20 +248,14 @@ export function ServerConsole({
     },
   });
 
-  // Merge newly fetched HTTP tail lines without wiping existing live/command lines
-  // and without resurrecting lines already cleared by the user.
+  // Merge newly fetched HTTP tail lines without wiping existing live/command lines.
   const syncMissedTail = useCallback(async () => {
     const result = await refetchHistory();
     const fetched = result.data?.lines;
     if (fetched && fetched.length > 0) {
-      const linesToMerge = clearedWatermark
-        ? sliceLinesAfterWatermark(clearedWatermark, fetched)
-        : fetched;
-      if (linesToMerge.length > 0) {
-        setStreamedLines((prev) => mergeDeduplicatedLines(prev, linesToMerge, MAX_CONSOLE_LINES));
-      }
+      mergeStreamedLines(consoleScopeKey, fetched);
     }
-  }, [refetchHistory, clearedWatermark]);
+  }, [refetchHistory, consoleScopeKey, mergeStreamedLines]);
 
   // Reconnect re-tail: backfill missed lines on WS reconnect without wiping buffer
   const prevConnectionStateRef = useRef(connectionState);
@@ -286,19 +297,20 @@ export function ServerConsole({
   }, [hasActiveHealthGateUpgrade, queryClient, serverId, refetchHistory]);
 
   // Clear stale crash/offline console lines immediately when server transitions into starting
-  const prevServerStatusRef = useRef(serverStatus);
+  const sessionRequest = useRef(0);
+  const prevServerStatusRef = useRef({ scopeKey: consoleScopeKey, status: serverStatus });
   useEffect(() => {
-    const prev = prevServerStatusRef.current;
-    prevServerStatusRef.current = serverStatus;
+    const { scopeKey, status: prev } = prevServerStatusRef.current;
+    prevServerStatusRef.current = { scopeKey: consoleScopeKey, status: serverStatus };
+    if (scopeKey !== consoleScopeKey) return;
     const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
     if (wasInactive && serverStatus === "starting") {
-      setStreamedLines([]);
-      setClearedWatermark(null);
-      setFollowLog(true);
+      sessionRequest.current++;
+      resetForBoot(consoleScopeKey);
       queryClient.setQueryData(queryKeys.console.history(serverId, branch), { lines: [] });
       void refetchHistory();
     }
-  }, [serverStatus, serverId, branch, queryClient, refetchHistory]);
+  }, [serverStatus, serverId, branch, consoleScopeKey, resetForBoot, queryClient, refetchHistory]);
 
   // Tab visibility re-tail: merge missed tail lines without clearing existing live lines
   useEffect(() => {
@@ -321,17 +333,20 @@ export function ServerConsole({
   });
 
   // Subscribe to WebSocket console stream (main runtime only)
-  const handleIncomingLines = useCallback((lines: string[]) => {
-    if (!lines.length) return;
-    // De-duplicate overlap with already-buffered lines (reconnect / backfill replays).
-    setStreamedLines((prev) => mergeDeduplicatedLines(prev, lines, MAX_CONSOLE_LINES));
-  }, []);
+  const handleIncomingLines = useCallback(
+    (lines: string[]) => {
+      if (!lines.length) return;
+      // De-duplicate overlap with already-buffered lines (reconnect / backfill replays).
+      mergeStreamedLines(consoleScopeKey, lines);
+    },
+    [consoleScopeKey, mergeStreamedLines],
+  );
 
   useConsoleStream(isBranchMode ? null : serverId, handleIncomingLines);
 
-  const { data: metrics } = useServerMetrics(isBranchMode ? "" : serverId);
+  const { data: metrics } = useServerMetrics(compactHeader || isBranchMode ? "" : serverId);
   const latestMetric =
-    !isBranchMode && metrics?.length
+    !compactHeader && !isBranchMode && metrics?.length
       ? metrics.reduce((latest, m) => (m.timestamp > latest.timestamp ? m : latest))
       : undefined;
 
@@ -342,45 +357,52 @@ export function ServerConsole({
   const livePlayers = !isBranchMode && isRunning && rawPlayers != null ? rawPlayers : null;
 
   const sendCommand = useMutation({
-    mutationFn: (command: string) =>
+    mutationKey: ["command", consoleScopeKey],
+    mutationFn: ({ command, serverId, branch }: { command: string; serverId: string; branch?: string; scopeKey: string }) =>
       branch
         ? api.sendServerCommand(serverId, { command }, branch)
         : api.sendServerCommand(serverId, { command }),
-    onSuccess: (data, command) => {
+    onSuccess: (data, { command, scopeKey }) => {
+      if (activeScopeRef.current !== scopeKey) return;
       const rawOutput = typeof data?.output === "string" ? data.output : "";
       const responseLines = rawOutput
         .replace(/\r\n/g, "\n")
         .split("\n")
         .map((line) => stripAnsiAndMcFormatting(line).trimEnd())
         .filter((line) => line.length > 0);
-      setStreamedLines((prev) =>
-        [...prev, `> ${command}`, ...responseLines].slice(-MAX_CONSOLE_LINES),
-      );
+      appendStreamedLines(consoleScopeKey, [`> ${command}`, ...responseLines]);
       if (followLog && containerRef.current) {
         containerRef.current.scrollTop = containerRef.current.scrollHeight;
       }
     },
-    onError: (err, command) => {
+    onError: (err, { command, scopeKey }) => {
+      if (activeScopeRef.current !== scopeKey) return;
       const msg = err instanceof Error ? err.message : "Failed to execute command";
-      setStreamedLines((prev) =>
-        [...prev, `> ${command}`, `[ERROR] ${msg}`].slice(-MAX_CONSOLE_LINES),
-      );
+      appendStreamedLines(consoleScopeKey, [`> ${command}`, `[ERROR] ${msg}`]);
       if (followLog && containerRef.current) {
         containerRef.current.scrollTop = containerRef.current.scrollHeight;
       }
     },
   });
 
-  // Unified chronological ring buffer capped at MAX_CONSOLE_LINES
-  const rawLines = useMemo(() => {
+  const allLines = useMemo(() => {
+    if (unprovisioned) return [];
     const historyLines = history?.lines ?? [];
-    const base = clearedWatermark
-      ? sliceLinesAfterWatermark(clearedWatermark, historyLines)
-      : historyLines;
-    if (base.length === 0) return streamedLines.slice(-MAX_CONSOLE_LINES);
-    if (streamedLines.length === 0) return base.slice(-MAX_CONSOLE_LINES);
-    return mergeDeduplicatedLines(base, streamedLines, MAX_CONSOLE_LINES);
-  }, [clearedWatermark, history?.lines, streamedLines]);
+    return mergeDeduplicatedLines(historyLines, streamedLines, Math.max(MAX_CONSOLE_LINES, historyLines.length + streamedLines.length));
+  }, [history?.lines, streamedLines, unprovisioned]);
+
+  // Clamp clearedCount safely if a new boot / smaller history replaces allLines
+  const effectiveClearedCount = clearedCount > allLines.length ? 0 : clearedCount;
+  useEffect(() => {
+    if (history !== undefined && clearedCount > allLines.length) {
+      setClearedCount(consoleScopeKey, 0);
+    }
+  }, [history, clearedCount, allLines.length, consoleScopeKey, setClearedCount]);
+
+  const rawLines = useMemo(
+    () => (effectiveClearedCount > 0 ? allLines.slice(effectiveClearedCount) : allLines),
+    [allLines, effectiveClearedCount],
+  );
 
   const parsedLines = useMemo(
     () => rawLines.map((raw, idx) => parseConsoleLine(raw, idx)),
@@ -401,18 +423,26 @@ export function ServerConsole({
 
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
+  const filterLinesForQuery = useCallback(
+    (queryText: string) => {
+      const query = queryText.trim().toLowerCase();
+      return parsedLines.filter((entry) => {
+        if (levelFilter !== "all" && entry.level !== levelFilter) {
+          return false;
+        }
+        if (!query) return true;
+        const text = showIsoTimestamps ? entry.clean : entry.display;
+        return text.toLowerCase().includes(query);
+      });
+    },
+    [parsedLines, levelFilter, showIsoTimestamps],
+  );
+
   // Apply level filter and search filter
-  const filteredLines = useMemo(() => {
-    const query = deferredSearchQuery.trim().toLowerCase();
-    return parsedLines.filter((entry) => {
-      if (levelFilter !== "all" && entry.level !== levelFilter) {
-        return false;
-      }
-      if (!query) return true;
-      const text = showIsoTimestamps ? entry.clean : entry.display;
-      return text.toLowerCase().includes(query);
-    });
-  }, [parsedLines, levelFilter, deferredSearchQuery, showIsoTimestamps]);
+  const filteredLines = useMemo(
+    () => filterLinesForQuery(deferredSearchQuery),
+    [filterLinesForQuery, deferredSearchQuery],
+  );
 
   // Auto-scroll when followLog is enabled
   useEffect(() => {
@@ -422,43 +452,103 @@ export function ServerConsole({
     container.scrollTop = container.scrollHeight;
   }, [filteredLines, followLog]);
 
+  // A width change (e.g. toggling Vitals) can rewrap the same lines.
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!followLog || !viewport || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [followLog]);
+
+  // Firefox can forward wheel input to the page when a gesture starts at a log boundary.
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!viewport) return;
+    const keepWheelInLogs = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || !event.deltaY) return;
+      const limit = viewport.scrollHeight - viewport.clientHeight;
+      if (limit <= 0) return;
+      if (event.deltaY > 0 ? viewport.scrollTop >= limit - 1 : viewport.scrollTop <= 0) {
+        event.preventDefault();
+      }
+    };
+    viewport.addEventListener("wheel", keepWheelInLogs, { passive: false });
+    return () => viewport.removeEventListener("wheel", keepWheelInLogs);
+  }, []);
+
   const handleScroll = () => {
     const el = containerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 40 && followLog) {
-      setFollowLog(false);
+      setFollowLogStore(consoleScopeKey, false);
     } else if (distanceFromBottom <= 8 && !followLog) {
-      setFollowLog(true);
+      setFollowLogStore(consoleScopeKey, true);
     }
   };
 
   const handleJumpToLatest = () => {
-    setFollowLog(true);
+    setFollowLogStore(consoleScopeKey, true);
     if (containerRef.current) {
       containerRef.current.scrollTop = containerRef.current.scrollHeight;
     }
   };
 
   const handleSendCommand = (cmd: string) => {
-    setSentCommands((prev) => [...prev, cmd].slice(-MAX_COMMAND_HISTORY));
-    sendCommand.mutate(cmd);
+    if (readOnly) return;
+    pushCommandHistory(consoleScopeKey, cmd);
+    sendCommand.mutate({ command: cmd, serverId, branch, scopeKey: consoleScopeKey });
   };
 
   const handleClear = () => {
-    setClearedWatermark(rawLines.slice(-MAX_CONSOLE_LINES));
-    setStreamedLines([]);
+    sessionRequest.current++;
+    setClearedCount(consoleScopeKey, allLines.length);
+  };
+
+  const handleShowAllLogs = async () => {
+    setClearedCount(consoleScopeKey, 0);
+    setSearchQueryStore(consoleScopeKey, "");
+    setLevelFilterStore(consoleScopeKey, "all");
+    const key = queryKeys.console.history(serverId, branch);
+    const request = ++sessionRequest.current;
+    const before = queryClient.getQueryData(key);
+    try {
+      const session = await api.getServerConsole(serverId, 10000, branch, true);
+      if (!session.lines.length || request !== sessionRequest.current) return;
+      const current = queryClient.getQueryData<{ lines: string[] }>(key);
+      // Polling may have advanced the tail during a long session download.
+      const tail = current && current !== before ? current.lines.slice(-200) : [];
+      queryClient.setQueryData(key, {
+        ...session,
+        lines: mergeDeduplicatedLines(session.lines, tail, session.lines.length + tail.length),
+      });
+    } catch {
+      toast("error", "Could not refresh logs", "Showing the history already received.");
+    }
   };
 
   const handleCopyLogs = () => {
-    const content = filteredLines
+    const liveFiltered = filterLinesForQuery(searchQuery);
+    if (liveFiltered.length === 0) return;
+    const content = liveFiltered
       .map((line) => (showIsoTimestamps ? line.clean : line.display))
       .join("\n");
-    void copy(content, "Console logs copied to clipboard");
+    const isFiltered = Boolean(searchQuery.trim() || levelFilter !== "all");
+    const count = liveFiltered.length;
+    const unit = count === 1 ? "line" : "lines";
+    const toastMessage = isFiltered
+      ? `Copied ${count} filtered log ${unit}`
+      : `Copied ${count} log ${unit}`;
+    void copy(content, toastMessage);
   };
 
   const handleDownloadLogs = () => {
-    const content = filteredLines
+    const liveFiltered = filterLinesForQuery(searchQuery);
+    if (liveFiltered.length === 0) return;
+    const content = liveFiltered
       .map((line) => (showIsoTimestamps ? line.clean : line.display))
       .join("\n");
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -482,43 +572,24 @@ export function ServerConsole({
   return (
     <div
       data-testid="server-console-container"
-      className="flex flex-col min-h-0 h-[460px] lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]"
+      className="flex flex-col min-w-0 min-h-[220px] h-[var(--console-height,clamp(360px,calc(100dvh-22rem),600px))]"
     >
-      {/* Smart Crash Detected Alert Banner (loud only when crashed or recent crash) */}
       {showLoudCrashBanner && latestCrash && (
-        <div
-          data-testid="crash-alert-banner"
-          className="mb-3 p-3 rounded-xl bg-status-danger-bg border border-status-danger-border text-status-danger flex items-center justify-between gap-3 shadow-xs animate-fade-in"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="p-1.5 rounded-lg bg-status-danger-bg text-status-danger border border-status-danger-border shrink-0">
-              <Icon name="alert" size={16} />
-            </div>
-            <div className="min-w-0 text-xs">
-              <div className="font-semibold text-text-primary flex items-center gap-2 flex-wrap">
-                <span>Crash Detected:</span>
-                <span className="font-mono text-[11px] bg-status-danger-bg px-1.5 py-0.5 rounded border border-status-danger-border">
-                  {latestCrash.failure_code}
-                </span>
-                {latestCrash.blamed_mod && (
-                  <span
-                    data-testid="crash-banner-blamed-mod"
-                    className="font-mono text-[11px] bg-status-warning-bg text-status-warning px-1.5 py-0.5 rounded border border-status-warning-border font-bold"
-                  >
-                    Blamed: {latestCrash.blamed_mod}
-                  </span>
-                )}
-              </div>
-              <p className="text-text-secondary text-[11px] truncate mt-0.5">
-                {latestCrash.filename} • {latestCrash.suggested_remediation}
-              </p>
-            </div>
+        <div data-testid="crash-alert-banner" role="alert" className="notice-danger mb-3 flex flex-wrap items-center gap-2">
+          <Icon name="alert" size={15} />
+          <div className="min-w-0 flex-1">
+            <strong className="text-text-primary">Crash Detected:</strong>{" "}
+            {latestCrash.failure_code.replaceAll("_", " ").toLowerCase()}
+            {latestCrash.blamed_mod && (
+              <span data-testid="crash-banner-blamed-mod"> · Possible cause: {latestCrash.blamed_mod}</span>
+            )}
+            {latestCrash.suggested_remediation && <span> — {latestCrash.suggested_remediation}</span>}
           </div>
           <button
             type="button"
             data-testid="crash-banner-view-btn"
             onClick={() => setIsCrashModalOpen(true)}
-            className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-accent-contrast-text text-xs font-semibold shrink-0 transition-opacity shadow-xs cursor-pointer"
+            className="rounded-md border border-border-default px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-hover cursor-pointer"
           >
             View Crash Report
           </button>
@@ -533,6 +604,7 @@ export function ServerConsole({
           isBooting={isBooting}
           isBranchMode={isBranchMode}
           branch={branch}
+          readOnlyBadge={readOnlyBadge}
           compactHeader={compactHeader}
           port={port}
           provider={provider}
@@ -545,27 +617,26 @@ export function ServerConsole({
           crashReportCount={crashReports?.length ?? 0}
           onOpenCrashReports={() => setIsCrashModalOpen(true)}
           searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
+          onSearchChange={(q) => setSearchQueryStore(consoleScopeKey, q)}
           matchCount={filteredLines.length}
           levelFilter={levelFilter}
-          onLevelFilterChange={setLevelFilter}
+          onLevelFilterChange={(level) => setLevelFilterStore(consoleScopeKey, level)}
           levelCounts={levelCounts}
           showIsoTimestamps={showIsoTimestamps}
-          onToggleIsoTimestamps={() => setShowIsoTimestamps((prev) => !prev)}
+          onToggleIsoTimestamps={() => toggleIsoTimestampsStore(consoleScopeKey)}
           followLog={followLog}
           onToggleFollowLog={() => {
-            setFollowLog((prev) => {
-              const next = !prev;
-              if (next && containerRef.current) {
-                containerRef.current.scrollTop = containerRef.current.scrollHeight;
-              }
-              return next;
-            });
+            const next = !followLog;
+            toggleFollowLogStore(consoleScopeKey);
+            if (next && containerRef.current) {
+              containerRef.current.scrollTop = containerRef.current.scrollHeight;
+            }
           }}
           hasLines={parsedLines.length > 0}
           onCopyLogs={handleCopyLogs}
           onDownloadLogs={handleDownloadLogs}
           onClearLogs={handleClear}
+          onShowAllLogs={handleShowAllLogs}
         />
 
         {/* Responsive Viewport with Floating Jump-to-Latest Pill */}
@@ -574,15 +645,19 @@ export function ServerConsole({
             ref={containerRef}
             onScroll={handleScroll}
             data-testid="console-output-viewport"
-            className="flex-1 min-h-0 overflow-y-auto p-3 space-y-0.5 select-text leading-relaxed"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 space-y-0.5 select-text leading-relaxed"
           >
-            {filteredLines.length === 0 ? (
+            {unprovisioned ? (
+              <p className="text-terminal-muted font-sans">Ready to start. Choose a data template or start with a fresh world.</p>
+            ) : filteredLines.length === 0 ? (
               <p className="text-terminal-muted font-sans">
                 {searchQuery || levelFilter !== "all"
                   ? "No logs matching your active filter."
                   : isBooting
                     ? "Container is starting — attaching to live console output..."
-                    : "No console output yet."}
+                    : isBranchMode && serverStatus === "stopped"
+                      ? "Container stopped. Start to resume this world."
+                      : "No console output yet."}
               </p>
             ) : (
               filteredLines.map((entry) => {
@@ -594,7 +669,7 @@ export function ServerConsole({
                     key={entry.id}
                     data-log-level={entry.level}
                     title={entry.isoTimestamp ? `Timestamp: ${entry.isoTimestamp}` : undefined}
-                    className="whitespace-pre-wrap break-all text-terminal-text"
+                    className="whitespace-pre-wrap break-words text-terminal-text"
                   >
                     {tokens.isoPrefix && (
                       <span data-log-token="iso" className="text-terminal-timestamp">
@@ -660,7 +735,8 @@ export function ServerConsole({
         isSending={sendCommand.isPending}
         isRunning={isRunning}
         canConsole={canConsole}
-        commandHistory={sentCommands}
+        readOnly={readOnly}
+        commandHistory={commandHistory}
       />
 
       {/* Crash Report Modal */}

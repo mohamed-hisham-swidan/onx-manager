@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import build_backup_encryption, build_storage_backend, get_optional_event_bus
 from app.core.config import ConfigFactory
@@ -12,10 +16,12 @@ from app.core.persistence.unit_of_work import UnitOfWork
 from app.core.saga import SagaOrchestrator
 from app.modules.backup.domain.aggregate import (
     BackupJob,
+    BackupStatus,
     BackupTier,
     BackupType,
     parse_backup_tier,
 )
+from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.backup.infrastructure.repository import SQLBackupRepository
 from app.modules.backup.infrastructure.tier1_snapshot import create_tier1_snapshot
 from app.modules.backup.infrastructure.tier2_archive import create_tier2_archive
@@ -31,6 +37,7 @@ from app.services.backup_orchestrator import (
     clear_cancelled_backup,
     is_backup_cancelled,
 )
+from app.tasks.queue import TaskModel
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +49,8 @@ async def run_backup_task(params: dict[str, Any]) -> dict[str, Any]:
     use_two_tier = bool(params.get("two_tier", False)) or tier == BackupTier.TIER_2
     event_bus = get_optional_event_bus()
 
-    if "backup_id" not in params and params.get("scheduled"):
-        backup_id = BackupJobId()
+    backup_id = BackupJobId(params["backup_id"])
+    if params.get("scheduled"):
         async with UnitOfWork(event_bus=event_bus) as uow:
             repo = SQLBackupRepository(uow.session)
             if tier == BackupTier.TIER_2:
@@ -62,15 +69,12 @@ async def run_backup_task(params: dict[str, Any]) -> dict[str, Any]:
             for event in job.collect_events():
                 uow.add_event(event)
             await uow.commit()
-    else:
-        backup_id = BackupJobId(params["backup_id"])
-
-    settings = ConfigFactory.global_settings()
-    storage = build_storage_backend(settings)
-    encryption = build_backup_encryption(settings.backup_encryption_key_path)
-    saga = BackupSaga(SagaOrchestrator(), event_bus=event_bus)
-
     try:
+        settings = ConfigFactory.global_settings()
+        storage = build_storage_backend(settings)
+        encryption = build_backup_encryption(settings.backup_encryption_key_path)
+        saga = BackupSaga(SagaOrchestrator(), event_bus=event_bus)
+
         try:
             adoption = await ensure_simple_baseline_lockfile(str(server_id))
             logger.info(
@@ -212,3 +216,29 @@ async def run_backup_task(params: dict[str, Any]) -> dict[str, Any]:
 
     logger.info("Backup task completed: %s for server %s", backup_id, server_id)
     return {"backup_id": str(backup_id), "server_id": str(server_id)}
+
+
+async def reconcile_interrupted_backup(
+    session: AsyncSession, task: TaskModel,
+) -> dict[str, Any] | None:
+    """Recover a committed result, never re-run an interrupted world capture."""
+    try:
+        backup_id = json.loads(task.params_json).get("backup_id")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(backup_id, str) or not task.server_id:
+        return None
+    job = await session.get(BackupJobModel, backup_id)
+    if job is None or job.server_id != task.server_id or job.tier != task.backup_tier:
+        return None
+    if job.status == BackupStatus.COMPLETED.value and job.completed_at and job.storage_path:
+        return {
+            "backup_id": backup_id,
+            "server_id": task.server_id,
+            "completed_at": job.completed_at.isoformat(),
+        }
+    if job.status in (BackupStatus.PENDING.value, BackupStatus.IN_PROGRESS.value):
+        job.status = BackupStatus.FAILED.value
+        job.error_message = "Capture interrupted; review the task and artifact before retrying"
+        job.completed_at = datetime.now(UTC)
+    return None

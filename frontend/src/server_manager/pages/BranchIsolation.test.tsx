@@ -1,5 +1,7 @@
+import { useState, type ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { queryKeys } from "@/services/queryClient";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,6 +19,7 @@ const mockApi = vi.hoisted(() => ({
   getSetupStatus: vi.fn(),
   getServer: vi.fn(),
   getServerBranches: vi.fn(),
+  getLiveChanges: vi.fn(),
   getBranchRuntime: vi.fn(),
   startBranchRun: vi.fn(),
   stopBranchRun: vi.fn(),
@@ -155,6 +158,23 @@ const branches: ServerBranch[] = [
   },
 ];
 
+function TemplateProvider({ branch, children }: { branch: string; children: ReactNode }) {
+  const [selectedDataTemplateId, setSelectedDataTemplateId] = useState("");
+  const scope = JSON.stringify(branch);
+  const [prevScope, setPrevScope] = useState(scope);
+  if (prevScope !== scope) {
+    setPrevScope(scope);
+    setSelectedDataTemplateId("");
+  }
+  return (
+    <ServerBranchContext.Provider
+      value={{ branch, setBranch: vi.fn(), selectedDataTemplateId, setSelectedDataTemplateId, gitBacked: true }}
+    >
+      {children}
+    </ServerBranchContext.Provider>
+  );
+}
+
 function makeQC() {
   return new QueryClient({
     defaultOptions: {
@@ -171,6 +191,7 @@ describe("Multi-Tab Branch Isolation", () => {
     mockApi.getSetupStatus.mockResolvedValue({ deployment_mode: "vps", password_configured: true });
     mockApi.getServer.mockResolvedValue(baseServer);
     mockApi.getServerBranches.mockResolvedValue(branches);
+    mockApi.getLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
     mockApi.getServerConsole.mockResolvedValue({ lines: ["[INFO] Done (1.2s)! For help, type \"help\""] });
     mockApi.getServerCrashReports.mockResolvedValue([]);
     mockApi.listDataTemplates.mockResolvedValue([
@@ -228,6 +249,7 @@ describe("Multi-Tab Branch Isolation", () => {
     });
 
     const qc = makeQC();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
     render(
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/console?branch=feat-a"]}>
@@ -251,7 +273,198 @@ describe("Multi-Tab Branch Isolation", () => {
 
     await user.click(startBtn);
     await waitFor(() => expect(mockApi.startBranchRun).toHaveBeenCalledWith("srv-1", "feat-a"));
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.exposure.server("srv-1", "feat-a") }),
+    );
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: [...queryKeys.servers.detail("srv-1"), "runtime", "feat-a"],
+    });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-a"),
+    });
+    expect(mockApi.getLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a");
+    expect(mockApi.getLiveChanges).not.toHaveBeenCalledWith("srv-1", "main");
     expect(mainPowerMocks.start).not.toHaveBeenCalled();
+  });
+
+  it("starts an unprovisioned branch from the shell with the selected data template", async () => {
+    const user = userEvent.setup();
+    mockApi.getBranchRuntime.mockResolvedValue({
+      server_id: "srv-1",
+      branch_name: "feat-a",
+      runtime_id: null,
+      runtime_status: "stopped",
+      container_provisioned: false,
+      port_set: null,
+    });
+    mockApi.startBranchRun.mockResolvedValue({ runtime_status: "starting" });
+
+    render(
+      <QueryClientProvider client={makeQC()}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console?branch=feat-a"]}>
+          <Routes>
+            <Route path="/servers/:serverId" element={<ServerShell />}>
+              <Route path="console" element={<ServerDetailPage />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await user.selectOptions(await screen.findByTestId("branch-console-template-select"), "tpl-1");
+    await user.click(await screen.findByRole("button", { name: /^Start$/i }));
+    await waitFor(() =>
+      expect(mockApi.startBranchRun).toHaveBeenCalledWith("srv-1", "feat-a", {
+        data_template_id: "tpl-1",
+      }),
+    );
+  });
+
+  it("hides stale public header address for stopped branches and shows it only when active", async () => {
+    const exposure = (aggregate: string, targetStatus: string) => ({
+      server_id: "srv-1",
+      branch_name: "feat-a",
+      method: "playit",
+      desired_state: "ENABLED",
+      aggregate_status: aggregate,
+      error_code: null,
+      error_message: null,
+      cloudflare_tunnel_id: null,
+      has_cloudflare_credentials: false,
+      targets: [
+        {
+          service_type: "java",
+          protocol: "tcp",
+          status: targetStatus,
+          public_address: "feat.example.com:25665",
+        },
+      ],
+    });
+    const renderShell = (runtimeStatus: string, exposureValue: unknown) => {
+      mockApi.getBranchRuntime.mockResolvedValue({
+        server_id: "srv-1",
+        branch_name: "feat-a",
+        runtime_id: "rt-1",
+        runtime_status: runtimeStatus,
+        container_provisioned: true,
+        port_set: { game_port: 25665, rcon_port: 25675, query_port: null, plugin_ports: {} },
+      });
+      mockApi.getServerExposure.mockResolvedValue(exposureValue);
+      return render(
+        <QueryClientProvider client={makeQC()}>
+          <MemoryRouter initialEntries={["/servers/srv-1/console?branch=feat-a"]}>
+            <Routes>
+              <Route path="/servers/:serverId" element={<ServerShell />}>
+                <Route path="console" element={<div data-testid="outlet-console">OK</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    const stopped = renderShell("stopped", exposure("ACTIVE", "ACTIVE"));
+    await screen.findByTestId("outlet-console");
+    await waitFor(() =>
+      expect(screen.queryByTestId("server-header-copy-address")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText("feat.example.com:25665")).not.toBeInTheDocument();
+    stopped.unmount();
+
+    const runningInactive = renderShell("running", exposure("STARTING", "STARTING"));
+    const localCopy = await screen.findByTestId("server-header-copy-address");
+    expect(localCopy).toHaveAttribute("aria-label", "Copy join address localhost:25665");
+    expect(screen.queryByText("feat.example.com:25665")).not.toBeInTheDocument();
+    runningInactive.unmount();
+
+    renderShell("running", exposure("ACTIVE", "ACTIVE"));
+    const publicCopy = await screen.findByTestId("server-header-copy-address");
+    expect(publicCopy).toHaveAttribute("aria-label", "Copy join address feat.example.com:25665");
+  });
+
+  it("keeps localhost:port header address on main when deployment_host is null and exposure is disabled", async () => {
+    mockApi.getServerExposure.mockResolvedValue({
+      server_id: "srv-1",
+      branch_name: "main",
+      method: "none",
+      desired_state: "DISABLED",
+      aggregate_status: "DISABLED",
+      error_code: null,
+      error_message: null,
+      cloudflare_tunnel_id: null,
+      has_cloudflare_credentials: false,
+      targets: [],
+    });
+    render(
+      <QueryClientProvider client={makeQC()}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console"]}>
+          <Routes>
+            <Route path="/servers/:serverId" element={<ServerShell />}>
+              <Route path="console" element={<div data-testid="outlet-console">OK</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const copyBtn = await screen.findByTestId("server-header-copy-address");
+    expect(copyBtn).toHaveAttribute("aria-label", "Copy join address localhost:25565");
+  });
+
+  it("resets the template selection when the branch changes", async () => {
+    const user = userEvent.setup();
+    const qc = makeQC();
+    mockApi.getBranchRuntime.mockResolvedValue({ runtime_status: "stopped", container_provisioned: false });
+    const view = (branch: string) => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console"]}>
+          <TemplateProvider branch={branch}>
+            <Routes><Route path="/servers/:serverId/console" element={<ServerDetailPage />} /></Routes>
+          </TemplateProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("feat-a"));
+    const strip = await screen.findByTestId("console-live-facts-strip");
+    await user.selectOptions(within(strip).getByTestId("branch-console-template-select"), "tpl-1");
+    expect(within(strip).getByTestId("branch-console-template-select")).toHaveValue("tpl-1");
+    rerender(view("feat-b"));
+    expect(await screen.findByTestId("branch-console-template-select")).toHaveValue("");
+  });
+
+  it("keeps the new branch confirmation open when a previous destroy finishes", async () => {
+    const user = userEvent.setup();
+    const qc = makeQC();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    let finish!: () => void;
+    mockApi.destroyBranchRun.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    mockApi.getBranchRuntime.mockResolvedValue({ runtime_status: "stopped", container_provisioned: true, runtime_id: "rt" });
+    const view = (branch: string) => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console"]}>
+          <TemplateProvider branch={branch}>
+            <Routes><Route path="/servers/:serverId/console" element={<ServerDetailPage />} /></Routes>
+          </TemplateProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("feat-a"));
+    expect(await screen.findByTestId("branch-console-destroy-btn")).toBeInTheDocument();
+    expect(screen.queryByTestId("branch-console-lifecycle-card")).not.toBeInTheDocument();
+    await user.click(await screen.findByTestId("branch-console-destroy-btn"));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Destroy Container" }));
+    expect(mockApi.destroyBranchRun).toHaveBeenCalledWith("srv-1", "feat-a");
+    rerender(view("feat-b"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(await screen.findByTestId("branch-console-destroy-btn"));
+    await act(async () => finish());
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-a") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.exposure.server("srv-1", "feat-a") });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: [...queryKeys.servers.detail("srv-1"), "runtime", "feat-a"],
+    });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-b") });
   });
 
   it("ServerDetailPage renders unprovisioned state and destroy flow for non-main branches", async () => {
@@ -270,26 +483,24 @@ describe("Multi-Tab Branch Isolation", () => {
     const { unmount } = render(
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/console?branch=feat-a"]}>
-          <ServerBranchContext.Provider
-            value={{ branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
-          >
+          <TemplateProvider branch="feat-a">
             <Routes>
               <Route path="/servers/:serverId/console" element={<ServerDetailPage />} />
             </Routes>
-          </ServerBranchContext.Provider>
+          </TemplateProvider>
         </MemoryRouter>
       </QueryClientProvider>,
     );
 
-    const unprov = await screen.findByTestId("branch-container-unprovisioned-state");
-    expect(unprov).toHaveTextContent(/No container created for branch .feat-a. yet/);
-    await user.selectOptions(screen.getByTestId("branch-console-template-select"), "tpl-1");
-    await user.click(screen.getByTestId("branch-console-create-start-btn"));
-    await waitFor(() =>
-      expect(mockApi.startBranchRun).toHaveBeenCalledWith("srv-1", "feat-a", {
-        data_template_id: "tpl-1",
-      }),
+    expect(await screen.findByText(/Ready to start\. Choose a data template/)).toBeInTheDocument();
+    expect(screen.queryByTestId("branch-container-unprovisioned-state")).not.toBeInTheDocument();
+    expect(screen.queryByText(/No container created for branch/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("branch-console-lifecycle-card")).not.toBeInTheDocument();
+    const templateSelect = within(screen.getByTestId("console-live-facts-strip")).getByTestId(
+      "branch-console-template-select",
     );
+    await user.selectOptions(templateSelect, "tpl-1");
+    expect(templateSelect).toHaveValue("tpl-1");
     unmount();
 
     mockApi.getBranchRuntime.mockResolvedValue({
@@ -305,18 +516,18 @@ describe("Multi-Tab Branch Isolation", () => {
     render(
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/console?branch=feat-a"]}>
-          <ServerBranchContext.Provider
-            value={{ branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
-          >
+          <TemplateProvider branch="feat-a">
             <Routes>
               <Route path="/servers/:serverId/console" element={<ServerDetailPage />} />
             </Routes>
-          </ServerBranchContext.Provider>
+          </TemplateProvider>
         </MemoryRouter>
       </QueryClientProvider>,
     );
 
     const destroyBtn = await screen.findByTestId("branch-console-destroy-btn");
+    expect(screen.queryByTestId("branch-console-lifecycle-card")).not.toBeInTheDocument();
+    expect(destroyBtn).toBeEnabled();
     await user.click(destroyBtn);
     const dialog = await screen.findByRole("dialog");
     const confirmBtn = within(dialog).getByRole("button", { name: /^Destroy Container$/i });
@@ -351,7 +562,12 @@ describe("Multi-Tab Branch Isolation", () => {
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
+              branch: "main",
+              setBranch: vi.fn(),
+              gitBacked: true,
+              isMainProtected: true,
+            }}
           >
             <Routes>
               <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
@@ -362,14 +578,14 @@ describe("Multi-Tab Branch Isolation", () => {
     );
 
     expect(await screen.findByTestId("plugins-main-protected-banner")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Install Plugin/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Browse Marketplace" })).toBeDisabled();
     unmount();
 
     render(
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/plugins?branch=feat-a"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
@@ -380,6 +596,8 @@ describe("Multi-Tab Branch Isolation", () => {
     );
 
     expect(await screen.findByTestId("plugins-uncommitted-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("plugins-commit-btn")).toHaveTextContent("Commit changes");
+    expect(screen.queryByRole("button", { name: /Save & Commit/i })).not.toBeInTheDocument();
     expect(screen.getByTestId("plugin-commit-badge-bp-1")).toHaveTextContent("Uncommitted");
     await user.click(screen.getByTestId("plugins-commit-btn"));
     await waitFor(() =>
@@ -390,8 +608,7 @@ describe("Multi-Tab Branch Isolation", () => {
     );
   });
 
-  it("ServerSettingsPage splits branch vs server-wide sections and discards pending settings on main", async () => {
-    const user = userEvent.setup();
+  it("ServerSettingsPage splits branch vs server-wide sections on main without a duplicate pending banner", async () => {
     mockApi.getServer.mockResolvedValue({
       ...baseServer,
       pending_settings_branch: {
@@ -406,7 +623,7 @@ describe("Multi-Tab Branch Isolation", () => {
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/settings"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/settings" element={<ServerSettingsPage />} />
@@ -416,15 +633,12 @@ describe("Multi-Tab Branch Isolation", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("pending-settings-banner")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-branch-pill")).toHaveTextContent("main");
+    expect(screen.queryByTestId("pending-settings-banner")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("settings-branch-pill")).toHaveTextContent("main");
     expect(screen.getByTestId("server-settings-tab-general")).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("pending-settings-discard-btn"));
-    await waitFor(() => expect(mockApi.discardPendingSettings).toHaveBeenCalledWith("srv-1"));
   });
 
-  it("ServerExposurePage displays branch Host Port Set, CGNAT warning, and SRV helper", async () => {
+  it("ServerExposurePage displays branch Host Port Set without a branch pill, CGNAT warning, and SRV helper", async () => {
     mockApi.getServerExposure.mockResolvedValue({
       server_id: "srv-1",
       branch_name: "feat-a",
@@ -449,7 +663,7 @@ describe("Multi-Tab Branch Isolation", () => {
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/network?branch=feat-a"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "feat-a", setBranch: vi.fn(), gitBacked: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/network" element={<ServerExposurePage />} />
@@ -459,9 +673,23 @@ describe("Multi-Tab Branch Isolation", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("exposure-branch-badge")).toHaveTextContent("Branch: feat-a");
+    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Error");
+    expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+    expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent(
+      "Isolated Exposure for Branch",
+    );
     expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent("Game 25665");
-    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent("100.64.10.2");
+    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent(
+      "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead.",
+    );
+    expect(
+      within(screen.getByTestId("server-cgnat-detected-banner")).getByRole("button", {
+        name: "Switch to playit.gg",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("CGNAT_DETECTED")).not.toBeInTheDocument();
+    expect(screen.queryByText("CGNAT IP 100.64.10.2 detected")).not.toBeInTheDocument();
     expect(screen.getByTestId("server-srv-record-helper")).toHaveTextContent("_minecraft._tcp.play.example.com");
   });
 });

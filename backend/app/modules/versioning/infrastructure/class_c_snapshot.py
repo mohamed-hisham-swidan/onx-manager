@@ -1,4 +1,4 @@
-"""Encrypted Class-C snapshot vault (P3-3, ``FORMAT_VERSION = 2``).
+"""Encrypted Class-C snapshot vault (``FORMAT_VERSION = 2``).
 
 Snapshots live at ``<host_state>/class-c-vault/<server_id>/<snapshot_id>``.
 Every Class-C file is encrypted with AES-256-GCM in 64 KiB plaintext chunks
@@ -34,7 +34,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import Engine, create_engine, delete, select, update
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -48,6 +48,7 @@ from app.core.exceptions import (
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
 from app.core.persistence.base import Base
+from app.core.persistence.db import create_engine
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.models import (
     ClassCSnapshotModel,
@@ -369,7 +370,7 @@ def _row_from_model(model: ClassCSnapshotModel) -> ClassCSnapshotRow:
 def _create_tables_sync(bind: Engine | Any) -> None:
     # Importing the server and auth models keeps ``servers`` (and its
     # ``users.owner_id`` target) in Base.metadata so the
-    # ``ForeignKey("servers.id")`` on both P3-3 tables always resolves.
+    # ``ForeignKey("servers.id")`` on both vault tables always resolves.
     import app.modules.auth.infrastructure.models  # noqa: F401
     import app.modules.server.infrastructure.models  # noqa: F401
 
@@ -388,7 +389,7 @@ def _run_async(coro_factory: Callable[[], Any]) -> Any:
 
 
 class _LedgerRunner:
-    """Resolve a usable SQL session binding for the P3-3 ledger tables.
+    """Resolve a usable SQL session binding for the vault ledger tables.
 
     Resolution order (D-P33-3): explicit sync factory, file-backed SQLite via a
     derived sync engine, in-memory SQLite through the async factory, then a

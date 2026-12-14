@@ -3,7 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { ApiError } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { LoadingBar } from "@/components/ui/LoadingBar";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { PageSkeleton } from "@/components/Skeleton";
 import { FilesToolbar } from "@/server_manager/components/files/FilesToolbar";
@@ -32,6 +34,7 @@ export function ServerFilesPage() {
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const c = useServerFilesController();
   const { updateSplitRatio } = c;
+  const { isServerLocked } = useServerActiveOperation(c.serverId);
 
   useEffect(() => {
     if (!isResizingSplit) return;
@@ -67,7 +70,7 @@ export function ServerFilesPage() {
     };
   }, [isResizingSplit, updateSplitRatio]);
 
-  if (!c.canAccessFiles) {
+  if (!c.canAccessFiles && !c.canViewLogsOnly) {
     return (
       <ForbiddenState
         title="Access Denied"
@@ -82,24 +85,6 @@ export function ServerFilesPage() {
     : c.isLiveState
       ? c.liveStateQuery
       : c.filesQuery;
-  if (activeListQuery.isLoading && !activeListQuery.data) return <PageSkeleton />;
-  if (activeListQuery.error) {
-    if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
-      return (
-        <ForbiddenState
-          title="Access Denied"
-          message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
-          onBack={() => navigate(`/servers/${c.serverId}/console`)}
-        />
-      );
-    }
-    return (
-      <ErrorState
-        message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
-        onRetry={() => void activeListQuery.refetch()}
-      />
-    );
-  }
 
   const renderEditorOrLogViewer = (compact: boolean) => {
     if (!c.editingFile) return null;
@@ -129,7 +114,7 @@ export function ServerFilesPage() {
         editingFile={c.editingFile}
         activeBranch={c.activeBranch}
         isLiveState={c.activeEditorIsLiveState}
-        isReadOnly={c.activeEditorReadOnly}
+        isReadOnly={c.activeEditorReadOnly || isServerLocked}
         displayedContent={c.displayedContent}
         isDirty={c.isDirty}
         isContentLoading={activeLoading}
@@ -146,11 +131,7 @@ export function ServerFilesPage() {
           c.setEditContent(val);
           c.setUserEdited(true);
         }}
-        onSave={() =>
-          c.activeEditorIsLiveState
-            ? c.liveStateSaveMutation.mutate()
-            : c.saveMutation.mutate()
-        }
+        onSave={c.saveFile}
         onRetryLoad={() =>
           void (c.activeEditorIsLiveState
             ? c.liveStateContentQuery.refetch()
@@ -174,7 +155,48 @@ export function ServerFilesPage() {
     );
   }
 
+  if (!c.splitView) {
+    if (activeListQuery.isLoading && !activeListQuery.data) return <PageSkeleton />;
+    if (activeListQuery.error) {
+      if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
+        return (
+          <ForbiddenState
+            title="Access Denied"
+            message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
+            onBack={() => navigate(`/servers/${c.serverId}/console`)}
+          />
+        );
+      }
+      return (
+        <ErrorState
+          message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
+          onRetry={() => void activeListQuery.refetch()}
+        />
+      );
+    }
+  }
+
   const renderLeftPaneContent = (embedded: boolean) => {
+    if (embedded && activeListQuery.isLoading && !activeListQuery.data) {
+      return <PageSkeleton />;
+    }
+    if (embedded && activeListQuery.error) {
+      if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
+        return (
+          <ForbiddenState
+            title="Access Denied"
+            message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
+            onBack={() => navigate(`/servers/${c.serverId}/console`)}
+          />
+        );
+      }
+      return (
+        <ErrorState
+          message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
+          onRetry={() => void activeListQuery.refetch()}
+        />
+      );
+    }
     if (c.isLogsView) {
       return (
         <LogsTabView
@@ -190,6 +212,7 @@ export function ServerFilesPage() {
           onRefresh={() => void c.logsQuery.refetch()}
           onOpenLog={(item) => c.openFileEditor(item, "logs")}
           onDownload={(item) => c.handleDownload(item, "logs")}
+          onDownloadDragStart={c.onDownloadDragStart}
         />
       );
     }
@@ -211,7 +234,8 @@ export function ServerFilesPage() {
             {c.isNonMainLiveStateReadOnly && (
               <p
                 data-testid="files-non-main-class-c-banner"
-                className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-xs font-medium text-status-warning"
+                role="status"
+                className="notice-warning font-medium"
               >
                 Live Data belongs to <code className="font-mono">main</code>. Viewing branch &ldquo;{c.activeBranch}&rdquo; is read-only here; switch to <code className="font-mono">main</code> to modify live world files.
               </p>
@@ -256,7 +280,7 @@ export function ServerFilesPage() {
           sortDirection={c.sortDirection}
           onSortChange={(field, dir) => { c.setSortField(field); c.setSortDirection(dir); c.setCurrentPage(1); }}
           isLiveState={c.isLiveState}
-          readOnly={c.readOnlyBranch}
+          readOnly={(c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) || isServerLocked}
           activeBranch={c.activeBranch}
           selectedCount={c.selectedPaths.size}
           onClearSelection={() => c.setSelectedPaths(new Set())}
@@ -283,11 +307,16 @@ export function ServerFilesPage() {
           searchQuery={c.searchQuery}
           onClearSearch={() => { c.setSearchQuery(""); c.setCurrentPage(1); }}
           isLiveState={c.isLiveState}
-          readOnly={c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch}
+          readOnly={(c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) || isServerLocked}
           isAdvancedMode={c.isAdvancedMode}
           activeBranch={c.activeBranch}
-          dropBlockedReason={c.dropBlockedReason}
+          dropBlockedReason={
+            isServerLocked
+              ? "File uploads are locked while a server operation is running."
+              : c.dropBlockedReason
+          }
           activeFilePath={c.splitView ? (c.editingFile?.path ?? null) : null}
+          highlightedFilePath={c.highlightedFilePath}
           embedded={embedded}
           selectedPaths={c.selectedPaths}
           onToggleSelect={(path) => {
@@ -317,8 +346,22 @@ export function ServerFilesPage() {
     );
   };
 
+  const isFilesDropDisabled =
+    c.isLogsView ||
+    isServerLocked ||
+    (c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) ||
+    Boolean(c.dropBlockedReason);
+
   return (
-    <div className="flex flex-col flex-1 min-h-0 space-y-4">
+    <FullAreaDropOverlay
+      containerTestId="files-full-area-drop-container"
+      overlayTestId="files-full-area-drop-overlay"
+      onDropFiles={c.handleUploadFiles}
+      disabled={isFilesDropDisabled}
+      title={c.currentPath ? `Drop files to upload to ${c.currentPath}` : "Drop files to upload"}
+      description="Files will be uploaded directly into the current directory."
+      className="flex flex-col flex-1 min-h-0 space-y-4"
+    >
       <input
         type="file"
         aria-label="Upload file"
@@ -397,14 +440,14 @@ export function ServerFilesPage() {
         <div
           ref={splitContainerRef}
           data-testid="files-split-workspace"
-          className={`flex flex-col lg:flex-row gap-4 lg:gap-0 min-w-0 min-h-0 h-[clamp(440px,calc(100dvh-16.5rem),680px)] ${
+          className={`flex flex-col @[920px]:flex-row gap-4 @[920px]:gap-0 min-w-0 min-h-0 @[920px]:h-[clamp(400px,calc(100dvh-20rem),720px)] ${
             isResizingSplit ? "select-none" : ""
           }`}
         >
           <div
             data-testid="files-split-left-pane"
             style={{ width: `${c.splitRatio}%` }}
-            className="flex flex-col min-h-0 min-w-0 max-lg:!w-full lg:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
+            className="flex flex-col min-h-0 min-w-0 @max-[920px]:!w-full @max-[920px]:max-h-[65dvh] @[920px]:min-w-[400px] @[920px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
           >
             {renderLeftPaneContent(true)}
           </div>
@@ -435,7 +478,7 @@ export function ServerFilesPage() {
                 c.resetSplitRatio();
               }
             }}
-            className="hidden lg:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
+            className="hidden @[920px]:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
           >
             <div
               className={`w-1 h-10 rounded-full transition-colors ${
@@ -447,7 +490,7 @@ export function ServerFilesPage() {
           </div>
           <div
             data-testid="files-split-right-pane"
-            className="flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden"
+            className="flex flex-col @[920px]:flex-1 @max-[920px]:h-[65dvh] min-h-0 min-w-0 overflow-hidden"
           >
             {c.editingFile ? (
               renderEditorOrLogViewer(true)
@@ -473,9 +516,10 @@ export function ServerFilesPage() {
         key={c.showNewFile ? "new-file-open" : "new-file-closed"}
         open={c.showNewFile}
         currentPath={c.currentPath}
+        existingNames={(c.filesQuery.data ?? []).map((f) => f.name)}
         isPending={c.newFileMutation.isPending}
         onClose={() => c.setShowNewFile(false)}
-        onCreate={(fileName, initialContent) => c.newFileMutation.mutate({ fileName, initialContent })}
+        onCreate={c.createFile}
       />
       <NewFolderModal
         key={c.showNewFolder ? "new-folder-open" : "new-folder-closed"}
@@ -483,7 +527,7 @@ export function ServerFilesPage() {
         currentPath={c.currentPath}
         isPending={c.mkdirMutation.isPending}
         onClose={() => c.setShowNewFolder(false)}
-        onCreate={(folderName) => c.mkdirMutation.mutate(folderName)}
+        onCreate={c.createFolder}
       />
       <CommitBranchModal
         key={c.showCommitDialog ? "commit-open" : "commit-closed"}
@@ -491,32 +535,65 @@ export function ServerFilesPage() {
         activeBranch={c.activeBranch}
         isPending={c.commitMutation.isPending}
         onClose={() => c.setShowCommitDialog(false)}
-        onCommit={(message) => c.commitMutation.mutate(message)}
+        onCommit={c.commitChanges}
       />
 
       <ConfirmDialog
         open={c.pendingOverwrite !== null}
         title="Overwrite Existing Files?"
-        description={c.pendingOverwrite ? `${c.pendingOverwrite.collisions.join(", ")} already exist(s) in this folder. Overwrite?` : undefined}
+        description={
+          c.pendingOverwrite
+            ? `${c.pendingOverwrite.collisions.join(", ")} already exist(s) in ${c.pendingOverwrite.currentPath || "root"}${c.pendingOverwrite.branch ? ` (branch ${c.pendingOverwrite.branch})` : ""}. Overwrite?`
+            : undefined
+        }
         confirmLabel="Overwrite"
         variant="warning"
-        isPending={c.uploadBatchMutation.isPending}
+        isPending={c.uploadBatchMutation.isPending || isServerLocked}
         onConfirm={() => {
-          if (!c.pendingOverwrite) return;
-          const toUpload = c.pendingOverwrite.files;
+          const target = c.pendingOverwrite;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath
+          ) {
+            c.setPendingOverwrite(null);
+            return;
+          }
           c.setPendingOverwrite(null);
-          c.uploadBatchMutation.mutate(toUpload);
+          c.uploadBatchMutation.mutate({
+            files: target.files,
+            serverId: target.serverId,
+            branch: target.branch,
+            path: target.currentPath,
+          });
         }}
         onCancel={() => c.setPendingOverwrite(null)}
       />
       <ConfirmDialog
-        open={c.showBulkDelete}
+        open={c.showBulkDelete && c.bulkDeleteTarget !== null}
         title="Delete Selected Items"
-        description={`Are you sure you want to delete ${c.selectedPaths.size} selected item(s)? This action cannot be undone.`}
+        description={
+          c.bulkDeleteTarget
+            ? `Are you sure you want to delete ${c.bulkDeleteTarget.paths.length} selected item(s) from ${c.bulkDeleteTarget.currentPath || "root"}${c.bulkDeleteTarget.branch ? ` (branch ${c.bulkDeleteTarget.branch})` : ""}? This action cannot be undone.`
+            : undefined
+        }
         confirmLabel={c.bulkDeleteMutation.isPending ? "Deleting..." : "Delete"}
         variant="danger"
-        isPending={c.bulkDeleteMutation.isPending}
-        onConfirm={() => c.bulkDeleteMutation.mutate(Array.from(c.selectedPaths))}
+        isPending={c.bulkDeleteMutation.isPending || isServerLocked}
+        onConfirm={() => {
+          const target = c.bulkDeleteTarget;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath
+          ) {
+            c.setShowBulkDelete(false);
+            return;
+          }
+          c.bulkDeleteMutation.mutate({ ...target, scopeKey: c.scopeKey });
+        }}
         onCancel={() => { if (!c.bulkDeleteMutation.isPending) c.setShowBulkDelete(false); }}
       />
       <ConfirmDialog
@@ -543,14 +620,31 @@ export function ServerFilesPage() {
       />
       <ConfirmDialog
         open={c.fileToDelete !== null}
-        title={c.fileToDelete?.is_dir ? "Delete Folder" : "Delete File"}
-        description={`Are you sure you want to delete ${c.fileToDelete?.name}? ${c.fileToDelete?.is_dir ? "All contents will be permanently deleted. " : ""}This action cannot be undone.`}
+        title={c.fileToDelete?.row.is_dir ? "Delete Folder" : "Delete File"}
+        description={
+          c.fileToDelete
+            ? `Are you sure you want to delete ${c.fileToDelete.row.name}${c.fileToDelete.branch ? ` on branch ${c.fileToDelete.branch}` : ""}? ${c.fileToDelete.row.is_dir ? "All contents will be permanently deleted. " : ""}This action cannot be undone.`
+            : undefined
+        }
         confirmLabel={c.deleteMutation.isPending ? "Deleting..." : "Delete"}
         variant="danger"
-        isPending={c.deleteMutation.isPending}
-        onConfirm={() => c.fileToDelete && c.deleteMutation.mutate(c.fileToDelete.path)}
+        isPending={c.deleteMutation.isPending || isServerLocked}
+        onConfirm={() => {
+          const target = c.fileToDelete;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath ||
+            target.viewMode !== c.viewMode
+          ) {
+            c.setFileToDelete(null);
+            return;
+          }
+          c.deleteMutation.mutate({ ...target, path: target.row.path, scopeKey: c.scopeKey });
+        }}
         onCancel={() => { if (!c.deleteMutation.isPending) c.setFileToDelete(null); }}
       />
-    </div>
+    </FullAreaDropOverlay>
   );
 }

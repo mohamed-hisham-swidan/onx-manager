@@ -90,31 +90,6 @@ export const ROLE_LABELS: Record<CanonicalRole, string> = {
   viewer: "Viewer",
 };
 
-function decodeJwtPayload(token: string | null): {
-  roles: string[];
-  permissions: string[];
-} {
-  if (!token) return { roles: [], permissions: [] };
-  try {
-    const parts = token.split(".");
-    if (parts.length < 2) return { roles: [], permissions: [] };
-    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    const json = atob(padded);
-    const payload = JSON.parse(json) as { roles?: unknown; permissions?: unknown };
-    return {
-      roles: Array.isArray(payload.roles)
-        ? payload.roles.filter((r): r is string => typeof r === "string")
-        : [],
-      permissions: Array.isArray(payload.permissions)
-        ? payload.permissions.filter((p): p is string => typeof p === "string")
-        : [],
-    };
-  } catch {
-    return { roles: [], permissions: [] };
-  }
-}
-
 export function normalizeCanonicalRole(user?: CurrentUserResponse | null): CanonicalRole {
   const explicit = String(user?.global_role ?? "").trim().toLowerCase();
   if (explicit === "owner" || explicit === "admin" || explicit === "server_admin" || explicit === "viewer") {
@@ -186,8 +161,9 @@ export function useAuthPermissions(): AuthPermissionsState {
       return null;
     }
   }, []);
-  const accessToken = useAuthStore((s) => s.accessToken);
-  const canQueryMe = Boolean(api && typeof api.getMe === "function");
+  const authStatus = useAuthStore((s) => s.authStatus);
+  const storeUser = useAuthStore((s) => s.user);
+  const canQueryMe = Boolean(api && typeof api.getMe === "function" && authStatus !== "anonymous");
 
   const cachedAuthMe = queryClient.getQueryData<CurrentUserResponse | null>(queryKeys.auth.me);
   const cachedCurrentUser = queryClient.getQueryData<CurrentUserResponse | null>(["currentUser"]);
@@ -201,11 +177,10 @@ export function useAuthPermissions(): AuthPermissionsState {
   });
 
   return useMemo(() => {
-    const user = meQuery.data ?? cachedCurrentUser ?? cachedAuthMe;
-    const isLoading = Boolean(canQueryMe && meQuery.isLoading);
-    const jwt = decodeJwtPayload(accessToken);
+    const user = meQuery.data ?? cachedCurrentUser ?? cachedAuthMe ?? storeUser;
+    const isLoading = Boolean((canQueryMe && meQuery.isLoading) || authStatus === "unknown");
 
-    if (!user && !accessToken) {
+    if (!user) {
       return {
         isLoading,
         user: null,
@@ -245,47 +220,31 @@ export function useAuthPermissions(): AuthPermissionsState {
       };
     }
 
-    const synthesizedUser: CurrentUserResponse | null =
-      user ??
-      (accessToken
-        ? {
-            user_id: "",
-            email: null,
-            display_name: "",
-            is_active: true,
-            roles: jwt.roles,
-            permissions: jwt.permissions,
-            created_at: "",
-            last_login_at: null,
-          }
-        : null);
-
-    const globalRole = normalizeCanonicalRole(synthesizedUser);
+    const globalRole = normalizeCanonicalRole(user);
     const isOwner = globalRole === "owner";
     const isAdmin = globalRole === "owner" || globalRole === "admin";
     const isServerAdmin = globalRole === "server_admin";
     const isViewer = globalRole === "viewer";
 
     const denied = new Set(
-      (synthesizedUser?.denied_permissions ?? []).map((p) => String(p).toLowerCase()),
+      (user.denied_permissions ?? []).map((p) => String(p).toLowerCase()),
     );
 
     const assignedSet = new Set<string>([
-      ...(synthesizedUser?.assigned_server_ids ?? []),
-      ...(synthesizedUser?.owned_server_ids ?? []),
-      ...(synthesizedUser?.server_memberships ?? []).map((m) => m.server_id),
+      ...(user.assigned_server_ids ?? []),
+      ...(user.owned_server_ids ?? []),
+      ...(user.server_memberships ?? []).map((m) => m.server_id),
     ]);
     const hasExplicitScopeFields = Boolean(
-      synthesizedUser &&
-        (synthesizedUser.all_servers_access !== undefined ||
-          synthesizedUser.assigned_server_ids !== undefined ||
-          synthesizedUser.server_memberships !== undefined),
+      user.all_servers_access !== undefined ||
+        user.assigned_server_ids !== undefined ||
+        user.server_memberships !== undefined,
     );
-    const allServersAccess = isAdmin || Boolean(synthesizedUser?.all_servers_access);
+    const allServersAccess = isAdmin || Boolean(user.all_servers_access);
     const assignedServerIds = Array.from(assignedSet);
 
     const membershipMap = new Map<string, string>(
-      (synthesizedUser?.server_memberships ?? []).map((m) => [
+      (user.server_memberships ?? []).map((m) => [
         m.server_id,
         String(m.role).toLowerCase(),
       ]),
@@ -305,7 +264,7 @@ export function useAuthPermissions(): AuthPermissionsState {
       if (isViewer) return false;
       if (!hasServerAccess(serverId)) return false;
       if (serverId && membershipMap.get(serverId) === "viewer") {
-        return (synthesizedUser?.owned_server_ids ?? []).includes(serverId);
+        return (user.owned_server_ids ?? []).includes(serverId);
       }
       return isServerAdmin;
     };
@@ -332,7 +291,7 @@ export function useAuthPermissions(): AuthPermissionsState {
 
     return {
       isLoading,
-      user: synthesizedUser,
+      user,
       globalRole,
       isOwner,
       isAdmin,
@@ -367,5 +326,5 @@ export function useAuthPermissions(): AuthPermissionsState {
       canVersioning: (serverId?: string) => canUseCapability(serverId, "versioning"),
       canViewVersioning: (serverId?: string) => canViewCapability(serverId, "versioning"),
     };
-  }, [accessToken, cachedAuthMe, cachedCurrentUser, canQueryMe, meQuery.data, meQuery.isLoading]);
+  }, [authStatus, cachedAuthMe, cachedCurrentUser, canQueryMe, meQuery.data, meQuery.isLoading, storeUser]);
 }

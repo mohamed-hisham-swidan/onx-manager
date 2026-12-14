@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { OperationDetail, OperationEvent, OperationStep } from "../types";
+import { isOperationTerminalStatus } from "../types";
 
 export interface OperationLogLine {
   level: string;
@@ -9,14 +10,19 @@ export interface OperationLogLine {
 
 export interface OperationStoreState {
   operations: Record<string, OperationDetail>;
-  activeDrawerId: string | null;
+  activeDetailsId: string | null;
   logs: Record<string, OperationLogLine[]>;
   gapDetectedOperations: Record<string, boolean>;
+  loadErrors: Record<string, boolean>;
+  dismissedOperations: ReadonlySet<string>;
 
-  openDrawer: (operationId: string) => void;
-  closeDrawer: () => void;
+  openDetails: (operationId: string) => void;
+  closeDetails: () => void;
   setOperation: (operation: OperationDetail) => void;
+  setLoadError: (operationId: string, failed: boolean) => void;
   removeOperation: (operationId: string) => void;
+  dismissOperation: (operationId: string) => void;
+  clearFinished: () => void;
   appendLog: (operationId: string, level: string, line: string, timestamp?: number) => void;
   clearGap: (operationId: string) => void;
   reset: () => void;
@@ -27,13 +33,27 @@ const MAX_LOG_LINES = 500;
 
 export const useOperationStore = create<OperationStoreState>((set, get) => ({
   operations: {},
-  activeDrawerId: null,
+  activeDetailsId: null,
   logs: {},
   gapDetectedOperations: {},
+  loadErrors: {},
+  dismissedOperations: new Set(),
 
-  openDrawer: (operationId: string) => set({ activeDrawerId: operationId }),
-  closeDrawer: () => set({ activeDrawerId: null }),
-  reset: () => set({ operations: {}, activeDrawerId: null, logs: {}, gapDetectedOperations: {} }),
+  openDetails: (operationId: string) => set({ activeDetailsId: operationId }),
+  closeDetails: () => set({ activeDetailsId: null }),
+  reset: () => set({
+    operations: {}, activeDetailsId: null, logs: {}, gapDetectedOperations: {}, loadErrors: {},
+    dismissedOperations: new Set(),
+  }),
+
+  setLoadError: (operationId, failed) =>
+    set((state) => {
+      if (Boolean(state.loadErrors[operationId]) === failed) return state;
+      const loadErrors = { ...state.loadErrors };
+      if (failed) loadErrors[operationId] = true;
+      else delete loadErrors[operationId];
+      return { loadErrors };
+    }),
 
   setOperation: (operation: OperationDetail) =>
     set((state) => {
@@ -54,12 +74,18 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
       if (metaLogs.length > 0 && metaLogs.length >= existingLogs.length) {
         nextLogs = metaLogs.slice(-MAX_LOG_LINES);
       }
+      let loadErrors = state.loadErrors;
+      if (loadErrors[operation.id]) {
+        loadErrors = { ...loadErrors };
+        delete loadErrors[operation.id];
+      }
       return {
         operations: { ...state.operations, [operation.id]: operation },
         logs:
           nextLogs !== existingLogs
             ? { ...state.logs, [operation.id]: nextLogs }
             : state.logs,
+        loadErrors,
       };
     }),
 
@@ -70,12 +96,40 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
       const nextLogs = { ...state.logs };
       delete nextLogs[operationId];
       const nextGaps = { ...state.gapDetectedOperations };
+      const loadErrors = { ...state.loadErrors };
+      delete loadErrors[operationId];
       delete nextGaps[operationId];
       return {
         operations: nextOps,
         logs: nextLogs,
         gapDetectedOperations: nextGaps,
-        activeDrawerId: state.activeDrawerId === operationId ? null : state.activeDrawerId,
+        loadErrors,
+        activeDetailsId: state.activeDetailsId === operationId ? null : state.activeDetailsId,
+      };
+    }),
+
+  dismissOperation: (operationId) =>
+    set((state) => {
+      if (!isOperationTerminalStatus(state.operations[operationId]?.status) ||
+          state.dismissedOperations.has(operationId)) return state;
+      const dismissedOperations = new Set(state.dismissedOperations).add(operationId);
+      return {
+        dismissedOperations,
+        activeDetailsId: state.activeDetailsId === operationId ? null : state.activeDetailsId,
+      };
+    }),
+
+  clearFinished: () =>
+    set((state) => {
+      const dismissedOperations = new Set(state.dismissedOperations);
+      for (const op of Object.values(state.operations)) {
+        if (isOperationTerminalStatus(op.status)) dismissedOperations.add(op.id);
+      }
+      return {
+        dismissedOperations,
+        activeDetailsId: state.activeDetailsId && dismissedOperations.has(state.activeDetailsId)
+          ? null
+          : state.activeDetailsId,
       };
     }),
 

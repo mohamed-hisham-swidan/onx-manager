@@ -61,7 +61,10 @@ export function AccessModeCard() {
     <section className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-text-primary">User Registration Mode</h3>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+            <Icon name="users" size={16} className="text-text-accent" />
+            User Registration Mode
+          </h3>
           <p className="text-xs text-text-muted mt-0.5">
             Control whether new users can register themselves.
           </p>

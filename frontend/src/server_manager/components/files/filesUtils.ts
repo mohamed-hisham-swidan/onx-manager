@@ -194,8 +194,8 @@ export function getFileClassBadge(
   if (row.is_dir || !row.file_class) return null;
   if (row.file_class === "A") {
     return {
-      label: "Managed Binary",
-      title: "Managed binary (read-only in Files)",
+      label: row.name === "onx-jars.lock.json" ? "Managed Lockfile" : "Managed Binary",
+      title: "Managed by ONX (read-only in Files)",
       tone: "neutral",
     };
   }
@@ -234,7 +234,7 @@ export function joinRelativePath(baseDir: string, name: string): string {
 
 export const FILES_SPLIT_RATIO_STORAGE_KEY = "onx_files_split_ratio";
 export const DEFAULT_FILES_SPLIT_RATIO = 43;
-export const MIN_FILES_SPLIT_RATIO = 26;
+export const MIN_FILES_SPLIT_RATIO = 38;
 export const MAX_FILES_SPLIT_RATIO = 68;
 export const FILES_SPLIT_KEYBOARD_STEP = 2;
 

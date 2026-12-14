@@ -33,17 +33,14 @@ const SRC_ROOT = path.resolve(process.cwd().endsWith("frontend") ? "src" : "fron
 const CSS_PATH = path.resolve(process.cwd().endsWith("frontend") ? "src/index.css" : "frontend/src/index.css");
 
 export function parseDefinedThemeColors(cssText: string): { definedColors: Set<string>; familyRoots: string[] } {
-  const themeMatch = cssText.match(/@theme\s*\{([^}]+)\}/);
-  if (!themeMatch) {
-    throw new Error("Failed to find @theme block in index.css");
-  }
-
-  const themeBlock = themeMatch[1];
-  const colorMatches = themeBlock.matchAll(/--color-([a-zA-Z0-9_-]+)\s*:/g);
   const definedColors = new Set<string>();
-
-  for (const match of colorMatches) {
-    definedColors.add(match[1]);
+  for (const [, block] of cssText.matchAll(/@theme(?:\s+[\w-]+)*\s*\{([^}]+)\}/g)) {
+    for (const [, color] of block.matchAll(/--color-([a-zA-Z0-9_-]+)\s*:/g)) {
+      definedColors.add(color);
+    }
+  }
+  if (definedColors.size === 0) {
+    throw new Error("Failed to find @theme colors in index.css");
   }
 
   const familyRoots = Array.from(

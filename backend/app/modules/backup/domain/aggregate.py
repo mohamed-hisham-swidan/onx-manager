@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 
+from app.core.exceptions import ConflictError
 from app.modules.backup.domain.events import (
     BackupCompletedEvent,
     BackupDeletedEvent,
@@ -12,6 +14,24 @@ from app.modules.backup.domain.events import (
 )
 from app.modules.shared.aggregate import AggregateRoot
 from app.modules.shared.value_objects import BackupJobId, CronExpression, ServerId
+
+
+class BackupAdmissionError(ConflictError):
+    """A required recovery backup could not be verified and pinned."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBackupArtifact:
+    size_bytes: int
+    checksum: str
+    storage_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBackupReceipt:
+    backup_id: str
+    server_id: str
+    operation_id: str
 
 
 class BackupType(Enum):

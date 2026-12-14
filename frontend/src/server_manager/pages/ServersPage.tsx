@@ -9,12 +9,18 @@ import {
   useRetryProvisioningServer,
 } from "@/server_manager/hooks/useServers";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
+import { useQuery } from "@tanstack/react-query";
+import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
+import { notice } from "@/server_manager/utils/notice";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { Skeleton, TableSkeleton } from "@/components/Skeleton";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
+import { RuntimeDrainCard } from "@/server_manager/components/RuntimeDrainCard";
 import { Pagination } from "@/components/ui/Pagination";
 import { type ViewMode } from "@/components/ui/ViewModeToggle";
 import { toast } from "@/stores/toastStore";
@@ -30,22 +36,20 @@ import {
   useFleetPermissions,
   type SortKey,
 } from "@/server_manager/components/servers/serversUtils";
-import type { ServerResponse } from "@/server_manager/types";
+import type { DeleteServerArtifacts, ServerResponse } from "@/server_manager/types";
 
 const VALID_SORT_KEYS: readonly SortKey[] = [
   "name",
   "status",
   "players",
   "memory",
+  "cpu",
+  "usage",
   "version",
   "created",
 ];
 
 const PAGE_SIZE = 15;
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Action failed";
-}
 
 function getNow(): number {
   return Date.now();
@@ -103,6 +107,8 @@ export function ServersPage() {
     ? rawStatus
     : "all";
   const loaderFilter = searchParams.get("loader") ?? "all";
+  const route = searchParams.get("exposure");
+  const exposureFilter = route === "public" || route === "local" ? route : "all";
   const rawMode = searchParams.get("mode") ?? "all";
   const modeFilter = rawMode === "simple" || rawMode === "advanced" ? rawMode : "all";
   const rawSort = searchParams.get("sort") as SortKey | null;
@@ -118,7 +124,6 @@ export function ServersPage() {
   const [deleteTarget, setDeleteTarget] = useState<ServerResponse | null>(null);
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const deletingRef = useRef<Set<string>>(new Set());
-  const [stopTarget, setStopTarget] = useState<ServerResponse | null>(null);
   const [busyServerIds, setBusyServerIds] = useState<Set<string>>(() => new Set());
   const [startCooldowns, setStartCooldowns] = useState<Record<string, number>>({});
   const [now, setNow] = useState<number>(() => getNow());
@@ -126,6 +131,23 @@ export function ServersPage() {
   const serverList = useMemo(() => servers ?? [], [servers]);
   const fleetMetrics = useFleetMetrics(serverList, hostBudget);
 
+  const api = useMemo(() => createAuthenticatedApi(), []);
+  const backups = useQuery({
+    queryKey: queryKeys.backups.list(),
+    queryFn: () => api.listBackups(),
+    enabled: typeof api?.listBackups === "function" && serverList.some((s) => permissions.canViewBackups?.(s.server_id)),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const backupLabels = useMemo(() => {
+    const latest = new Map<string, number>();
+    for (const backup of backups.data ?? []) {
+      if (backup.status !== "completed") continue;
+      const time = parseServerDate(backup.completed_at ?? backup.created_at)?.getTime() ?? 0;
+      if (time > (latest.get(backup.server_id) ?? 0)) latest.set(backup.server_id, time);
+    }
+    return new Map(Array.from(latest, ([id, time]) => [id, `Backup ${formatRelativeTime(time)}`]));
+  }, [backups.data]);
   const startingServers = useMemo(
     () => serverList.filter((s) => s.status === "starting"),
     [serverList],
@@ -168,7 +190,12 @@ export function ServersPage() {
   ) => {
     const next = new URLSearchParams(searchParams);
     for (const [key, value] of Object.entries(updates)) {
-      if (!value || value === "all" || (key === "sort" && value === "name") || (key === "page" && value === "1")) {
+      if (
+        !value ||
+        (key !== "q" && value === "all") ||
+        (key === "sort" && value === "name") ||
+        (key === "page" && value === "1")
+      ) {
         next.delete(key);
       } else {
         next.set(key, value);
@@ -186,6 +213,7 @@ export function ServersPage() {
         statusFilter,
         loaderFilter,
         modeFilter,
+        exposureFilter,
         sortKey,
         metricsByServerId: fleetMetrics.metricsByServerId,
       }),
@@ -195,6 +223,7 @@ export function ServersPage() {
       statusFilter,
       loaderFilter,
       modeFilter,
+      exposureFilter,
       sortKey,
       fleetMetrics.metricsByServerId,
     ],
@@ -204,7 +233,7 @@ export function ServersPage() {
   const currentPage = Math.min(requestedPage, totalPages);
 
   useEffect(() => {
-    if (requestedPage > totalPages) {
+    if (servers !== undefined && requestedPage > totalPages) {
       const next = new URLSearchParams(searchParams);
       if (totalPages <= 1) {
         next.delete("page");
@@ -213,7 +242,7 @@ export function ServersPage() {
       }
       setSearchParams(next, { replace: true });
     }
-  }, [requestedPage, totalPages, searchParams, setSearchParams]);
+  }, [servers, requestedPage, totalPages, searchParams, setSearchParams]);
 
   const paginatedServers = useMemo(() => {
     const startIdx = (currentPage - 1) * PAGE_SIZE;
@@ -225,6 +254,7 @@ export function ServersPage() {
     statusFilter !== "all" ||
     loaderFilter !== "all" ||
     modeFilter !== "all" ||
+    exposureFilter !== "all" ||
     sortKey !== "name";
 
   const handleClearFilters = () => {
@@ -233,6 +263,7 @@ export function ServersPage() {
       status: null,
       loader: null,
       mode: null,
+      exposure: null,
       sort: null,
       page: null,
     });
@@ -265,31 +296,23 @@ export function ServersPage() {
           delete next[server.server_id];
           return next;
         });
-        toast("error", "Start failed", errorMessage(err));
+        toast("error", "Start failed", notice(err));
       },
       onSettled: () => markServerBusy(server.server_id, false),
     });
   };
 
-  function handleStop(server: ServerResponse, e?: React.MouseEvent) {
-    if (e) e.stopPropagation();
-    setStopTarget(server);
-  }
-
-  function handleConfirmStop() {
-    if (!stopTarget || stopServer.isPending) return;
-    const s = stopTarget;
-    markServerBusy(s.server_id, true);
-    stopServer.mutate(s.server_id, {
+  function handleStop(server: ServerResponse) {
+    if (busyServerIds.has(server.server_id)) return;
+    markServerBusy(server.server_id, true);
+    stopServer.mutate(server.server_id, {
       onSuccess: () => {
-        setStopTarget(null);
-        toast("info", "Server stopping", `"${s.name}" is stopping.`);
+        toast("info", "Server stopping", `"${server.name}" is stopping.`);
       },
       onError: (err) => {
-        setStopTarget(null);
-        toast("error", "Stop failed", errorMessage(err));
+        toast("error", "Stop failed", notice(err));
       },
-      onSettled: () => markServerBusy(s.server_id, false),
+      onSettled: () => markServerBusy(server.server_id, false),
     });
   }
 
@@ -298,7 +321,7 @@ export function ServersPage() {
     markServerBusy(server.server_id, true);
     restartServer.mutate(server.server_id, {
       onSuccess: () => toast("info", "Server restarting", `"${server.name}" restart initiated.`),
-      onError: (err) => toast("error", "Restart failed", errorMessage(err)),
+      onError: (err) => toast("error", "Restart failed", notice(err)),
       onSettled: () => markServerBusy(server.server_id, false),
     });
   }
@@ -315,13 +338,13 @@ export function ServersPage() {
     setDeleteTarget(server);
   }
 
-  function handleConfirmDelete() {
+  function handleConfirmDelete(artifacts: DeleteServerArtifacts) {
     if (!deleteTarget) return;
     const s = deleteTarget;
     if (deleteServer.isPending || deletingRef.current.has(s.server_id)) return;
     deletingRef.current.add(s.server_id);
     setDeletingIds((prev) => ({ ...prev, [s.server_id]: true }));
-    deleteServer.mutate(s.server_id, {
+    deleteServer.mutate({ serverId: s.server_id, artifacts }, {
       onSuccess: () => {
         deletingRef.current.delete(s.server_id);
         setDeletingIds((prev) => {
@@ -340,7 +363,7 @@ export function ServersPage() {
           return next;
         });
         setDeleteTarget(null);
-        toast("error", "Delete failed", errorMessage(err));
+        toast("error", "Delete failed", notice(err));
       },
     });
   }
@@ -351,7 +374,7 @@ export function ServersPage() {
     retryProvisioning.mutate(server.server_id, {
       onSuccess: () =>
         toast("success", "Retry started", `Provisioning retry started for "${server.name}".`),
-      onError: (err) => toast("error", "Retry failed", errorMessage(err)),
+      onError: (err) => toast("error", "Retry failed", notice(err)),
       onSettled: () => markServerBusy(server.server_id, false),
     });
   }
@@ -370,7 +393,7 @@ export function ServersPage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <div className="w-full space-y-4">
       <PageHeader
         title="Servers"
         description={
@@ -395,8 +418,9 @@ export function ServersPage() {
           ) : undefined
         }
         actions={
-          permissions.canCreate || permissions.canImport ? (
-            <div className="flex items-center gap-2">
+          permissions.canCreate || permissions.canImport || fleetMetrics.runningCount > 1 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <RuntimeDrainCard runningCount={fleetMetrics.runningCount} />
               {permissions.canImport && (
                 <Link to="/servers/import">
                   <Button variant="secondary" size="md" icon="upload">
@@ -424,7 +448,7 @@ export function ServersPage() {
         )
       ) : error ? (
         <ErrorState
-          message={error instanceof Error ? error.message : "Failed to load servers"}
+          message={notice(error, "Could not load servers. Try again.")}
           onRetry={() => {
             void refetchServers();
           }}
@@ -468,7 +492,7 @@ export function ServersPage() {
               key={s.server_id}
               targetName={s.name}
               startedAt={s.updated_at}
-              timeoutSeconds={s.startup_timeout_seconds ?? 120}
+              timeoutSeconds={s.effective_startup_timeout_seconds ?? s.startup_timeout_seconds ?? 600}
               onCheckNow={async () => {
                 await refetchServers();
               }}
@@ -483,6 +507,8 @@ export function ServersPage() {
             loaderFilter={loaderFilter}
             onLoaderFilterChange={(val) => updateParams({ loader: val, page: null })}
             availableLoaders={availableLoaders}
+            exposureFilter={exposureFilter}
+            onExposureFilterChange={(val) => updateParams({ exposure: val, page: null })}
             modeFilter={modeFilter}
             onModeFilterChange={(val) => updateParams({ mode: val, page: null })}
             sortKey={sortKey}
@@ -514,15 +540,10 @@ export function ServersPage() {
             (() => {
               const showQuickDeploy =
                 serverList.length === 1 && !hasActiveFilters && permissions.canCreate;
-              const renderedCardCount = paginatedServers.length + (showQuickDeploy ? 1 : 0);
-              const cardsGridClass =
-                renderedCardCount <= 2
-                  ? "grid grid-cols-1 gap-5 md:grid-cols-2"
-                  : "grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3";
 
               return (
                 <div className="space-y-6">
-                  <div data-testid="servers-cards-grid" className={cardsGridClass}>
+                  <div data-testid="servers-cards-grid" className="grid max-w-[76rem] grid-cols-1 gap-4 2xl:max-w-none md:grid-cols-2 2xl:grid-cols-3">
                     {paginatedServers.map((s) => {
                       const isDeleting =
                         Boolean(deletingIds[s.server_id]) ||
@@ -535,6 +556,8 @@ export function ServersPage() {
                         <ServerCard
                           key={s.server_id}
                           server={s}
+                          canExpose={permissions.canViewExposure(s.server_id)}
+                          backupLabel={permissions.canViewBackups?.(s.server_id) ? backupLabels.get(s.server_id) : undefined}
                           telemetry={fleetMetrics.metricsByServerId[s.server_id]}
                           isDeleting={isDeleting}
                           isBusy={busyServerIds.has(s.server_id)}
@@ -542,9 +565,11 @@ export function ServersPage() {
                           copiedAddressId={copiedAddressId}
                           canPower={permissions.canPower(s.server_id)}
                           canFiles={permissions.canFiles(s.server_id)}
+                          canDelete={permissions.canDelete}
                           onStart={handleStart}
                           onStop={handleStop}
                           onRestart={handleRestart}
+                          onDelete={handleDeleteClick}
                           onRetryProvisioning={handleRetryProvisioning}
                           onCopyAddress={handleCopyAddress}
                         />
@@ -598,6 +623,8 @@ export function ServersPage() {
             <div className="space-y-4">
               <ServerListTable
                 servers={paginatedServers}
+                canExpose={permissions.canViewExposure}
+                backupLabel={(id) => permissions.canViewBackups?.(id) ? backupLabels.get(id) : undefined}
                 metricsByServerId={fleetMetrics.metricsByServerId}
                 deletingIds={deletingIds}
                 deleteTargetId={deleteTarget?.server_id ?? null}
@@ -606,6 +633,7 @@ export function ServersPage() {
                 now={now}
                 copiedAddressId={copiedAddressId}
                 canPower={permissions.canPower}
+                canFiles={permissions.canFiles}
                 canDelete={permissions.canDelete}
                 onStart={handleStart}
                 onStop={handleStop}
@@ -628,45 +656,18 @@ export function ServersPage() {
         </>
       )}
 
-      {/* Shared Delete Confirmation Dialog */}
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        title="Delete server?"
-        description={
-          deleteTarget
-            ? `This permanently deletes "${deleteTarget.name}" and all of its files and world data. This action cannot be undone.`
-            : undefined
-        }
-        confirmLabel={deleteServer.isPending ? "Deleting..." : "Delete"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={deleteServer.isPending}
-        onConfirm={handleConfirmDelete}
-        onCancel={() => {
-          if (deleteServer.isPending) return;
-          setDeleteTarget(null);
-        }}
-      />
+      {deleteTarget && (
+        <DeleteServerDialog
+          key={deleteTarget.server_id}
+          title="Delete server?"
+          serverName={deleteTarget.name}
+          confirmLabel="Delete"
+          isPending={deleteServer.isPending}
+          onConfirm={handleConfirmDelete}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
 
-      {/* Shared Stop Confirmation Dialog */}
-      <ConfirmDialog
-        open={stopTarget !== null}
-        title="Stop server?"
-        description={
-          stopTarget
-            ? `Are you sure you want to stop "${stopTarget.name}"? Active players will be safely disconnected.`
-            : undefined
-        }
-        confirmLabel={stopServer.isPending ? "Stopping..." : "Stop Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={stopServer.isPending}
-        onConfirm={handleConfirmStop}
-        onCancel={() => {
-          if (stopServer.isPending) return;
-          setStopTarget(null);
-        }}
-      />
     </div>
   );
 }

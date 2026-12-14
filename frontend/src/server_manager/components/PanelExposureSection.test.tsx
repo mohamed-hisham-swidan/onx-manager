@@ -111,6 +111,14 @@ describe("PanelExposureSection Component", () => {
     expect(screen.queryByText("Selected")).not.toBeInTheDocument();
   });
 
+  it("renders brand images for Cloudflare and playit method cards", async () => {
+    const { container } = renderPanelExposureSection();
+
+    expect(await screen.findByText("Panel Remote Access")).toBeInTheDocument();
+    expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
+  });
+
   it("renders Cloudflare card with Recommended badge, overflow protection, and checkmark selection without clipping Selected text", async () => {
     mockGetPanelExposure.mockResolvedValue({
       ...defaultPanelResponse,
@@ -147,6 +155,22 @@ describe("PanelExposureSection Component", () => {
       "https://one.dash.cloudflare.com/"
     );
     expect(mockSetPanelExposure).not.toHaveBeenCalled(); // No auto-save on card switch
+  });
+
+  it("toggles Cloudflare token visibility with the shared eye toggle", async () => {
+    renderPanelExposureSection();
+
+    expect(await screen.findByText("Local Only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Cloudflare/i }));
+
+    const tokenInput = await screen.findByLabelText(/Tunnel Token/i);
+    expect(tokenInput).toHaveAttribute("type", "password");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show token" }));
+    expect(tokenInput).toHaveAttribute("type", "text");
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide token" }));
+    expect(tokenInput).toHaveAttribute("type", "password");
   });
 
   it("T-74-03: cloudflare token form disables save button on empty or invalid token", async () => {
@@ -217,7 +241,7 @@ describe("PanelExposureSection Component", () => {
 
     renderPanelExposureSection();
 
-    expect(await screen.findByText("Live Public Panel Address")).toBeInTheDocument();
+    expect(await screen.findByText("Provider-reported Panel Address")).toBeInTheDocument();
     expect(screen.getByText("HTTPS (Encrypted)")).toBeInTheDocument();
     const link = screen.getByRole("link", { name: /https:\/\/panel\.example\.com/i });
     expect(link).toHaveAttribute("href", "https://panel.example.com");
@@ -447,7 +471,7 @@ describe("PanelExposureSection Component", () => {
     });
 
     expect(await screen.findByText("Active")).toBeInTheDocument();
-    expect(screen.getByText("Live Public Panel Address")).toBeInTheDocument();
+    expect(screen.getByText("Provider-reported Panel Address")).toBeInTheDocument();
   });
 
   it("T-74-21: reclaim required on cloudflare highlights token field and blocks resave until new token entered", async () => {
@@ -622,14 +646,20 @@ describe("PanelExposureSection Component", () => {
       desired_state: "ENABLED",
       status: "ERROR",
       error_code: "CGNAT_DETECTED",
-      error_message: "ISP CGNAT detected on WAN IP 100.64.10.2.",
-      fix_hint: "Switch to Cloudflare Tunnel or playit.gg.",
+      error_message:
+        "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+      fix_hint: "Check for upstream NAT or a VPN, or switch to playit.gg.",
     });
 
     renderPanelExposureSection();
 
     expect(await screen.findByText("CGNAT Detected")).toBeInTheDocument();
     expect(screen.getByText(/ISP CGNAT \/ Double-NAT Detected/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Use Cloudflare Tunnel/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Switch to Local Only/i })).toBeInTheDocument();
@@ -705,7 +735,7 @@ describe("PanelExposureSection Component", () => {
       const dialog = screen.getByRole("dialog");
       expect(dialog).toBeInTheDocument();
 
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60")!;
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay")!;
       expect(backdrop).toBeInTheDocument();
       fireEvent.click(backdrop);
       expect(screen.getByRole("dialog")).toBeInTheDocument();

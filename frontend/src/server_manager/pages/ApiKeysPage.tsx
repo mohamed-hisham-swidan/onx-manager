@@ -3,6 +3,7 @@ import { useApiKeys, useCreateApiKey, useRevokeApiKey } from "@/server_manager/h
 import { TableSkeleton } from "@/components/Skeleton";
 import { ErrorState } from "@/components/ui/States";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useClipboard } from "@/hooks/useClipboard";
@@ -10,8 +11,58 @@ import { toast } from "@/stores/toastStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 import { useSettingsPermissions } from "@/server_manager/components/settings/settingsModel";
 
-export function ApiKeysPage() {
-  const { data: apiKeys, isLoading, error } = useApiKeys();
+const powerActions = ["start", "stop", "restart"];
+
+function ApiKeyGuide() {
+  const { copy } = useClipboard();
+  const base = window.location.origin;
+  return (
+    <details className="rounded-xl border border-border-subtle bg-surface-card text-sm text-text-primary">
+      <summary className="cursor-pointer px-4 py-3 font-medium">How to Use API Keys (Scripts &amp; Discord Bots)</summary>
+      <div className="space-y-4 px-4 pb-4 text-sm leading-relaxed">
+        <p>Send the key from your script or Discord bot. No browser cookies or CSRF tokens are needed.</p>
+        <dl className="grid gap-x-5 gap-y-1 rounded-lg bg-surface-page px-3 py-2 sm:grid-cols-[auto_1fr]">
+          <dt>Base URL</dt>
+          <dd className="break-all"><code>{base}</code></dd>
+          <dt>Header</dt>
+          <dd className="break-words"><code>Authorization: Bearer &lt;your-api-key&gt;</code></dd>
+        </dl>
+        <section className="space-y-1">
+          <h2 className="font-semibold">Choose the least access your bot needs</h2>
+          <dl className="grid gap-x-5 gap-y-2 sm:grid-cols-[auto_1fr]">
+            <dt>Status bot</dt>
+            <dd><code>server:read</code> is included with every key created here.</dd>
+            <dt>Power controls</dt>
+            <dd>Add only the actions you use: <code>server:start</code>, <code>server:stop</code> or <code>server:restart</code>.</dd>
+            <dt>Console commands</dt>
+            <dd>Commands require broader <code>server:write</code> access, not offered by this form. Keep it off status and power bots.</dd>
+          </dl>
+        </section>
+        <p>Store the key as <code>ONX_API_KEY</code> on the bot host, never in source code or Discord messages.
+          Use HTTPS outside localhost. Run List servers, then set <code>SERVER_ID</code> to the server’s ID before using a power command.</p>
+        {["list", ...powerActions].map((action) => {
+          const list = action === "list";
+          const label = list ? "List servers" : `${action[0].toUpperCase()}${action.slice(1)} server`;
+          const path = list ? "" : `/$SERVER_ID/${action}`;
+          const command = `curl -fsS ${list ? "" : "-X POST "}-H "Authorization: Bearer $ONX_API_KEY" "${base}/api/v1/servers${path}"`;
+          return (
+            <div key={action} className="flex items-center gap-3 rounded-lg bg-surface-page px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-text-primary">{label}</p>
+                <code className="wrap-anywhere text-xs">{command}</code>
+              </div>
+              <Button type="button" icon="copy" size="xs" variant="secondary" aria-label={`Copy ${label}`}
+                onClick={() => void copy(command, "Command copied")}>Copy</Button>
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
+export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
+  const { data: apiKeys, isLoading, error, refetch } = useApiKeys();
   const createApiKey = useCreateApiKey();
   const revokeApiKey = useRevokeApiKey();
   const { copy } = useClipboard();
@@ -36,7 +87,11 @@ export function ApiKeysPage() {
       return;
     }
     try {
-      const result = await createApiKey.mutateAsync({ name: trimmed });
+      const permissions = ["server:read"];
+      for (const action of new FormData(e.currentTarget).getAll("power")) {
+        permissions.push(`server:${action}`);
+      }
+      const result = await createApiKey.mutateAsync({ name: trimmed, permissions });
       if (result.key) setNewKeyValue(result.key);
       setKeyName("");
       setShowCreate(false);
@@ -63,44 +118,49 @@ export function ApiKeysPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold text-text-primary">API Keys</h2>
-          <p className="text-sm text-text-muted mt-0.5">
-            Tokens for Discord bots, scripts, and CI/CD.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {!canManageApiKeys && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-muted px-3 py-1 text-xs font-medium text-text-muted">
-              <Icon name="lock" size={12} />
-              Read-only access
-            </span>
-          )}
-          {showHeaderAction && (
-            <Button
-              type="button"
-              variant={showCreate ? "outline" : "primary"}
-              size="sm"
-              icon={showCreate ? "x" : "plus"}
-              disabled={!canManageApiKeys}
-              onClick={() => {
-                setShowCreate((prev) => !prev);
-                setFormError(null);
-              }}
-            >
-              {showCreate ? "Cancel" : "Create Key"}
-            </Button>
-          )}
-        </div>
-      </div>
+      <PageHeader
+        as={embedded ? "h2" : "h1"}
+        title="API Keys"
+        description="Tokens for Discord bots, scripts, and CI/CD."
+        icon="key"
+        actions={(!canManageApiKeys || showHeaderAction) && (
+          <>
+            {!canManageApiKeys && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-muted px-3 py-1 text-xs font-medium text-text-muted">
+                <Icon name="lock" size={12} />
+                Read-only access
+              </span>
+            )}
+            {showHeaderAction && (
+              <Button
+                type="button"
+                variant={showCreate ? "outline" : "primary"}
+                size="sm"
+                icon={showCreate ? "x" : "plus"}
+                disabled={!canManageApiKeys}
+                onClick={() => {
+                  setShowCreate((prev) => !prev);
+                  setFormError(null);
+                }}
+              >
+                {showCreate ? "Cancel" : "Create Key"}
+              </Button>
+            )}
+          </>
+        )}
+      />
+
+      <ApiKeyGuide />
 
       {isLoading ? (
         <TableSkeleton rows={4} cols={4} />
       ) : (
         <div className="space-y-4">
           {error && (
-            <ErrorState message={error instanceof Error ? error.message : "Failed to load API keys"} />
+            <ErrorState
+              message={error instanceof Error ? error.message : "Failed to load API keys"}
+              onRetry={() => void refetch()}
+            />
           )}
 
           {showCreate && (
@@ -130,6 +190,15 @@ export function ApiKeysPage() {
                   {createApiKey.isPending ? "Creating..." : "Create"}
                 </Button>
               </div>
+              <fieldset className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-text-secondary">
+                <legend className="mb-2 font-medium text-text-primary">Server access · Read included</legend>
+                {powerActions.map((action) => (
+                  <label key={action} className="flex items-center gap-1.5 capitalize">
+                    <input type="checkbox" name="power" value={action} />
+                    {action}
+                  </label>
+                ))}
+              </fieldset>
               {formError && <p className="text-xs text-status-danger">{formError}</p>}
             </form>
           )}
@@ -217,7 +286,7 @@ export function ApiKeysPage() {
               </table>
             </div>
           ) : (
-            !error && (
+            !error && !showCreate && (
               <div className="rounded-xl border border-border-subtle bg-surface-card p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
                 <div>
                   <p className="text-sm font-medium text-text-primary">No API keys</p>

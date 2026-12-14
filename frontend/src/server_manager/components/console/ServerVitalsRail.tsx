@@ -1,14 +1,13 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Sparkline } from "@/server_manager/components/Sparkline";
 import { useClipboard } from "@/hooks/useClipboard";
 import { resolveAccessAddress } from "@/server_manager/utils/accessAddress";
 import { resolveJoinAddress } from "@/server_manager/components/servers/serversUtils";
 import { OnlinePlayersCard } from "./OnlinePlayersCard";
-import type {
-  MetricsSnapshot,
-  ServerHealthStatusResponse,
-} from "@/services/api";
+import { useQuery } from "@tanstack/react-query";
+import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
 import type {
   RuntimeDiagnosticsResponse,
   ServerDetailResponse,
@@ -22,16 +21,13 @@ export interface ServerVitalsRailProps {
   isBranchView: boolean;
   branchGamePort?: number | null;
   isRunning: boolean;
+  isStarting?: boolean;
+  branchUptimeSeconds?: number | null;
   runtime?: RuntimeDiagnosticsResponse | null;
   metrics?: MetricsSnapshot[];
   exposure?: ServerExposureResponse | null;
-  healthStatus?: ServerHealthStatusResponse | null;
-  supportsModpacks: boolean;
   canConsole: boolean;
-  canWrite: boolean;
-  onOpenDiagnostics: () => void;
-  onOpenModpackWizard: () => void;
-  onOpenSafeUpgradeWizard: () => void;
+  onOpenRuntimeInfo: () => void;
 }
 
 function formatDetailedUptime(seconds: number): string {
@@ -103,14 +99,12 @@ function getCpuTone(cpuPercent: number | null): {
 
 function getRamTone(ramPercent: number | null): {
   textClass: string;
-  barClass: string;
   colorVar: string;
   fillVar: string;
 } {
   if (ramPercent == null) {
     return {
       textClass: "text-text-muted",
-      barClass: "bg-status-info",
       colorVar: "var(--status-info)",
       fillVar: "var(--status-info-bg)",
     };
@@ -118,7 +112,6 @@ function getRamTone(ramPercent: number | null): {
   if (ramPercent >= 90) {
     return {
       textClass: "text-status-danger",
-      barClass: "bg-status-danger",
       colorVar: "var(--status-danger)",
       fillVar: "var(--status-danger-bg)",
     };
@@ -126,60 +119,70 @@ function getRamTone(ramPercent: number | null): {
   if (ramPercent >= 75) {
     return {
       textClass: "text-status-warning",
-      barClass: "bg-status-warning",
       colorVar: "var(--status-warning)",
       fillVar: "var(--status-warning-bg)",
     };
   }
   return {
     textClass: "text-status-success",
-    barClass: "bg-status-success",
     colorVar: "var(--status-success)",
     fillVar: "var(--status-success-bg)",
   };
 }
 
-function getHealthBadgeTone(status: string): string {
-  switch (status) {
-    case "healthy":
-      return "bg-status-success-bg text-status-success border-status-success-border";
-    case "warning":
-      return "bg-status-warning-bg text-status-warning border-status-warning-border";
-    case "critical":
-    case "broken":
-      return "bg-status-danger-bg text-status-danger border-status-danger-border";
-    default:
-      return "bg-surface-muted text-text-secondary border-border-subtle";
-  }
+function JoinCheck({ serverId, branch, address, method }: {
+  serverId: string;
+  branch?: string;
+  address: string;
+  method: ServerExposureResponse["method"];
+}) {
+  const check = useQuery({
+    queryKey: [...queryKeys.exposure.server(serverId, branch), "join-check", method, address],
+    queryFn: async () => {
+      const route = await createAuthenticatedApi().getServerExposure(serverId, branch, true);
+      // DNS/SRV may resolve to a different host. Match the configured route, not the resolved IP.
+      if (route.method !== method || javaAddress(route) !== address) return null;
+      return route.reachability ?? null;
+    },
+    refetchInterval: 15_000,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+  const result = check.data;
+  const failed = result?.reachable === false || result?.state === "unreachable" ||
+    result?.state === "server_offline" || result?.probe_reason === "dns_lookup_failed";
+  const state = check.isError || check.isPaused ? "Check unavailable"
+    : check.isPending ? "Checking…"
+    : failed ? "Connection broken"
+    : result?.probe_reason === "dns_pending" ? "Waiting for DNS"
+    : result?.reachable === true ? "Reachable" : "Not verified";
+  const latency = state === "Reachable" && result?.latency_ms != null
+    ? " · " + Math.round(result.latency_ms) + " ms" : "";
+  return (
+    <span role="status" data-testid="server-health-badge"
+      title={"Minecraft status from the panel host every 15 seconds. " +
+        (check.isError || check.isPaused ? "Check unavailable." : result?.summary ?? "")}
+      className={"inline-flex items-center gap-1.5 text-xs font-medium " + (
+        state === "Reachable" ? "text-status-success" : state === "Connection broken"
+          ? "text-status-danger" : "text-text-secondary"
+      )}>
+      <span className="size-1.5 rounded-full bg-current" />{state}{latency}
+    </span>
+  );
 }
 
-export function ServerVitalsRail({
-  server,
-  serverId,
-  branch,
-  isBranchView,
-  branchGamePort,
+function javaAddress(exposure?: ServerExposureResponse | null) {
+  return exposure?.targets.find((t) => t.service_type === "java" && t.protocol === "tcp")?.public_address?.trim();
+}
+
+const LiveUptimeText = memo(function LiveUptimeText({
+  baseUptimeSeconds,
   isRunning,
-  runtime,
-  metrics,
-  exposure,
-  healthStatus,
-  supportsModpacks,
-  canConsole,
-  canWrite,
-  onOpenDiagnostics,
-  onOpenModpackWizard,
-  onOpenSafeUpgradeWizard,
-}: ServerVitalsRailProps) {
-  const { copy } = useClipboard();
-
-  // Live 1-second ticking uptime seeded from runtime or server detail
-  const baseUptimeSeconds = !isBranchView && isRunning
-    ? (runtime?.uptime_seconds && runtime.uptime_seconds > 0
-        ? runtime.uptime_seconds
-        : (server.uptime_seconds ?? 0))
-    : 0;
-
+}: {
+  baseUptimeSeconds: number;
+  isRunning: boolean;
+}) {
   const [tickState, setTickState] = useState<{ base: number; offset: number }>({
     base: baseUptimeSeconds,
     offset: 0,
@@ -201,20 +204,51 @@ export function ServerVitalsRail({
   const liveUptimeSeconds =
     isRunning && baseUptimeSeconds > 0 ? baseUptimeSeconds + elapsedOffset : 0;
 
-  // Canonical Join Address (never leaks 172.17.x.x or 0.0.0.0)
-  const resolvedAccess = resolveAccessAddress(server, exposure);
-  const fallbackJoin = resolveJoinAddress(server);
-  const joinAddress = isBranchView
-    ? exposure?.targets?.[0]?.public_address ||
-      (branchGamePort ? `localhost:${branchGamePort}` : "—")
-    : resolvedAccess.address ?? fallbackJoin.address;
-  const isPublicAddress = isBranchView
-    ? Boolean(exposure?.targets?.[0]?.public_address)
-    : resolvedAccess.kind === "playit" ||
-      resolvedAccess.kind === "cloudflare" ||
-      fallbackJoin.isPublic;
+  return (
+    <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
+      {liveUptimeSeconds > 0 ? formatDetailedUptime(liveUptimeSeconds) : "—"}
+    </p>
+  );
+});
 
-  // Real numeric Server Port (NEVER the Docker bridge IP!)
+export function ServerVitalsRail({
+  server,
+  serverId,
+  branch,
+  isBranchView,
+  branchGamePort,
+  isRunning,
+  isStarting = !isBranchView && server.status === "starting",
+  branchUptimeSeconds,
+  runtime,
+  metrics,
+  exposure,
+  canConsole,
+  onOpenRuntimeInfo,
+}: ServerVitalsRailProps) {
+  const { copy } = useClipboard();
+
+  // Live 1-second ticking uptime seeded from runtime or server detail
+  const baseUptimeSeconds = !isRunning ? 0 : isBranchView
+    ? branchUptimeSeconds || runtime?.uptime_seconds || 0
+    : runtime?.uptime_seconds || server.uptime_seconds || 0;
+
+  // Canonical Join Address (never leaks 172.17.x.x or 0.0.0.0)
+  const publicAddress = (!isBranchView || isRunning || isStarting) && exposure?.desired_state === "ENABLED" && exposure.aggregate_status === "ACTIVE" ? javaAddress(exposure) : null;
+  const resolvedAccess = resolveAccessAddress(server);
+  const fallbackJoin = resolveJoinAddress(server);
+  const joinAddress = publicAddress || (isBranchView
+    ? (branchGamePort ? `localhost:${branchGamePort}` : "—")
+    : resolvedAccess.address ?? fallbackJoin.address);
+  const isPublicAddress = publicAddress || (!isBranchView && (resolvedAccess.kind === "playit" ||
+    resolvedAccess.kind === "cloudflare" || fallbackJoin.isPublic));
+  const routeFailed = exposure?.desired_state === "ENABLED" && exposure.aggregate_status === "ERROR";
+  const canProbe = isRunning && publicAddress && exposure?.method !== "cloudflare_tcp" &&
+    exposure?.aggregate_status !== "STARTING";
+
+  const hidePort = exposure?.desired_state === "ENABLED"
+    ? exposure.method === "playit"
+    : !isBranchView && resolvedAccess.kind === "playit";
   const displayPort = isBranchView
     ? branchGamePort
       ? String(branchGamePort)
@@ -222,8 +256,11 @@ export function ServerVitalsRail({
     : String(server.deployment_port ?? server.port);
 
   // Metrics & Sparklines
+  // Stream live container CPU/RAM metrics during both `running` and `starting`,
+  // while keeping Uptime, TPS, and Online Players strictly gated until `running`.
+  const showContainerMetrics = isRunning || isStarting;
   const sortedMetrics =
-    !isBranchView && isRunning && metrics?.length
+    showContainerMetrics && metrics?.length
       ? [...metrics].sort((a, b) => {
           const ta = Date.parse(a.timestamp);
           const tb = Date.parse(b.timestamp);
@@ -238,9 +275,11 @@ export function ServerVitalsRail({
   const rawRamData = sortedMetrics.map((m) => m.ram_used_mb);
   const ramData = sanitizeRamSeries(rawRamData);
   const cpuData = sortedMetrics.map((m) => m.cpu_percent);
-  const tpsData = sortedMetrics
-    .map((m) => m.tps)
-    .filter((t): t is number => t != null);
+  const tpsData = isRunning
+    ? sortedMetrics
+        .map((m) => m.tps)
+        .filter((t): t is number => t != null)
+    : [];
 
   const maxMemoryMb = server.max_memory_mb > 0 ? server.max_memory_mb : 2048;
   const effectiveRamMb =
@@ -255,44 +294,39 @@ export function ServerVitalsRail({
 
   const cpuTone = getCpuTone(currentMetric?.cpu_percent ?? null);
   const ramTone = getRamTone(ramPercent);
-  const hasLiveTps = !isBranchView && isRunning && currentMetric?.tps != null;
+  const hasLiveTps = isRunning && currentMetric?.tps != null;
   const conflictCount = runtime?.owner_conflicts?.length ?? 0;
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div
+      data-testid="server-vitals-grid"
+      className="grid min-w-0 gap-2 lg:max-[1480px]:grid-cols-[minmax(18rem,1fr)_minmax(0,2fr)]"
+    >
       {/* Card 1: Connection & Health */}
       <div
         data-testid="connection-health-card"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card px-3 py-2 space-y-1"
       >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="globe" size={14} className="text-accent-primary" />
-            <span>Connection &amp; Health</span>
+            <span>{isPublicAddress ? "Public connection" : "Connection"}</span>
           </h3>
-          {!isBranchView && healthStatus && healthStatus.status !== "unknown" && (
-            <span
-              data-testid="server-health-badge"
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize ${getHealthBadgeTone(
-                healthStatus.status,
-              )}`}
-              title={
-                healthStatus.contributing_factors?.length
-                  ? healthStatus.contributing_factors.join(" • ")
-                  : `Health: ${healthStatus.status}`
-              }
-            >
-              {healthStatus.status}
+          {canProbe && exposure && publicAddress ? (
+            <JoinCheck serverId={serverId} branch={branch} method={exposure.method} address={publicAddress} />
+          ) : (
+            <span data-testid="server-health-badge" className={"text-xs font-medium " +
+              (isRunning && routeFailed ? "text-status-danger" : "text-text-muted")}>
+              {isStarting ? "Starting" : !isRunning ? "Offline" : routeFailed ? "Connection broken"
+                : exposure?.aggregate_status === "STARTING" ? "Connecting…"
+                : isPublicAddress ? "Not verified" : "Local only"}
             </span>
           )}
         </div>
 
         {/* Join Address Row */}
-        <div className="rounded-lg border border-border-subtle bg-surface-muted px-3 py-2 flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-              <span>{isPublicAddress ? "Public Join Address" : "Join Address"}</span>
-            </div>
             <p
               data-testid="vitals-join-address"
               className="font-mono text-xs font-bold text-text-primary truncate mt-0.5"
@@ -316,42 +350,42 @@ export function ServerVitalsRail({
         </div>
 
         {/* Port & Uptime 2-Column Compact Grid */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <div
-            data-testid="server-port-widget"
-            className="rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-2"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                Server Port
-              </span>
-              {displayPort !== "Unallocated" && (
-                <button
-                  type="button"
-                  onClick={() => copy(displayPort, "Port copied to clipboard")}
-                  className="p-0.5 rounded text-text-muted hover:text-text-primary transition-colors cursor-pointer"
-                  title="Copy server port"
-                  aria-label="Copy server port"
-                >
-                  <Icon name="copy" size={11} />
-                </button>
-              )}
+        <div className={`grid gap-2.5 ${hidePort ? "" : "grid-cols-2"}`}>
+          {!hidePort && (
+            <div
+              data-testid="server-port-widget"
+              className="min-w-0"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                  Server Port
+                </span>
+                {displayPort !== "Unallocated" && (
+                  <button
+                    type="button"
+                    onClick={() => copy(displayPort, "Port copied to clipboard")}
+                    className="p-0.5 rounded text-text-muted hover:text-text-primary transition-colors cursor-pointer"
+                    title="Copy server port"
+                    aria-label="Copy server port"
+                  >
+                    <Icon name="copy" size={11} />
+                  </button>
+                )}
+              </div>
+              <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
+                {displayPort}
+              </p>
             </div>
-            <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
-              {displayPort}
-            </p>
-          </div>
+          )}
 
           <div
             data-testid="server-uptime-widget"
-            className="rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-2"
+            className="min-w-0"
           >
             <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted block">
               Uptime
             </span>
-            <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
-              {liveUptimeSeconds > 0 ? formatDetailedUptime(liveUptimeSeconds) : "—"}
-            </p>
+            <LiveUptimeText baseUptimeSeconds={baseUptimeSeconds} isRunning={isRunning} />
           </div>
         </div>
 
@@ -360,7 +394,7 @@ export function ServerVitalsRail({
           <button
             type="button"
             data-testid="runtime-conflict-alert"
-            onClick={onOpenDiagnostics}
+            onClick={onOpenRuntimeInfo}
             className="w-full flex items-center justify-between gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg px-2.5 py-1.5 text-[11px] font-medium text-status-warning hover:opacity-90 transition-opacity cursor-pointer"
           >
             <span className="flex items-center gap-1.5 truncate">
@@ -377,21 +411,28 @@ export function ServerVitalsRail({
       {/* Card 2: Unified Live Performance Card */}
       <div
         data-testid="live-performance-card"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3.5"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card px-3 py-2 space-y-2"
       >
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="activity" size={14} className="text-accent-primary" />
             <span>Live Performance</span>
           </h3>
-          <span className="font-mono text-[10px] text-text-muted">
-            {server.min_memory_mb}–{server.max_memory_mb} MB
-          </span>
+            <OnlinePlayersCard
+              key={`${serverId}:${branch}`}
+              serverId={serverId}
+              branch={branch}
+              isRunning={isRunning}
+              livePlayersCount={isRunning ? currentMetric?.players ?? null : null}
+              maxPlayers={server.max_players}
+              canConsole={canConsole}
+            />
         </div>
 
+        <div className="grid gap-4 lg:max-[1480px]:grid-cols-3 lg:max-[1480px]:divide-x lg:max-[1480px]:divide-border-subtle lg:max-[1480px]:[&>div:not(:first-child)]:pl-4">
         {/* CPU Row */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="cpu" size={13} className={cpuTone.textClass} />
               <span>CPU Usage</span>
@@ -406,16 +447,16 @@ export function ServerVitalsRail({
             fillColor={cpuTone.fillVar}
             minDomain={0}
             maxDomain={Math.max(100, ...cpuData, 100)}
-            height={22}
+            height={18}
           />
         </div>
 
         {/* RAM Row */}
-        <div className="space-y-1.5 pt-2.5 border-t border-border-subtle/60">
-          <div className="flex items-center justify-between text-xs">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="hard-drive" size={13} className={ramTone.textClass} />
-              <span>RAM Usage</span>
+              <span title={`Allocated memory: ${server.min_memory_mb}–${server.max_memory_mb} MB`}>RAM Usage</span>
             </span>
             <span className={`font-mono font-bold tabular-nums ${ramTone.textClass}`}>
               {effectiveRamMb != null
@@ -425,29 +466,22 @@ export function ServerVitalsRail({
                 : "—"}
             </span>
           </div>
-          {/* Inset heap utilization bar (bg-surface-muted track inside bg-surface-card) */}
-          <div className="h-1.5 w-full rounded-full bg-surface-muted overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${ramTone.barClass}`}
-              style={{ width: `${ramPercent ?? 0}%` }}
-            />
-          </div>
           <Sparkline
             data={ramData}
             color={ramTone.colorVar}
             fillColor={ramTone.fillVar}
             minDomain={0}
             maxDomain={maxMemoryMb}
-            height={22}
+            height={18}
           />
         </div>
 
         {/* TPS Row */}
-        <div className="space-y-1.5 pt-2.5 border-t border-border-subtle/60">
-          <div className="flex items-center justify-between text-xs">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="activity" size={13} className="text-status-success" />
-              <span>TPS &amp; Tick Rate</span>
+              <span>Server TPS</span>
             </span>
             <span
               data-testid="tps-usage-value"
@@ -461,9 +495,7 @@ export function ServerVitalsRail({
                   : "text-text-muted"
               }`}
             >
-              {hasLiveTps
-                ? `${currentMetric.tps!.toFixed(1)} (${Math.min(100, Math.round((currentMetric.tps! / 20) * 100))}%)`
-                : "—"}
+              {hasLiveTps ? `${currentMetric.tps!.toFixed(1)} TPS` : "— TPS"}
             </span>
           </div>
           <Sparkline
@@ -484,67 +516,12 @@ export function ServerVitalsRail({
             }
             minDomain={0}
             maxDomain={20}
-            height={22}
+            height={18}
           />
+        </div>
         </div>
       </div>
 
-      {/* Card 3: Online Players */}
-      {!isBranchView && (
-        <OnlinePlayersCard
-          serverId={serverId}
-          branch={branch}
-          isRunning={isRunning}
-          livePlayersCount={currentMetric?.players ?? null}
-          maxPlayers={server.max_players}
-          canConsole={canConsole}
-        />
-      )}
-
-      {/* Card 4: Maintenance & Diagnostics */}
-      <div
-        data-testid="modpack-upgrade-quick-actions"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-2"
-      >
-        <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
-          <Icon name="sliders" size={14} className="text-accent-primary" />
-          <span>Maintenance &amp; Diagnostics</span>
-        </h3>
-
-        <button
-          type="button"
-          data-testid="open-diagnostics-drawer-btn"
-          onClick={onOpenDiagnostics}
-          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-muted px-3 py-2 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
-        >
-          <Icon name="info" size={14} />
-          <span>Runtime &amp; Server Info</span>
-        </button>
-
-        {canWrite && supportsModpacks && (
-          <button
-            type="button"
-            data-testid="detail-open-modpack-wizard-btn"
-            onClick={onOpenModpackWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
-          >
-            <Icon name="download" size={14} />
-            <span>Install Modpack</span>
-          </button>
-        )}
-
-        {canWrite && (
-          <button
-            type="button"
-            data-testid="detail-open-safe-upgrade-wizard-btn"
-            onClick={onOpenSafeUpgradeWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
-          >
-            <Icon name="restart" size={14} />
-            <span>Change Version</span>
-          </button>
-        )}
-      </div>
     </div>
   );
 }

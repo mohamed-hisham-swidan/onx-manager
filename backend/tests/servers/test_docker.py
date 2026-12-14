@@ -11,9 +11,7 @@ import inspect
 import json
 import os
 import posixpath
-import shlex
 import sys
-import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -91,6 +89,7 @@ from app.modules.server.infrastructure.providers.base import (
 from app.modules.server.infrastructure.providers.docker import (
     DockerProvider,
     _compute_config_fingerprint,
+    _compute_jvm_args_digest,
     _extract_container_ip_from_inspect,
     _inspect_hardening_compliance,
     build_docker_server_cmd,
@@ -100,7 +99,6 @@ from app.modules.server.infrastructure.providers.docker import (
     resolve_dood_rcon_endpoint,
     resolve_host_mount_path,
 )
-from app.modules.server.infrastructure.providers.remote import SSHProvider
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     build_branch_docker_create_args,
 )
@@ -189,6 +187,7 @@ class TestDockerProviderContract:
                 (0, ""),
                 (0, ""),
                 (0, "4567\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
             ]
             result = await provider.start(
                 server_id="paper-srv",
@@ -260,7 +259,13 @@ class TestDockerProviderContract:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,
         ):
-            mock_docker.side_effect = [(1, "No such container"), (0, ""), (0, ""), (0, "5678\n")]
+            mock_docker.side_effect = [
+                (1, "No such container"),
+                (0, ""),
+                (0, ""),
+                (0, "5678\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             res = await provider.start(
                 server_id="forge-srv",
                 config={
@@ -297,7 +302,13 @@ class TestDockerProviderContract:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_legacy,
         ):
-            mock_legacy.side_effect = [(1, "No such container"), (0, ""), (0, ""), (0, "6789\n")]
+            mock_legacy.side_effect = [
+                (1, "No such container"),
+                (0, ""),
+                (0, ""),
+                (0, "6789\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             await provider.start(
                 server_id="forge-legacy",
                 config={"image": "eclipse-temurin:17-jre-jammy", "port": 25571},
@@ -478,37 +489,66 @@ class TestDockerProviderContract:
         provider = DockerProvider()
         handle = ServerHandle(provider="docker", server_id="s1", external_id="onx-s1")
 
+        running_obs = (
+            ServerRuntimeStatus.RUNNING,
+            "a" * 64,
+            "2026-01-01T00:00:00Z",
+        )
+        stopped_obs = (
+            ServerRuntimeStatus.STOPPED,
+            "a" * 64,
+            "2026-01-01T00:00:00Z",
+        )
+
         # Force stop -> kill; graceful RCON -> no docker stop; RCON fail -> docker stop -t 30
-        with patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk:
+        with (
+            patch.object(
+                provider, "_observe_runtime", AsyncMock(side_effect=[running_obs, stopped_obs])
+            ),
+            patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk,
+        ):
             await provider.stop(handle, force=True)
-            mk.assert_any_await("kill", "onx-s1")
+            mk.assert_any_await("kill", "a" * 64)
 
         with (
-            patch.object(provider, "execute_command", AsyncMock()) as m_exec,
-            patch.object(provider, "status", AsyncMock(return_value=ServerRuntimeStatus.STOPPED)),
+            patch.object(
+                provider,
+                "_observe_runtime",
+                AsyncMock(side_effect=[running_obs, running_obs, stopped_obs]),
+            ),
+            patch.object(
+                provider, "execute_command", AsyncMock(return_value="Saved the game")
+            ) as m_exec,
             patch.object(provider, "_docker_command", AsyncMock()) as mk,
         ):
             await provider.stop(handle, force=False)
-            m_exec.assert_awaited_once_with(handle, "stop")
+            assert [c.args[1] for c in m_exec.await_args_list] == ["save-all flush", "stop"]
             mk.assert_not_called()
 
         with (
+            patch.object(
+                provider, "_observe_runtime", AsyncMock(side_effect=[running_obs, stopped_obs])
+            ),
             patch.object(provider, "execute_command", AsyncMock(side_effect=RuntimeError("rcon"))),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk,
+            pytest.raises(RuntimeError, match="rcon"),
         ):
             await provider.stop(handle, force=False)
-            mk.assert_any_await("stop", "-t", "30", "onx-s1")
+            mk.assert_not_called()
 
         # Exit timeout failures raise ProviderError; missing container degrades gracefully
         with (
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, "killed"))),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=False)),
-            pytest.raises(ProviderError, match="did not exit after docker kill"),
+            patch.object(provider, "_wait_for_container_exit", AsyncMock(side_effect=TimeoutError)),
+            pytest.raises(ProviderError, match="exit is unconfirmed"),
         ):
             await provider.stop(handle, force=True)
 
         with patch.object(
-            provider, "_docker_command", AsyncMock(return_value=(1, "Error: No such container"))
+            provider,
+            "_docker_command",
+            AsyncMock(return_value=(1, "Error: No such container: onx-s1")),
         ):
             await provider.stop(handle, force=True)
 
@@ -640,25 +680,71 @@ class TestDockerProviderContract:
                 diag = await provider.collect_diagnostics(handle)
                 assert diag.failure_code == exp_code
 
-        # Status matrix
+        # Status matrix (structured Docker inspect format)
+        import json as _json
+
+        cid = "a" * 64
+        labels = _json.dumps({"com.onx-manager.server_id": "s1"})
+        base_exited = {
+            "Status": "exited",
+            "Running": False,
+            "Paused": False,
+            "Restarting": False,
+            "StartedAt": "2026-01-01T00:00:00Z",
+        }
         with patch.object(provider, "_docker_command", AsyncMock()) as mk:
-            for out, exp in [
-                ("exited 0 false\n", ServerRuntimeStatus.STOPPED),
-                ("exited 137\n", ServerRuntimeStatus.STOPPED),
-                ("exited 143 false\n", ServerRuntimeStatus.STOPPED),
-                ("exited 0 true\n", ServerRuntimeStatus.ERROR),
-                ("exited 1 false\n", ServerRuntimeStatus.ERROR),
-                ("running 0 false\n", ServerRuntimeStatus.RUNNING),
+            for state_obj, exp in [
+                ({**base_exited, "ExitCode": 0, "OOMKilled": False}, ServerRuntimeStatus.STOPPED),
+                (
+                    {**base_exited, "ExitCode": 137, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 143, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 0, "OOMKilled": True},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 1, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {
+                        "Status": "running",
+                        "Running": True,
+                        "Paused": False,
+                        "Restarting": False,
+                        "ExitCode": 0,
+                        "OOMKilled": False,
+                        "StartedAt": "2026-01-01T00:00:00Z",
+                    },
+                    ServerRuntimeStatus.RUNNING,
+                ),
             ]:
-                mk.return_value = (0, out)
+                mk.return_value = (0, f"{cid}|{labels}|{_json.dumps(state_obj)}\n")
                 assert await provider.status(handle) == exp
 
         # wait_ready success vs crash
+        running_state = _json.dumps(
+            {
+                "Status": "running",
+                "Running": True,
+                "Paused": False,
+                "Restarting": False,
+                "ExitCode": 0,
+                "OOMKilled": False,
+                "StartedAt": "2026-01-01T00:00:00Z",
+            }
+        )
+
         async def _ready_cmd(*a: Any, **_kw: Any) -> tuple[int, str]:
             if "logs" in a:
                 return (0, "[00:00:10 INFO] Done (10.234s)! For help, type help\n")
             if "inspect" in a:
-                return (0, "running 0\n")
+                return (0, f"{cid}|{labels}|{running_state}\n")
             return (0, "")
 
         with patch.object(provider, "_docker_command", side_effect=_ready_cmd):
@@ -673,6 +759,47 @@ class TestDockerProviderContract:
 
 
 # ── Container adoption, fingerprint & DooD path / compose policy ─────────────
+
+
+def _fp_kwargs(**overrides: object) -> dict:
+    kwargs: dict = {
+        "image": "eclipse-temurin:21-jre-jammy",
+        "memory_min": 1024,
+        "memory_max": 2048,
+        "cpu_cores": 0,
+        "cpu_affinity": "",
+        "ports": ["25565:25565"],
+        "mounts": ["/data"],
+        "env": {},
+        "cmd": ["java", "@/data/user_jvm_args.txt", "nogui"],
+        "user": "1000:1000",
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "pids_limit": 2048,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_jvm_args_digest_changes_fingerprint(tmp_path) -> None:
+    srv_dir = tmp_path / "srv-jvm-fp"
+    srv_dir.mkdir(parents=True)
+    (srv_dir / "user_jvm_args.txt").write_text("-Xms1024M\n-Xmx2048M\n-XX:+UseG1GC\n")
+
+    digest_a = _compute_jvm_args_digest(
+        server_dir=str(srv_dir), jvm_flags=["-XX:+UseG1GC"]
+    )
+    digest_b = _compute_jvm_args_digest(
+        server_dir=str(srv_dir), jvm_flags=["-XX:+UseZGC"]
+    )
+    assert digest_a and digest_b and digest_a != digest_b
+    assert _compute_jvm_args_digest(server_dir=str(srv_dir), jvm_flags=["-XX:+UseG1GC"]) == digest_a
+    assert _compute_jvm_args_digest(server_dir=None, jvm_flags=None) == ""
+
+    fp_plain = _compute_config_fingerprint(**_fp_kwargs())
+    fp_a = _compute_config_fingerprint(**_fp_kwargs(jvm_digest=digest_a))
+    fp_b = _compute_config_fingerprint(**_fp_kwargs(jvm_digest=digest_b))
+    assert len({fp_plain, fp_a, fp_b}) == 3
 
 
 class TestDockerAdoptionAndDooD:
@@ -696,6 +823,10 @@ class TestDockerAdoptionAndDooD:
             image="eclipse-temurin:21-jre-jammy",
             force_itzg_entrypoint=True,
         )
+        from app.core.container_hardening import apply_non_root_tmp_env
+
+        expected_env: dict[str, str] = {}
+        apply_non_root_tmp_env(expected_env)
         host_mount = resolve_host_mount_path(str(srv_dir))
         fp = _compute_config_fingerprint(
             image="eclipse-temurin:21-jre-jammy",
@@ -705,7 +836,7 @@ class TestDockerAdoptionAndDooD:
             cpu_affinity="",
             ports=["25565:25565"],
             mounts=[f"{host_mount}:/data"],
-            env={},
+            env=expected_env,
             cmd=server_cmd,
             user=expected_user,
             cap_drop=["ALL"],
@@ -806,7 +937,14 @@ class TestDockerAdoptionAndDooD:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mk,
         ):
-            mk.side_effect = [(0, json.dumps(exited)), (0, ""), (0, ""), (0, ""), (0, "3333\n")]
+            mk.side_effect = [
+                (0, json.dumps(exited)),
+                (0, ""),
+                (0, ""),
+                (0, ""),
+                (0, "3333\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             res2 = await provider.start(server_id="ex-srv", config={})
         assert res2.pid == 3333
         assert ("rm", "onx-ex-srv") in [c[0] for c in mk.call_args_list]
@@ -919,6 +1057,7 @@ class TestDockerAdoptionAndDooD:
                 (0, ""),  # create
                 (0, ""),  # start
                 (0, f"7890 {net_json}\n"),  # post-start inspect
+                (0, "2026-01-01T00:00:00Z\n"),  # StartedAt inspect
             ]
             res = await provider.start(
                 server_id="dood-srv",
@@ -968,9 +1107,10 @@ class TestDockerAdoptionAndDooD:
             clear=True,
         ):
             assert _extract_container_ip_from_inspect(inspect_multi) == "172.24.0.12"
-            assert resolve_dood_rcon_endpoint(
-                None, 25575, 25580, inspect_info=inspect_multi
-            ) == ("172.24.0.12", 25575)
+            assert resolve_dood_rcon_endpoint(None, 25575, 25580, inspect_info=inspect_multi) == (
+                "172.24.0.12",
+                25575,
+            )
             with patch.object(
                 provider,
                 "_docker_command",
@@ -997,9 +1137,7 @@ class TestDockerAdoptionAndDooD:
                 return_value=False,
             ),
         ):
-            assert resolve_dood_rcon_endpoint(
-                "172.17.0.2", 25575, 25580
-            ) == ("127.0.0.1", 25580)
+            assert resolve_dood_rcon_endpoint("172.17.0.2", 25575, 25580) == ("127.0.0.1", 25580)
 
         # 3. Host-state host_root matches ${ONX_HOST_DATA_DIR}/../host-state when unset
         host_data = "/opt/onx/data/servers"
@@ -1032,8 +1170,7 @@ class TestDockerAdoptionAndDooD:
             )
             caplog.clear()
             assert (
-                resolve_host_mount_path("/unrelated/outside/leaf")
-                == "/opt/onx/data/servers/leaf"
+                resolve_host_mount_path("/unrelated/outside/leaf") == "/opt/onx/data/servers/leaf"
             )
             assert "outside known servers directories" in caplog.text
 
@@ -1309,7 +1446,12 @@ class TestLocalToDockerAndProviderConformance:
         with pytest.raises(PydanticValidationError):
             ServerCreateRequest(name="blocked", provider=bad_prov)
         with pytest.raises(PydanticValidationError):
-            ImportServerRequest(import_id="0123456789abcdef", name="blocked", provider=bad_prov)
+            ImportServerRequest(
+                import_id="0123456789abcdef",
+                name="blocked",
+                minecraft_version="1.20.4",
+                provider=bad_prov,
+            )
 
         res = await CreateServerHandler(EventBus()).handle(
             CreateServerCommand(
@@ -1420,9 +1562,7 @@ class TestLocalToDockerAndProviderConformance:
         )
         assert ok is False and "privileged" in reason
 
-    async def test_provider_factory_ssh_quoting_and_exception_contract(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_provider_factory_and_exception_contract(self) -> None:
         factory = ProviderFactory()
         with pytest.raises(ValueError, match="No provider"):
             factory.get("missing")
@@ -1431,34 +1571,6 @@ class TestLocalToDockerAndProviderConformance:
         assert "docker" in types_list and "local" not in types_list
         assert isinstance(provider_factory.get("docker"), ServerProvider)
         assert isinstance(get_dynamic_local_ip(), str)
-
-        # SSH quoting preserves spaces & special chars
-        ssh = SSHProvider(host="10.0.0.1")
-        mock_conn = MagicMock(
-            run=AsyncMock(return_value=MagicMock(returncode=0, stdout="9999\n", stderr=""))
-        )
-        with (
-            patch.object(ssh, "_get_connection", AsyncMock(return_value=mock_conn)),
-            _fast_sleep(),
-        ):
-            res = await ssh.start(
-                server_id="ssh-1",
-                config={"server_dir": "/opt/mc/my 'srv'", "jar_path": "server.jar"},
-                launch_config=LaunchConfiguration(
-                    java_executable="/usr/bin/java",
-                    jvm_flags=('-Dmsg="hi world"',),
-                    startup_jar="server.jar",
-                ),
-            )
-        assert res.pid == 9999
-        parsed = shlex.split(mock_conn.run.call_args_list[1][0][0])
-        assert parsed[:2] == ["tmux", "new-session"]
-
-        mock_connect = AsyncMock(return_value=mock_conn)
-        fake_asyncssh = types.ModuleType("asyncssh")
-        fake_asyncssh.connect = mock_connect  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "asyncssh", fake_asyncssh)
-        assert await ssh._get_connection() is mock_conn
 
         # Operational failure raises ProviderError (subclass of MCSError)
         docker = DockerProvider()
@@ -1474,3 +1586,455 @@ class TestLocalToDockerAndProviderConformance:
                 ServerHandle(provider="docker", server_id="s1", external_id="onx-s1")
             )
         assert isinstance(exc_info.value, ProviderError)
+
+
+class TestSpawnOwnershipAndLiveness:
+    def test_write_user_jvm_args_oserror_propagates(self, tmp_path: Path, monkeypatch) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm"
+        srv_dir.mkdir()
+
+        def _denied_fsync(_fd: int) -> None:
+            raise OSError(13, "Permission denied")
+
+        monkeypatch.setattr(os, "fsync", _denied_fsync)
+        with pytest.raises(ProviderError) as exc_info:
+            provider._write_user_jvm_args(str(srv_dir), 1024, 2048, 0)
+        assert "user_jvm_args.txt" in str(exc_info.value)
+        assert "Permission denied" in str(exc_info.value)
+        assert exc_info.value.details.get("path", "").endswith("user_jvm_args.txt")
+
+    def test_parse_post_start_inspect_expanded_and_legacy(self) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _parse_post_start_inspect,
+        )
+
+        pid, _ip, state = _parse_post_start_inspect("4567|running|true|0|false|{}")
+        assert pid == 4567
+        assert state["verified"] is True and state["running"] is True
+
+        pid, _ip, state = _parse_post_start_inspect("0|exited|false|1|false|{}")
+        assert pid is None or pid == 0
+        assert state["verified"] is True and state["running"] is False
+        assert state["exit_code"] == 1 and state["status"] == "exited"
+
+        pid, ip, state = _parse_post_start_inspect("1234 172.17.0.2")
+        assert pid == 1234 and ip == "172.17.0.2"
+        assert state["verified"] is False
+
+    async def _start_with_post_inspect(
+        self, tmp_path: Path, post_inspect: str
+    ) -> tuple[object, AsyncMock]:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "test_servers" / "srv-live"
+        srv_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _cmd(*args: object, **_kwargs: object) -> tuple[int, str]:
+            if args and args[0] == "inspect" and "{{json .}}" in args:
+                return (1, "No such container")
+            if args and args[0] == "create":
+                return (0, "created-container-id")
+            if args and args[0] == "start":
+                return (0, "")
+            if args and args[0] == "inspect" and any("State.Pid" in str(a) for a in args):
+                return (0, post_inspect)
+            if args and args[0] == "logs":
+                return (0, "crash boom\nsecond line\n")
+            return (0, "2026-01-01T00:00:00Z\n")
+
+        with (
+            _fast_sleep(),
+            patch.object(provider, "_ensure_image", AsyncMock()),
+            patch.object(
+                provider, "_docker_command", AsyncMock(side_effect=_cmd)
+            ) as mock_docker,
+            patch(
+                "app.modules.server.infrastructure.providers.docker.prepare_data_ownership",
+                AsyncMock(),
+            ),
+        ):
+            result = await provider.start(
+                server_id="srv-live",
+                config={"image": "eclipse-temurin:21-jre-jammy", "port": 25565},
+                deployment=ServerDeployment(
+                    location_type=LocationType.DOCKER, root_path=str(srv_dir)
+                ),
+            )
+        return result, mock_docker
+
+    async def test_start_exited_immediately_never_reports_running(self, tmp_path: Path) -> None:
+        with pytest.raises(ProviderError) as exc_info:
+            await self._start_with_post_inspect(tmp_path, "0|exited|false|1|false|{}")
+        assert "exited immediately" in str(exc_info.value)
+        assert exc_info.value.details.get("exit_code") == 1
+        assert "crash boom" in exc_info.value.details.get("container_logs", [])
+
+    async def test_start_running_post_inspect_reports_running(self, tmp_path: Path) -> None:
+        result, _mock = await self._start_with_post_inspect(
+            tmp_path, "4567|running|true|0|false|{}"
+        )
+        assert result.status == ServerRuntimeStatus.RUNNING  # type: ignore[attr-defined]
+        assert result.pid == 4567  # type: ignore[attr-defined]
+
+    async def test_prepare_environment_owns_ownership_and_start_skips_repeat(
+        self, tmp_path: Path
+    ) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "test_servers" / "srv-prep"
+        srv_dir.mkdir(parents=True)
+        config: dict[str, Any] = {"image": "eclipse-temurin:21-jre-jammy", "port": 25565}
+        deployment = ServerDeployment(
+            location_type=LocationType.DOCKER, root_path=str(srv_dir)
+        )
+
+        async def _cmd(*args: object, **_kwargs: object) -> tuple[int, str]:
+            if args and args[0] == "inspect" and "{{json .}}" in args:
+                return (1, "No such container")
+            if args and args[0] == "inspect" and any("State.Pid" in str(a) for a in args):
+                return (0, "4567|running|true|0|false|{}")
+            if args and args[0] == "create":
+                return (0, "created-container-id")
+            return (0, "2026-01-01T00:00:00Z\n")
+
+        with (
+            _fast_sleep(),
+            patch.object(provider, "ensure_image", AsyncMock()),
+            patch.object(provider, "_ensure_image", AsyncMock()),
+            patch.object(
+                provider, "_docker_command", AsyncMock(side_effect=_cmd)
+            ),
+            patch(
+                "app.modules.server.infrastructure.providers.docker.prepare_data_ownership",
+                AsyncMock(),
+            ) as mock_own,
+        ):
+            await provider.prepare_environment(
+                server_id="srv-prep", config=config, deployment=deployment
+            )
+            assert mock_own.await_count == 1
+            assert config.get("_ownership_prepared") is True
+            result = await provider.start(
+                server_id="srv-prep", config=config, deployment=deployment
+            )
+            # Ownership was prepared before the bounded spawn; start must
+            # not repeat it inside the spawn window.
+            assert mock_own.await_count == 1
+            assert "_ownership_prepared" not in config
+        assert result.status == ServerRuntimeStatus.RUNNING
+
+    @_SKIP_POSIX_ONLY
+    def test_chown_tree_skips_matching_entries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.container_hardening import _chown_tree
+
+        root = tmp_path / "data"
+        root.mkdir()
+        (root / "file.txt").write_text("x", encoding="utf-8")
+        sub = root / "sub"
+        sub.mkdir()
+        (sub / "nested.txt").write_text("y", encoding="utf-8")
+        current = os.lstat(root)
+        calls: list[tuple[str, int, int]] = []
+        monkeypatch.setattr(
+            os, "lchown", lambda path, uid, gid: calls.append((str(path), uid, gid))
+        )
+        _chown_tree(root, current.st_uid, current.st_gid)
+        assert calls == []
+        _chown_tree(root, current.st_uid + 1, current.st_gid)
+        assert len(calls) == 4
+
+
+# --- Host-state RCON metadata, symlink-safe writes, JVM token rejection ---
+
+_BAD_JVM_TOKENS = (
+    "-Xmx2G -Xms1G",
+    "-Xmx2G\t-Xms1G",
+    "-Xmx2G\n-Xms1G",
+    "-Xmx2G\r-Xms1G",
+    "-javaagent:/tmp/evil.jar",
+    "-XX:OnError=evil",
+    "-agentpath:/tmp/evil.so",
+    "@argfile.txt",
+    "-XX:VMOptionsFile=/tmp/evil",
+)
+
+
+class TestJvmTokenRejection:
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_java_arguments_reject_bad_tokens(self, token: str) -> None:
+        from app.modules.server.domain.value_objects import JavaArguments
+
+        with pytest.raises(InvalidValueError):
+            JavaArguments([token])
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_launch_configuration_rejects_bad_jvm_flags(self, token: str) -> None:
+        with pytest.raises(InvalidValueError):
+            LaunchConfiguration(jvm_flags=(token,))
+
+    def test_valid_jvm_tokens_accepted(self) -> None:
+        from app.modules.server.domain.value_objects import JavaArguments
+
+        args = JavaArguments(["-Xmx2G", "--add-opens=java.base/java.lang=ALL-UNNAMED"])
+        assert args.as_list() == ["-Xmx2G", "--add-opens=java.base/java.lang=ALL-UNNAMED"]
+        lc = LaunchConfiguration(jvm_flags=("-Xms512M",))
+        assert lc.jvm_flags == ("-Xms512M",)
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_docker_flag_resolution_rejects_bad_tokens(self, token: str) -> None:
+        from app.modules.server.infrastructure.providers.docker import _resolve_jvm_flags
+
+        with pytest.raises(ProviderError):
+            _resolve_jvm_flags(None, {"java_args": [token]})
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_write_user_jvm_args_rejects_bad_tokens(self, tmp_path: Path, token: str) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm-tokens"
+        srv_dir.mkdir()
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(
+                str(srv_dir), 1024, 2048, 0, cfg={"java_args": [token]}
+            )
+        assert not (srv_dir / "user_jvm_args.txt").exists()
+
+
+@_SKIP_POSIX_ONLY
+class TestHostStateRconAndJvmWrites:
+    def _layout_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from app.core.host_state import ensure_host_state_layout
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        return ensure_host_state_layout()
+
+    def test_persist_and_read_rcon_port_uses_server_meta_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _persist_rcon_port,
+            _read_persisted_rcon_port,
+            _remove_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-rcon"
+        srv_dir.mkdir(parents=True)
+
+        _persist_rcon_port("srv-rcon", host_rcon_port=26001, container_rcon_port=25575)
+        meta_file = layout.server_meta_dir("srv-rcon") / "rcon-runtime.json"
+        assert meta_file.is_file()
+        assert json.loads(meta_file.read_text(encoding="utf-8"))["rcon_port"] == 26001
+        assert not (srv_dir / ".onx-manager" / "rcon-runtime.json").exists()
+        assert _read_persisted_rcon_port("srv-rcon", srv_dir) == 26001
+
+        assert _remove_persisted_rcon_port("srv-rcon", str(srv_dir)) is True
+        assert not meta_file.exists()
+        assert _read_persisted_rcon_port("srv-rcon", srv_dir) is None
+
+    def test_legacy_rcon_port_read_is_safe_and_rejects_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _read_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-legacy"
+        legacy_dir = srv_dir / ".onx-manager"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26002}), encoding="utf-8"
+        )
+        assert _read_persisted_rcon_port("srv-legacy", srv_dir) == 26002
+
+        # Symlinked legacy parent must not be followed.
+        outside_dir = tmp_path / "outside-legacy"
+        outside_dir.mkdir()
+        (outside_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26003}), encoding="utf-8"
+        )
+        srv_link = tmp_path / "servers" / "srv-legacy-link"
+        srv_link.mkdir(parents=True)
+        (srv_link / ".onx-manager").symlink_to(outside_dir, target_is_directory=True)
+        assert _read_persisted_rcon_port("srv-legacy-link", srv_link) is None
+
+        # Symlinked meta parent must not be followed.
+        meta_link = layout.server_meta_dir("srv-legacy") / "meta-link-target"
+        meta_link.mkdir(parents=True, exist_ok=True)
+        (meta_link / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26004}), encoding="utf-8"
+        )
+        linked_meta = layout.server_meta / "srv-legacy2"
+        linked_meta.symlink_to(meta_link, target_is_directory=True)
+        assert _read_persisted_rcon_port("srv-legacy2", srv_dir) is None
+
+        # Symlinked meta leaf must not be followed.
+        meta_dir = layout.server_meta_dir("srv-legacy3")
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        outside_file = tmp_path / "outside-rcon.json"
+        outside_file.write_text(json.dumps({"rcon_port": 26005}), encoding="utf-8")
+        (meta_dir / "rcon-runtime.json").symlink_to(outside_file)
+        assert _read_persisted_rcon_port("srv-legacy3", srv_dir) is None
+
+    def test_rcon_port_dangling_meta_empty_dir_and_directory_legacy_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _persist_rcon_port,
+            _read_persisted_rcon_port,
+            _remove_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-edge"
+        legacy_dir = srv_dir / ".onx-manager"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26006}), encoding="utf-8"
+        )
+
+        # Dangling symlinked meta dir must not fall back to container-writable server_dir.
+        (layout.server_meta / "srv-dangling").symlink_to(tmp_path / "does-not-exist")
+        assert _read_persisted_rcon_port("srv-dangling", srv_dir) is None
+
+        # Empty server_dir must not resolve Path("") to CWD.
+        monkeypatch.chdir(srv_dir)
+        assert _read_persisted_rcon_port("srv-empty-dir", "") is None
+
+        # Hostile directory at legacy rcon-runtime.json must not crash or skip meta cleanup.
+        srv_dir_hostile = tmp_path / "servers" / "srv-hostile"
+        (srv_dir_hostile / ".onx-manager" / "rcon-runtime.json").mkdir(parents=True)
+        _persist_rcon_port("srv-hostile", host_rcon_port=26007, container_rcon_port=25575)
+        meta_file = layout.server_meta_dir("srv-hostile") / "rcon-runtime.json"
+        assert meta_file.is_file()
+        assert _remove_persisted_rcon_port("srv-hostile", str(srv_dir_hostile)) is True
+        assert not meta_file.exists()
+
+    def test_jvm_write_rejects_symlink_leaf_and_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._layout_env(tmp_path, monkeypatch)
+        provider = DockerProvider()
+        outside = tmp_path / "outside-jvm.txt"
+        outside.write_text("victim", encoding="utf-8")
+
+        srv_dir = tmp_path / "srv-jvm-leaf"
+        srv_dir.mkdir()
+        (srv_dir / "user_jvm_args.txt").symlink_to(outside)
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(str(srv_dir), 1024, 2048, 0)
+        assert outside.read_text(encoding="utf-8") == "victim"
+        assert (srv_dir / "user_jvm_args.txt").is_symlink()
+
+        real_dir = tmp_path / "real-srv"
+        real_dir.mkdir()
+        link_dir = tmp_path / "srv-jvm-parent-link"
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(str(link_dir), 1024, 2048, 0)
+        assert not (real_dir / "user_jvm_args.txt").exists()
+
+    def test_jvm_write_succeeds_for_regular_target(self, tmp_path: Path) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm-ok"
+        srv_dir.mkdir()
+        provider._write_user_jvm_args(str(srv_dir), 512, 4096, 2)
+        content = (srv_dir / "user_jvm_args.txt").read_text(encoding="utf-8")
+        assert "-Xms512M" in content and "-Xmx4096M" in content
+        assert list(srv_dir.glob(".jvm-*.tmp")) == []
+
+
+@_SKIP_POSIX_ONLY
+class TestLocalFsSymlinkSafety:
+    def test_delete_and_delete_dir_unlink_symlinks_without_chmod(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        fs = LocalFileSystem()
+        target_file = tmp_path / "target.txt"
+        target_file.write_text("keep", encoding="utf-8")
+        os.chmod(target_file, 0o600)
+        link_file = tmp_path / "link.txt"
+        link_file.symlink_to(target_file)
+        fs.delete(str(link_file))
+        assert not os.path.lexists(link_file)
+        assert target_file.read_text(encoding="utf-8") == "keep"
+        assert (target_file.stat().st_mode & 0o777) == 0o600
+
+        dangling = tmp_path / "dangling.txt"
+        dangling.symlink_to(tmp_path / "missing-target.txt")
+        fs.delete(str(dangling))
+        assert not os.path.lexists(dangling)
+
+        target_dir = tmp_path / "target-dir"
+        target_dir.mkdir()
+        (target_dir / "inner.txt").write_text("inner", encoding="utf-8")
+        link_dir = tmp_path / "link-dir"
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        fs.delete_dir(str(link_dir))
+        assert not os.path.lexists(link_dir)
+        assert (target_dir / "inner.txt").read_text(encoding="utf-8") == "inner"
+
+    def test_force_rm_error_handler_unlinks_symlink_without_chmod_target(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        target_file = tmp_path / "handler-target.txt"
+        target_file.write_text("keep", encoding="utf-8")
+        os.chmod(target_file, 0o600)
+        link_file = tmp_path / "handler-link.txt"
+        link_file.symlink_to(target_file)
+        LocalFileSystem._force_rm_error_handler(os.unlink, str(link_file), None)
+        assert not os.path.lexists(link_file)
+        assert (target_file.stat().st_mode & 0o777) == 0o600
+
+        dangling = tmp_path / "handler-dangling.txt"
+        dangling.symlink_to(tmp_path / "missing.txt")
+        LocalFileSystem._force_rm_error_handler(os.unlink, str(dangling), None)
+        assert not os.path.lexists(dangling)
+
+    def test_docker_root_cleanup_command_flags_and_dood_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from app.modules.server.infrastructure import fs as fs_mod
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        servers_root = (tmp_path / "servers").resolve()
+        target = servers_root / "srv-cleanup"
+        target.mkdir(parents=True)
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(servers_root))
+        monkeypatch.setenv("ONX_HOST_DATA_DIR", "/srv/host/servers")
+
+        calls: list[list[str]] = []
+
+        def _fake_run(args: list[str], **_kwargs: Any) -> Any:
+            calls.append(list(args))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(fs_mod.shutil, "which", lambda _name: "/usr/bin/docker")
+        monkeypatch.setattr(fs_mod.subprocess, "run", _fake_run)
+        LocalFileSystem._try_docker_root_cleanup(target)
+
+        run_calls = [c for c in calls if len(c) > 1 and c[1] == "run"]
+        assert len(run_calls) == 1
+        cmd = run_calls[0]
+        assert "--cap-drop=ALL" in cmd
+        assert "--security-opt=no-new-privileges:true" in cmd
+        assert "--network=none" in cmd
+        assert "--pids-limit=64" in cmd
+        assert "-v" not in cmd
+        mount = next(arg for arg in cmd if arg.startswith("type=bind,"))
+        assert mount == "type=bind,src=/srv/host/servers/srv-cleanup,dst=/target"
+
+        # A symlink target is never handed to the cleanup container.
+        calls.clear()
+        link_target = servers_root / "srv-cleanup-link"
+        link_target.symlink_to(target, target_is_directory=True)
+        LocalFileSystem._try_docker_root_cleanup(link_target)
+        assert calls == []

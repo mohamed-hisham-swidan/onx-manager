@@ -1,7 +1,6 @@
 import json
-import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -11,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, require_schedule_permission
 from app.core.authorization import authorize_server_action, is_admin_or_owner_context
-from app.core.identity import IDENTITY
 from app.core.timeutil import format_datetime_utc
 from app.tasks.scheduler import (
     ALLOWED_GLOBAL_TASKS,
@@ -20,10 +18,11 @@ from app.tasks.scheduler import (
     CronJobModel,
     Scheduler,
     get_scheduler,
+    lock_schedule_server,
+    retire_schedules,
+    schedule_scope,
     validate_cleanup_params,
 )
-
-logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.schedules")
 
 router = APIRouter(prefix="/api/v1/schedules", tags=["schedules"])
 
@@ -35,6 +34,31 @@ def _normalize_task_name(task_name: str | None) -> str:
     if not cleaned or cleaned == "backup":
         return "run_backup_task"
     return cleaned
+
+
+def _compute_schedule_next_run(
+    cron_expression: str,
+    enabled: bool,
+) -> tuple[str | None, str]:
+    now_local = datetime.now().astimezone()
+    tz_info = now_local.tzinfo or UTC
+    tz_name = getattr(tz_info, "key", None) or now_local.tzname() or "UTC"
+    if not enabled:
+        return None, tz_name
+    try:
+        if cron_expression.startswith("interval:"):
+            secs = float(cron_expression.split(":", 1)[1].rstrip("s"))
+            return format_datetime_utc(datetime.now(UTC) + timedelta(seconds=secs)), tz_name
+        from apscheduler.triggers.cron import CronTrigger
+
+        parsed = Scheduler._parse_cron(cron_expression)
+        trigger = CronTrigger(**parsed, timezone=tz_info)
+        next_fire = trigger.get_next_fire_time(None, now_local)
+        if next_fire is None:
+            return None, tz_name
+        return format_datetime_utc(next_fire.astimezone(UTC)), tz_name
+    except Exception:
+        return None, tz_name
 
 
 class CreateScheduleRequest(BaseModel):
@@ -59,9 +83,12 @@ async def list_schedules(
     ):
         raise HTTPException(status_code=403, detail="Permission denied")
     stmt = select(CronJobModel).order_by(CronJobModel.created_at.desc())
+    if server_id:
+        stmt = stmt.where(CronJobModel.server_id == server_id)
     result = await db.execute(stmt)
     jobs = result.scalars().all()
     out: list[dict[str, Any]] = []
+    scheduler = get_scheduler()
     for j in jobs:
         params: dict[str, Any] = {}
         if j.params_json:
@@ -69,14 +96,18 @@ async def list_schedules(
                 params = json.loads(j.params_json)
             except Exception:
                 params = {}
-        job_sid = params.get("server_id") if isinstance(params, dict) else None
-        if server_id and job_sid != server_id:
-            continue
+        job_sid = j.server_id
         if not is_admin and (
             not job_sid
             or not authorize_server_action(current_user, str(job_sid), "backups.view")
         ):
             continue
+        next_run_at, tz_name = _compute_schedule_next_run(
+            j.cron_expression,
+            bool(j.enabled) and (j.task_name != "run_backup_task" or bool(job_sid)),
+        )
+        if scheduler and (next_fire := scheduler.next_run(j.id)):
+            next_run_at = format_datetime_utc(next_fire)
         out.append({
             "id": j.id,
             "name": j.name,
@@ -85,6 +116,10 @@ async def list_schedules(
             "params": params,
             "enabled": bool(j.enabled),
             "last_run_at": format_datetime_utc(j.last_run_at) if j.last_run_at else None,
+            "last_dispatched_at": format_datetime_utc(j.last_run_at) if j.last_run_at else None,
+            "last_success_at": format_datetime_utc(j.last_success_at) if j.last_success_at else None,
+            "next_run_at": next_run_at,
+            "timezone": tz_name,
             "created_at": format_datetime_utc(j.created_at) if j.created_at else None,
         })
     return out
@@ -126,6 +161,7 @@ async def create_schedule(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
+        target_sid, tier, params = schedule_scope(normalized_task_name, params)
         Scheduler._validate_expression(
             body.cron_expression,
             min_interval_seconds=MIN_USER_SCHEDULE_INTERVAL_SECONDS,
@@ -142,12 +178,16 @@ async def create_schedule(
         raise HTTPException(status_code=400, detail=f"Schedule '{sched_name}' already exists")
 
     now = datetime.now(UTC)
+    if target_sid and not await lock_schedule_server(db, target_sid):
+        raise HTTPException(status_code=404, detail="Schedule target server does not exist")
     model = CronJobModel(
         id=job_id,
         name=sched_name,
         cron_expression=body.cron_expression,
         task_name=normalized_task_name,
-        params_json=json.dumps(body.params or {}),
+        params_json=json.dumps(params),
+        server_id=target_sid,
+        backup_tier=tier,
         enabled=1 if body.enabled else 0,
         created_at=now,
     )
@@ -155,11 +195,8 @@ async def create_schedule(
     await db.commit()
 
     scheduler = get_scheduler()
-    if body.enabled and scheduler and getattr(scheduler, "_aps", None):
-        try:
-            scheduler._schedule_job(model)
-        except Exception as e:
-            logger.warning("Failed to schedule job in running APScheduler: %s", e)
+    if scheduler:
+        scheduler.schedule_job(model)
 
     return {
         "success": True,
@@ -168,7 +205,7 @@ async def create_schedule(
         "name": sched_name,
         "cron_expression": body.cron_expression,
         "task_name": normalized_task_name,
-        "params": body.params,
+        "params": params,
         "enabled": body.enabled,
         "created_at": format_datetime_utc(now),
     }
@@ -180,14 +217,9 @@ async def delete_schedule(
     db: AsyncSession = Depends(get_db),
     _current_user: dict = Depends(require_schedule_permission("settings:write")),
 ) -> None:
-    model = await db.get(CronJobModel, schedule_id)
-    if model is not None:
-        await db.delete(model)
-        await db.commit()
+    retired = await retire_schedules(db, schedule_id=schedule_id)
+    await db.commit()
 
     scheduler = get_scheduler()
-    if scheduler and getattr(scheduler, "_aps", None) and scheduler._aps.get_job(schedule_id):
-        try:
-            scheduler._aps.remove_job(schedule_id)
-        except Exception as e:
-            logger.warning("Failed to remove job from running APScheduler: %s", e)
+    if scheduler:
+        scheduler.forget_jobs(retired)

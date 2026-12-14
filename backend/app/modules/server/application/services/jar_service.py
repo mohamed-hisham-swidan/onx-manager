@@ -993,7 +993,11 @@ def validate_jar(
             path, f"file too small: {size} bytes (minimum {min_size})"
         )
     try:
-        header = fs.read_binary(path)[:4]
+        if fs is local_fs and os.path.isfile(path):
+            with open(path, "rb") as fh:
+                header = fh.read(4)
+        else:
+            header = fs.read_binary(path)[:4]
     except OSError as e:
         raise CorruptedDownloadError(path, f"cannot read: {e}") from e
     if header != _JAR_MAGIC:
@@ -1197,10 +1201,10 @@ async def download_server_jar(
                 break
 
     if content is not None:
-        fs.write_binary_atomic(dest, content)
-    fs.chmod(dest, 0o755)
+        await asyncio.to_thread(fs.write_binary_atomic, dest, content)
+    await asyncio.to_thread(fs.chmod, dest, 0o755)
     min_jar_size = FABRIC_MIN_JAR_SIZE_BYTES if server_type == "fabric" else _MIN_JAR_SIZE
-    validate_jar(dest, fs, min_size=min_jar_size)
+    await asyncio.to_thread(validate_jar, dest, fs, min_size=min_jar_size)
     return dest
 
 
@@ -1263,9 +1267,9 @@ async def download_installer_jar(
                 break
 
     if content is not None:
-        fs.write_binary_atomic(dest, content)
-    fs.chmod(dest, 0o755)
-    validate_jar(dest, fs)
+        await asyncio.to_thread(fs.write_binary_atomic, dest, content)
+    await asyncio.to_thread(fs.chmod, dest, 0o755)
+    await asyncio.to_thread(validate_jar, dest, fs)
     return dest
 
 

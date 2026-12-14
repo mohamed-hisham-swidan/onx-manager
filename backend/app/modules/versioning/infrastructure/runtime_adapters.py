@@ -1,6 +1,6 @@
 """Per-request Docker runtime and clean-export adapters for live refresh.
 
-P2-6a2 keeps the refresh/rollback domain free of server-module imports while
+These adapters keep the refresh/rollback domain free of server-module imports while
 still driving lifecycle through the canonical command handlers:
 
 * :class:`DockerServerRuntimeAdapter` dispatches ``StartServerCommand`` and
@@ -22,13 +22,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import subprocess
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
 
 from app.core.allowlist import CLASS_D_PANEL_KEYS
 from app.core.command_bus import CommandResult
@@ -41,13 +41,20 @@ from app.core.exceptions import (
 from app.core.host_state import HostStateLayout
 from app.core.identity import IDENTITY
 from app.modules.server.application.commands.start_server import StartServerCommand
-from app.modules.server.application.commands.stop_server import (
-    StopServerCommand,
-    is_stop_confirmed,
+from app.modules.server.application.commands.stop_server import PinnedDockerStop, StopServerCommand
+from app.modules.server.application.lifecycle_lock import (
+    get_lifecycle_lease_manager,
+    inherited_lifecycle_token,
 )
 from app.modules.server.domain.value_objects import default_provider_for_platform
 from app.modules.server.infrastructure.signal_detection import poll_boot_signals
+from app.modules.versioning.application.repo_lease import assert_no_repo_lease_held
 from app.modules.versioning.domain.lockfile import LockfileV21
+from app.modules.versioning.domain.runtime_liveness import (
+    RuntimeLiveness,
+    RuntimeLivenessUnknownError,
+    RuntimeState,
+)
 from app.modules.versioning.infrastructure.clean_export import (
     CleanExportRequest,
     CleanExportResult,
@@ -63,6 +70,28 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 240.0
 DEFAULT_DOCKER_TIMEOUT_SECONDS = 15.0
 DOCKER_STOP_VERIFY_TIMEOUT_SECONDS = 10.0
 DOCKER_STOP_POLL_INTERVAL_SECONDS = 0.2
+_DOCKER_STOP_GRACE_SECONDS = 30
+_DOCKER_INSPECT_FORMAT = (
+    '{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State}},'
+    '"labels":{{json .Config.Labels}}}'
+)
+_DOCKER_OWNER_LABELS = (
+    f"{IDENTITY.docker_label_prefix_new}.server_id",
+    f"{IDENTITY.docker_label_prefix_legacy}.server_id",
+    "com.mcs-manager.server_id",
+)
+_ISOLATED_RUNTIME_LABELS = frozenset(
+    f"{key.removesuffix('.server_id')}.role={role}"
+    for key in _DOCKER_OWNER_LABELS
+    for role in ("branch-runtime", "force-upgrade-rehearsal")
+)
+_DOCKER_ID = re.compile(r"[0-9a-f]{64}")
+_DOCKER_ID_PREFIX = re.compile(r"[0-9a-f]{1,64}")
+_DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+class _DockerIdentityConflictError(ValueError):
+    """Docker supplied concrete evidence that does not identify the live runtime."""
 
 
 def require_docker_provider(provider: str | None) -> str:
@@ -113,13 +142,16 @@ class DockerServerRuntimeAdapter:
         self._stop_handler = stop_handler
         self._server_dir = Path(server_dir)
         self._startup_timeout_seconds = float(startup_timeout_seconds)
-        explicit_name = str(container_name).strip() if container_name else ""
-        self._explicit_container_name = explicit_name
-        self._configured_container_name = (
-            explicit_name or f"{IDENTITY.temp_prefix_new}{server_id}"
-        )
-        self._container_name = self._configured_container_name
-        self._resolved_container_name: str | None = None
+        self._authoritative_handle = str(container_name).strip() if container_name else ""
+        self._default_container_name = f"{IDENTITY.temp_prefix_new}{server_id}"
+        self._legacy_container_name = f"{IDENTITY.temp_prefix_legacy}{server_id}"
+        self._container_candidates = {
+            self._authoritative_handle,
+            self._default_container_name,
+            self._legacy_container_name,
+        }
+        self._owner_markers = {f"{label}={server_id}" for label in _DOCKER_OWNER_LABELS}
+        self._unresolved_action: str | None = None
         self._docker_command = docker_command or _default_docker_command
         self._command_timeout_seconds = float(command_timeout_seconds)
         self._refresh_start: datetime | None = None
@@ -151,13 +183,12 @@ class DockerServerRuntimeAdapter:
     # ServerRuntimePort
     # ------------------------------------------------------------------
 
-    def is_running(self) -> bool:
+    def runtime_liveness(self) -> RuntimeLiveness:
         self._assert_worker_thread()
-        return self._container_running_unchecked()
+        return self._runtime_liveness()
 
     def process_alive(self) -> bool:
-        self._assert_worker_thread()
-        return self._container_running_unchecked()
+        return self.runtime_liveness().state is RuntimeState.RUNNING
 
     def boot_log(self) -> str:
         self._assert_worker_thread()
@@ -169,6 +200,11 @@ class DockerServerRuntimeAdapter:
 
     def start(self) -> bool:
         self._assert_worker_thread()
+        before = self._known_liveness()
+        if before.state is RuntimeState.RUNNING:
+            raise ConflictError(
+                f"Server '{self._server_id}' already has an active Docker container"
+            )
         # Always stamp fresh refresh_start right before spawning the post-swap container.
         self._refresh_start = datetime.now(UTC)
         command = StartServerCommand(
@@ -177,56 +213,79 @@ class DockerServerRuntimeAdapter:
         )
         try:
             result = self._dispatch(
-                self._start_handler(command), timeout=self._command_timeout_seconds
+                lambda: self._start_handler(command), timeout=self._command_timeout_seconds
             )
-        except BaseException:
-            # B-2: a cancelled/timed-out handler may already have executed
-            # ``docker start``. Never leave the failed new container running
-            # with the new tree bind-mounted.
-            self._cleanup_failed_start()
+        except BaseException as exc:
+            self._cleanup_failed_start(
+                before.identity,
+                timed_out=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
+            )
             raise
         if not result.success:
-            self._cleanup_failed_start()
+            self._cleanup_failed_start(
+                before.identity, timed_out=result.error_code == "STARTUP_TIMEOUT"
+            )
             raise ConflictError(
                 result.error
                 or f"Server '{self._server_id}' failed to start after the swap"
             )
+        # The provider creates the current managed name after a successful start.
+        self._authoritative_handle = self._default_container_name
         return True
 
-    def stop(self) -> bool:
+    def stop(self, *, expected_identity: str | None = None) -> bool:
         self._assert_worker_thread()
-        container_name = self._active_container_name()
-        command = StopServerCommand(server_id=self._server_id, reason="live refresh")
-        confirmed = False
-        try:
-            result = self._dispatch(
-                self._stop_handler(command), timeout=self._command_timeout_seconds
-            )
-            confirmed = is_stop_confirmed(result)
-        except ServerNotRunningError:
-            # B-1: the handler derives this from DB status only. Docker may
-            # still be running, so fall through to a fresh inspect + force kill.
-            confirmed = False
-        except TimeoutError:
-            confirmed = False
-
-        if confirmed and not self._is_container_running(container_name):
+        before = self._known_liveness(expected_identity)
+        if before.state is RuntimeState.STOPPED:
             return True
+        identity = before.identity
+        assert identity is not None
+        pinned_stop_called = False
 
-        if self._is_container_running(container_name):
-            logger.warning(
-                "Stop command did not stop container %s; forcing kill/remove",
-                container_name,
+        async def stop_pinned_container() -> bool:
+            nonlocal pinned_stop_called
+            pinned_stop_called = True
+            return await asyncio.to_thread(self._stop_pinned_container, identity)
+
+        command = StopServerCommand(
+            server_id=self._server_id,
+            reason="live refresh",
+            pinned_docker_stop=PinnedDockerStop(self._authoritative_handle, stop_pinned_container),
+        )
+        try:
+            self._dispatch(
+                lambda: self._stop_handler(command), timeout=self._command_timeout_seconds
             )
-            self._force_remove_container(container_name)
-        return not self._is_container_running(container_name)
+        except ServerNotRunningError:
+            # A stale DB status does not prove that the verified container stopped.
+            pass
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            cause = (
+                f"Docker stop for server '{self._server_id}' timed out; "
+                "the stop action may still be in progress"
+            )
+            self._unresolved_action = cause
+            raise RuntimeLivenessUnknownError(cause) from exc
+        except RuntimeLivenessUnknownError as exc:
+            self._unresolved_action = exc.message
+            raise
+        except ConflictError as exc:
+            self._unresolved_action = exc.message
+            raise RuntimeLivenessUnknownError(exc.message) from exc
+
+        after = self._known_liveness(identity)
+        if after.state is RuntimeState.STOPPED:
+            return True
+        if pinned_stop_called:
+            return False
+        # A stale database status can prevent dispatch; only Docker's current
+        # evidence can authorize acting on the same immutable container.
+        return self._force_remove_container(after)
 
     def ready(self) -> bool:
         self._assert_worker_thread()
         if self._refresh_start is None:
             return False
-        # Resolve/cache the real container name here, off the event loop.
-        self._active_container_name()
         future = asyncio.run_coroutine_threadsafe(self._ready_async(), self._loop)
         try:
             return bool(
@@ -244,130 +303,233 @@ class DockerServerRuntimeAdapter:
     def _assert_worker_thread(self) -> None:
         _assert_off_loop(self._loop_thread_id, "DockerServerRuntimeAdapter")
 
-    def _dispatch(self, coro: Awaitable[CommandResult], *, timeout: float) -> CommandResult:
-        future = asyncio.run_coroutine_threadsafe(cast(Any, coro), self._loop)
+    def _dispatch(
+        self, invoke: Callable[[], Awaitable[CommandResult]], *, timeout: float
+    ) -> CommandResult:
+        async def _run() -> CommandResult:
+            # A refresh holds the lifecycle lease (then the repo lease) in the
+            # parent task and joins this worker before releasing either. The
+            # handler runs on a fresh task with a copied context, so bind the
+            # inherited lifecycle lease to this task; without the binding its
+            # acquire would look like a new, out-of-order acquisition.
+            token = inherited_lifecycle_token(self._server_id)
+            if token is None:
+                assert_no_repo_lease_held(joined_server_id=self._server_id)
+                return await invoke()
+            async with get_lifecycle_lease_manager().adopt(token):
+                return await invoke()
+
+        future = asyncio.run_coroutine_threadsafe(_run(), self._loop)
         try:
             return future.result(timeout=timeout)
         except BaseException:
             future.cancel()
             raise
 
-    def _container_candidates(self) -> list[str]:
-        candidates = [self._configured_container_name]
-        for name in (
-            f"{IDENTITY.temp_prefix_new}{self._server_id}",
-            f"{IDENTITY.temp_prefix_legacy}{self._server_id}",
-        ):
-            if name not in candidates:
-                candidates.append(name)
-        return candidates
-
-    def _inspect_state(self, name: str) -> dict[str, Any] | None:
-        """Return Docker's ``State`` object for ``name``, or ``None`` if absent."""
-        if not name:
-            return None
-        try:
-            output = self._docker_command(
-                ["inspect", "--format", "{{json .State}}", name],
-                DEFAULT_DOCKER_TIMEOUT_SECONDS,
+    def _discover_container(self, expected_identity: str | None) -> tuple[str, str] | None:
+        # Inspect errors are never absence evidence. Successful inventory covers
+        # the recorded handle, both generations of managed names, and owner labels.
+        output = self._docker_command(
+            ["ps", "--all", "--no-trunc", "--format", "{{json .}}"],
+            DEFAULT_DOCKER_TIMEOUT_SECONDS,
+        )
+        handle = self._authoritative_handle
+        id_prefix = handle if _DOCKER_ID_PREFIX.fullmatch(handle) else None
+        candidate: tuple[str, str] | None = None
+        for line in output.splitlines():
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("unexpected Docker inventory record")
+            identity, names, labels = row.get("ID"), row.get("Names"), row.get("Labels")
+            if not isinstance(identity, str) or not _DOCKER_ID.fullmatch(identity):
+                raise ValueError("invalid container ID in Docker inventory")
+            if not isinstance(names, str) or not isinstance(labels, str):
+                raise ValueError("missing container names or labels in Docker inventory")
+            listed_names = names.split(",")
+            if not all(_DOCKER_NAME.fullmatch(name) for name in listed_names):
+                raise ValueError("invalid container name in Docker inventory")
+            matches_handle = handle in listed_names or (
+                id_prefix is not None and identity.startswith(id_prefix)
             )
-        except Exception:  # noqa: BLE001 - absent container is a valid state
-            return None
-        text = output.strip().strip("'\"")
-        if not text:
-            return None
-        if text.lower() in ("true", "false"):
-            return {"Running": text.lower() == "true"}
-        try:
-            parsed = json.loads(text)
-        except (TypeError, ValueError):
-            return None
-        if isinstance(parsed, bool):
-            return {"Running": parsed}
-        if isinstance(parsed, dict):
-            return cast(dict[str, Any], parsed)
-        return None
-
-    def _is_container_running(self, name: str) -> bool:
-        state = self._inspect_state(name)
-        return bool(state and state.get("Running"))
-
-    def _active_container_name(self) -> str:
-        """Resolve the real container name, honouring legacy ``mcs-`` names.
-
-        B-3: the DB handle (``server.runtime.external_id``) is authoritative.
-        When Docker only knows a different managed name, fail closed instead of
-        acting on a container that is not the one the panel recorded.
-        """
-        if self._resolved_container_name is not None:
-            return self._resolved_container_name
-        found = [
-            name
-            for name in self._container_candidates()
-            if self._inspect_state(name) is not None
-        ]
-        if found:
-            if self._explicit_container_name:
-                if self._explicit_container_name not in found:
-                    raise ConflictError(
-                        f"Server '{self._server_id}' runtime handle points at "
-                        f"'{self._explicit_container_name}' but Docker only knows "
-                        f"'{found[0]}'; refusing to act on a mismatched container"
+            managed_name = any(name in self._container_candidates for name in listed_names)
+            container_labels = labels.split(",")
+            isolated = not _ISOLATED_RUNTIME_LABELS.isdisjoint(container_labels)
+            if isolated:
+                if matches_handle or identity == expected_identity or managed_name:
+                    raise _DockerIdentityConflictError(
+                        "Live runtime handle names an isolated container"
                     )
-                chosen = self._explicit_container_name
-            else:
-                chosen = found[0]
-        else:
-            chosen = self._configured_container_name
-        self._resolved_container_name = chosen
-        self._container_name = chosen
-        return chosen
+                continue
+            if not (
+                matches_handle or identity == expected_identity or managed_name
+                or not self._owner_markers.isdisjoint(container_labels)
+            ):
+                continue
+            if candidate is not None:
+                raise _DockerIdentityConflictError(
+                    "Multiple managed Docker containers match server"
+                )
+            if len(listed_names) != 1:
+                raise _DockerIdentityConflictError(
+                    "Docker did not report a unique container name"
+                )
+            candidate = (identity, listed_names[0])
 
-    def _run_docker_quiet(self, args: list[str]) -> bool:
+        if candidate is not None:
+            identity, name = candidate
+            if (
+                (handle and name != handle and not (id_prefix and identity.startswith(id_prefix)))
+                or (not handle and name not in self._container_candidates)
+                or (expected_identity is not None and identity != expected_identity)
+            ):
+                expected = expected_identity or handle or self._default_container_name
+                raise _DockerIdentityConflictError(
+                    f"Docker reports mismatched container '{name}' ({identity}); "
+                    f"expected runtime '{expected}'"
+                )
+        return candidate
+
+    def _inspect_liveness(self, identity: str, name: str) -> RuntimeLiveness:
+        output = self._docker_command(
+            ["inspect", "--type", "container", "--format", _DOCKER_INSPECT_FORMAT, identity],
+            DEFAULT_DOCKER_TIMEOUT_SECONDS,
+        )
+        record = json.loads(output)
+        if not isinstance(record, dict):
+            raise ValueError("unexpected Docker inspect record")
+        if record.get("id") != identity or record.get("name") != f"/{name}":
+            raise _DockerIdentityConflictError(f"Docker container identity changed for '{name}'")
+        labels = record.get("labels")
+        owners = (
+            {labels[key] for key in _DOCKER_OWNER_LABELS if key in labels}
+            if isinstance(labels, dict)
+            else set()
+        )
+        if owners != {self._server_id}:
+            raise _DockerIdentityConflictError(
+                f"Docker container '{name}' has a missing or mismatched owner label"
+            )
+        if any(f"{key}={value}" in _ISOLATED_RUNTIME_LABELS for key, value in labels.items()):
+            raise _DockerIdentityConflictError(f"Docker container '{name}' is not a live runtime")
+        state = record.get("state")
+        if not isinstance(state, dict):
+            raise ValueError(f"Docker did not report state for container '{name}'")
+        status = state.get("Status")
+        flags = (state.get("Running"), state.get("Paused"), state.get("Restarting"))
+        if not isinstance(status, str) or not all(isinstance(value, bool) for value in flags):
+            raise ValueError(f"Docker reported invalid state for container '{name}'")
+        if status in ("running", "paused", "restarting"):
+            return RuntimeLiveness(RuntimeState.RUNNING, identity=identity)
+        if status in ("created", "exited", "dead") and not any(flags):
+            return RuntimeLiveness(RuntimeState.STOPPED, identity=identity)
+        raise ValueError(
+            f"Docker reported inconsistent or unsupported state '{status}' for '{name}'"
+        )
+
+    def _runtime_liveness(self, expected_identity: str | None = None) -> RuntimeLiveness:
+        if self._unresolved_action is not None:
+            return RuntimeLiveness(RuntimeState.UNKNOWN, cause=self._unresolved_action)
+        identity = None
         try:
-            self._docker_command(args, DEFAULT_DOCKER_TIMEOUT_SECONDS)
-            return True
-        except Exception as exc:  # noqa: BLE001 - cleanup is best effort
-            logger.debug("docker %s failed during cleanup: %s", " ".join(args[:2]), exc)
-            return False
+            candidate = self._discover_container(expected_identity)
+            if candidate is None:
+                return RuntimeLiveness(RuntimeState.STOPPED)
+            identity, name = candidate
+            return self._inspect_liveness(identity, name)
+        except Exception as exc:  # noqa: BLE001 - failed read-only evidence is unknown
+            return RuntimeLiveness(
+                RuntimeState.UNKNOWN,
+                cause=f"Cannot establish Docker liveness for server '{self._server_id}': {exc}",
+                identity=identity,
+                override_allowed=not isinstance(exc, _DockerIdentityConflictError),
+            )
 
-    def _wait_until_not_running(self, name: str) -> bool:
+    def _known_liveness(self, expected_identity: str | None = None) -> RuntimeLiveness:
+        liveness = self._runtime_liveness(expected_identity)
+        if liveness.state is RuntimeState.UNKNOWN:
+            assert liveness.cause is not None
+            raise RuntimeLivenessUnknownError(liveness.cause)
+        return liveness
+
+    def _stop_pinned_container(self, identity: str) -> bool:
+        if self._known_liveness(identity).state is RuntimeState.STOPPED:
+            return True
+        self._run_docker_stop_action(
+            ["stop", "--time", str(_DOCKER_STOP_GRACE_SECONDS), identity],
+            timeout=_DOCKER_STOP_GRACE_SECONDS + DEFAULT_DOCKER_TIMEOUT_SECONDS,
+        )
+        after = self._known_liveness(identity)
+        return after.state is RuntimeState.STOPPED or self._force_remove_container(after)
+
+    def _run_docker_stop_action(
+        self, args: list[str], *, timeout: float = DEFAULT_DOCKER_TIMEOUT_SECONDS
+    ) -> None:
+        if self._unresolved_action is not None:
+            raise RuntimeLivenessUnknownError(self._unresolved_action)
+        try:
+            self._docker_command(args, timeout)
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            cause = (
+                f"Docker {args[0]} timed out for server '{self._server_id}'; "
+                "the stop action may still be in progress"
+            )
+            self._unresolved_action = cause
+            raise RuntimeLivenessUnknownError(cause) from exc
+        except (OSError, RuntimeError) as exc:
+            cause = (
+                f"Docker {args[0]} failed for server '{self._server_id}'; "
+                f"the stop action is unconfirmed: {exc}"
+            )
+            self._unresolved_action = cause
+            raise RuntimeLivenessUnknownError(cause) from exc
+
+    def _force_remove_container(self, liveness: RuntimeLiveness) -> bool:
+        identity = liveness.identity
+        assert identity is not None
+        logger.warning("Forcing removal of Docker container %s for %s", identity, self._server_id)
+        if liveness.state is RuntimeState.RUNNING:
+            self._run_docker_stop_action(["kill", identity])
+            if self._known_liveness(identity).identity is None:
+                return True
+        self._run_docker_stop_action(["rm", "-f", identity])
         deadline = time.monotonic() + DOCKER_STOP_VERIFY_TIMEOUT_SECONDS
         while True:
-            if not self._is_container_running(name):
+            if self._known_liveness(identity).state is RuntimeState.STOPPED:
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(DOCKER_STOP_POLL_INTERVAL_SECONDS)
 
-    def _force_remove_container(self, name: str) -> None:
-        if self._is_container_running(name):
-            self._run_docker_quiet(["kill", name])
-        self._run_docker_quiet(["rm", "-f", name])
-        self._wait_until_not_running(name)
-
-    def _cleanup_failed_start(self) -> None:
-        """B-2: provider-level kill/rm after a failed or timed-out start."""
+    def _cleanup_failed_start(self, previous_identity: str | None, *, timed_out: bool) -> None:
+        """Remove only a verified, owned container affected by this start."""
         try:
-            name = self._active_container_name()
-        except ConflictError:
-            name = self._configured_container_name
-        self._force_remove_container(name)
-        # A later start may create the container afresh; re-resolve next time.
-        self._resolved_container_name = None
-
-    def _container_running_unchecked(self) -> bool:
-        return self._is_container_running(self._active_container_name())
+            live = self._known_liveness()
+            if (
+                live.identity is not None
+                and (live.identity != previous_identity or live.state is RuntimeState.RUNNING)
+                and not self._force_remove_container(live)
+            ):
+                logger.warning("Docker container for %s survived cleanup", self._server_id)
+        except RuntimeLivenessUnknownError as exc:
+            logger.warning("Could not prove failed-start cleanup for %s: %s", self._server_id, exc)
+        finally:
+            if timed_out and self._unresolved_action is None:
+                self._unresolved_action = (
+                    f"Docker start for server '{self._server_id}' timed out; "
+                    "the start action may still be in progress"
+                )
 
     async def _container_running_async(self) -> bool:
-        return await asyncio.to_thread(self._container_running_unchecked)
+        return await asyncio.to_thread(self.process_alive)
 
     def _docker_logs(self, since: datetime | None) -> str:
-        container_name = self._active_container_name()
+        identity = self._known_liveness().identity
+        if identity is None:
+            return ""
         args = ["logs", "--tail", "200"]
         if since is not None:
             args.extend(["--since", since.astimezone(UTC).isoformat()])
-        args.extend(["--timestamps", container_name])
+        args.extend(["--timestamps", identity])
         return self._docker_command(args, DEFAULT_DOCKER_TIMEOUT_SECONDS)
 
     async def _ready_async(self) -> bool:
@@ -379,7 +541,6 @@ class DockerServerRuntimeAdapter:
 
         result = await poll_boot_signals(
             timeout=self._startup_timeout_seconds,
-            container_name=self._container_name,
             liveness_check=self._container_running_async,
             crash_dir=self._server_dir / "crash-reports",
             log_path=self._server_dir / "logs" / "latest.log",

@@ -4,6 +4,7 @@ import { IconButton } from "@/components/ui/Button";
 import { Pagination } from "@/components/ui/Pagination";
 import { EmptyState } from "@/components/ui/States";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
+import { hasUploadFilePayload } from "@/utils/fileDrag";
 import {
   getFileClassBadge,
   getFileIconName,
@@ -27,6 +28,7 @@ export interface FilesTableProps {
   activeBranch?: string;
   dropBlockedReason?: string | null;
   activeFilePath?: string | null;
+  highlightedFilePath?: string | null;
   embedded?: boolean;
   selectedPaths: Set<string>;
   onToggleSelect: (path: string) => void;
@@ -64,6 +66,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   activeBranch,
   dropBlockedReason,
   activeFilePath,
+  highlightedFilePath,
   embedded = false,
   selectedPaths,
   onToggleSelect,
@@ -86,9 +89,10 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   const showCheckboxes = canMutateInTable && rows.length > 0;
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
-    e.stopPropagation();
+    // Let the event reach the page-level drop overlay so a single shared
+    // drop visual is shown instead of a competing table-level indicator.
     dragCounterRef.current += 1;
     if (canMutateInTable) {
       setIsDraggingOver(true);
@@ -98,15 +102,14 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
-    e.stopPropagation();
     e.dataTransfer.dropEffect = canMutateInTable ? "copy" : "none";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragCounterRef.current === 0) return;
     e.preventDefault();
-    e.stopPropagation();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
     if (dragCounterRef.current === 0) {
       setIsDraggingOver(false);
@@ -115,7 +118,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
@@ -140,32 +143,15 @@ export const FilesTable: React.FC<FilesTableProps> = ({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       className={`relative flex flex-col flex-1 min-h-0 min-w-0 bg-surface-card overflow-hidden transition-colors ${
-        embedded
-          ? isDraggingOver
-            ? "ring-2 ring-inset ring-accent-primary/30 bg-accent-primary/5"
-            : ""
-          : isDraggingOver
-            ? "rounded-xl border border-accent-primary ring-2 ring-accent-primary/25 bg-accent-primary/5 shadow-xs"
-            : "rounded-xl border border-border-subtle shadow-xs"
+        embedded ? "" : "rounded-xl border border-border-subtle shadow-xs"
       }`}
     >
-      {isDraggingOver && (
-        <div
-          data-testid="files-drop-indicator"
-          className="pointer-events-none flex items-center justify-center gap-2 border-b border-accent-primary/40 bg-accent-primary/10 px-4 py-2 text-xs font-semibold text-text-accent"
-        >
-          <Icon name="upload" size={14} />
-          <span>
-            Drop files to upload into {currentPath || "root"}
-            {activeBranch ? ` (branch: ${activeBranch})` : ""}
-          </span>
-        </div>
-      )}
 
       {!isDraggingOver && isBlockedDragOver && dropBlockedReason && (
         <div
           data-testid="files-drop-blocked-notice"
-          className="pointer-events-none flex items-center justify-center gap-2 border-b border-status-warning-border bg-status-warning-bg px-4 py-2 text-xs font-medium text-status-warning"
+          role="status"
+          className="notice-warning pointer-events-none flex items-center gap-2"
         >
           <Icon name="lock" size={14} />
           <span>{dropBlockedReason}</span>
@@ -217,8 +203,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
           }
         />
       ) : (
-        <div className="overflow-x-auto flex-1 min-h-0 overflow-y-auto">
-          <table className="w-full text-sm text-left">
+        <div className="@container flex-1 min-h-0 overflow-y-auto">
+          <table className="w-full table-fixed text-sm text-left @max-[480px]:[&_td]:px-2 @max-[480px]:[&_th]:px-2">
             <thead className="sticky top-0 z-10 text-xs uppercase bg-surface-muted/90 backdrop-blur-xs text-text-muted border-b border-border-subtle tracking-wider font-semibold">
               <tr>
                 {canMutateInTable && (
@@ -227,6 +213,11 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                       <input
                         type="checkbox"
                         aria-label="Select all"
+                        title={
+                          totalFilteredCount > pageSize
+                            ? `Select all ${rows.length} items on this page`
+                            : "Select all items in this folder"
+                        }
                         checked={isAllSelected}
                         onChange={onToggleSelectAll}
                         className="onx-checkbox"
@@ -235,9 +226,9 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   </th>
                 )}
                 <th scope="col" className="px-4 py-2.5">Name</th>
-                <th scope="col" className="hidden md:table-cell px-4 py-2.5 w-40">Modified</th>
-                <th scope="col" className="hidden sm:table-cell px-4 py-2.5 w-28 text-right">Size</th>
-                <th scope="col" className="px-4 py-2.5 w-36 text-right">Actions</th>
+                <th scope="col" className="hidden @[720px]:table-cell px-4 py-2.5 w-40">Modified</th>
+                <th scope="col" className="hidden @[560px]:table-cell px-4 py-2.5 w-28 text-right">Size</th>
+                <th scope="col" className="px-4 py-2.5 w-40 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
@@ -255,8 +246,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                       <span>..</span>
                     </button>
                   </td>
-                  <td className="hidden md:table-cell px-4 py-2.5 text-text-muted">—</td>
-                  <td className="hidden sm:table-cell px-4 py-2.5 text-right text-text-muted">—</td>
+                  <td className="hidden @[720px]:table-cell px-4 py-2.5 text-text-muted">—</td>
+                  <td className="hidden @[560px]:table-cell px-4 py-2.5 text-right text-text-muted">—</td>
                   <td className="px-4 py-2.5 text-right" />
                 </tr>
               )}
@@ -273,14 +264,21 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   (isLiveState ? file.writable === false : file.editable === false);
 
                 const isRowSelectedInSplit = Boolean(activeFilePath && activeFilePath === file.path);
+                const isHighlighted = Boolean(
+                  highlightedFilePath && highlightedFilePath === file.path,
+                );
 
                 return (
                   <tr
                     key={file.path}
+                    data-file-path={file.path}
+                    data-highlighted={isHighlighted ? "true" : undefined}
                     className={`transition-colors ${
-                      isRowSelectedInSplit
-                        ? "bg-accent-primary/10"
-                        : "hover:bg-surface-hover/50"
+                      isHighlighted
+                        ? "bg-accent-primary/15"
+                        : isRowSelectedInSplit
+                          ? "bg-accent-primary/10"
+                          : "hover:bg-surface-hover/50"
                     }`}
                   >
                     {canMutateInTable && (
@@ -297,6 +295,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
 
                     <td className="px-4 py-2.5 min-w-0">
                       <div className="flex items-center gap-2.5 min-w-0">
+                        {isHighlighted && (
+                          <span
+                            aria-hidden="true"
+                            data-testid="files-highlight-indicator"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary"
+                          />
+                        )}
                         <button
                           type="button"
                           className="flex items-center gap-2.5 cursor-pointer text-left focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus rounded min-w-0"
@@ -317,7 +322,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                             size={16}
                             className="text-text-muted shrink-0"
                           />
-                          <span className="font-medium text-text-primary truncate hover:text-text-accent transition-colors">
+                          <span title={file.name} className="font-medium text-text-primary truncate hover:text-text-accent transition-colors">
                             {file.name}
                           </span>
                         </button>
@@ -325,7 +330,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                         {badge && (
                           <span
                             title={badge.title}
-                            className={`hidden sm:inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${BADGE_TONE_CLASSES[badge.tone]}`}
+                            className={`hidden @[720px]:inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${BADGE_TONE_CLASSES[badge.tone]}`}
                           >
                             {badge.label}
                           </span>
@@ -360,13 +365,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                     </td>
 
                     <td
-                      className="hidden md:table-cell px-4 py-2.5 whitespace-nowrap text-xs text-text-muted"
+                      className="hidden @[720px]:table-cell px-4 py-2.5 whitespace-nowrap text-xs text-text-muted"
                       title={exactMod}
                     >
                       {relativeMod || "—"}
                     </td>
 
-                    <td className="hidden sm:table-cell px-4 py-2.5 whitespace-nowrap text-right text-xs font-mono tabular-nums text-text-muted">
+                    <td className="hidden @[560px]:table-cell px-4 py-2.5 whitespace-nowrap text-right text-xs font-mono tabular-nums text-text-muted">
                       {file.is_dir ? "—" : formatBytes(file.size)}
                     </td>
 
@@ -512,6 +517,19 @@ export const FilesTable: React.FC<FilesTableProps> = ({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {canMutateInTable && (
+        <div
+          data-testid="files-drop-hint"
+          className="flex shrink-0 items-center justify-center gap-1.5 border-t border-border-subtle px-4 py-1.5 text-[11px] text-text-muted"
+        >
+          <Icon name="upload" size={12} />
+          <span>
+            Drop files to upload into {currentPath || "root"}
+            {activeBranch ? ` (branch: ${activeBranch})` : ""}
+          </span>
         </div>
       )}
     </div>

@@ -13,6 +13,7 @@ import { SafeUpgradeWizardModal } from "./SafeUpgradeWizardModal";
 import { UpgradePinnedBanner } from "./UpgradePinnedBanner";
 
 const mockApi = {
+  getMe: vi.fn(),
   listServerUpgrades: vi.fn(),
   listSoftwareVersions: vi.fn(),
   getServerExposure: vi.fn(),
@@ -112,7 +113,7 @@ function renderWithBranch(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/servers/srv-wave2/settings?tab=lifecycle"]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch,
               setBranch,
               gitBacked: true,
@@ -141,6 +142,19 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useOperationStore.getState().reset();
+    mockApi.getMe.mockResolvedValue({
+      user_id: "admin-1",
+      email: "admin@example.com",
+      display_name: "Admin",
+      roles: ["admin"],
+      permissions: ["*"],
+      is_active: true,
+      created_at: "2026-01-01T00:00:00Z",
+      last_login_at: null,
+      all_servers_access: true,
+      assigned_server_ids: [],
+      denied_permissions: [],
+    });
     mockApi.listServerUpgrades.mockResolvedValue({
       server_id: "srv-wave2",
       items: [],
@@ -265,7 +279,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
 
     expect(
       await screen.findByTestId("upgrade-branch-policy-banner"),
-    ).toHaveTextContent("In-place branch upgrade: feat (offline)");
+    ).toHaveTextContent("In-place branch update: feat");
 
     const mcInput = screen.getByLabelText("Target Minecraft");
     await user.clear(mcInput);
@@ -314,10 +328,10 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
       "/servers/srv-wave2/settings?tab=lifecycle",
     );
 
-    // Once HEALTH_GATE becomes active on next poll, auto-navigates to branch console + docks drawer
+    // Once HEALTH_GATE becomes active on next poll, auto-navigates to branch console without auto-opening details
     await waitFor(
       () => {
-        expect(useOperationStore.getState().activeDrawerId).toBe("op-branch-feat-1");
+        expect(useOperationStore.getState().activeDetailsId).toBeNull();
         expect(onClose).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId("location-probe")).toHaveTextContent(
           "/servers/srv-wave2/console?branch=feat",
@@ -356,7 +370,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await waitFor(() =>
       expect(
         screen.getByTestId("upgrade-branch-policy-banner"),
-      ).toHaveTextContent("Running branch protected: feat (online)"),
+      ).toHaveTextContent("Running branch protected: feat"),
     );
 
     await user.click(screen.getByTestId("plan-upgrade-btn"));
@@ -414,7 +428,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     expect(mockApi.destroyBranchRun).not.toHaveBeenCalled();
   });
 
-  it("defaults non-main branch Health Gate checkbox to checked and sends run_health_gate: false when unchecked", async () => {
+  it("defaults non-main branch Test Boot checkbox to checked and sends run_health_gate: false when unchecked", async () => {
     const user = userEvent.setup();
     mockApi.planServerUpgrade.mockResolvedValue({
       ...UPGRADE_BASE,
@@ -464,15 +478,15 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await user.clear(mcInput);
     await user.type(mcInput, "1.21.4");
     await user.click(screen.getByTestId("plan-upgrade-btn"));
-    await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
-    const checkbox = await screen.findByLabelText(
-      /Boot & verify branch container \(Health Gate\)/i,
-    );
+    // Open collapsed Advanced Options on Step 2 and disable Test Boot
+    await user.click(await screen.findByTestId("upgrade-step2-advanced-options-toggle"));
+    const checkbox = await screen.findByTestId("upgrade-run-health-gate-toggle");
     expect(checkbox).toBeChecked();
     await user.click(checkbox);
     expect(checkbox).not.toBeChecked();
 
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-branch-upgrade-btn"));
     await waitFor(() => {
       expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(

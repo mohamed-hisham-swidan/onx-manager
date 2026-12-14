@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the Alembic migration chain satisfies the release DB compatibility floor.
 
-This is the CI-side complement to the Phase 5.5 startup check. It reuses the
+This is the CI counterpart to the startup database revision check. It reuses the
 single authoritative declaration and graph helpers from
 ``app.core.persistence.db_revision`` (``load_revision_parents``,
 ``evaluate_revision``, ``RELEASE_MINIMUM_DB_REVISION``) — no compatibility

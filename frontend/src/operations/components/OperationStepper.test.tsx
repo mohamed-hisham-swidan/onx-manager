@@ -1,10 +1,10 @@
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { act, render, screen } from "@testing-library/react";
 import { OperationStepper } from "./OperationStepper";
 import type { OperationStep } from "../types";
 
 describe("OperationStepper — artifacts, 5-check health gate & terminal freeze", () => {
-  it("renders per-artifact download progress and 5-check Health Gate checklist", () => {
+  it("renders per-artifact download progress and 5-check Test Boot checklist", () => {
     const steps: OperationStep[] = [
       {
         id: "s1",
@@ -38,7 +38,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         status: "IN_PROGRESS",
         progress: 0.8,
         elapsed_ms: 22100,
-        message_key: "Booting server & running 5-check Health Gate",
+        message_key: "Booting server & running 5-check Test Boot",
         safe_to_retry: false,
         context: {
           checks: [
@@ -164,5 +164,240 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.getAllByTestId("step-icon-failed")).toHaveLength(2);
     expect(screen.getByTestId("operation-step-HEALTH_GATE")).toHaveAttribute("data-status", "FAILED");
     expect(screen.getByTestId("operation-step-HEALTH_GATE_RUNNING")).toHaveAttribute("data-status", "FAILED");
+  });
+
+  it("clamps download progress, displays transfer stats, and renders skipped steps cleanly", () => {
+    const startIso = "2026-11-25T10:00:00.000Z";
+    const steps: OperationStep[] = [
+      {
+        id: "s-dl",
+        step_id: "DOWNLOAD_MODS",
+        sequence: 1,
+        status: "IN_PROGRESS",
+        progress: 85, // legacy >1.0 record must clamp to 100%
+        elapsed_ms: 1000,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          completed_files: 12,
+          total_files: 40,
+          bytes_done: 15 * 1024 * 1024,
+          bytes_total: 50 * 1024 * 1024,
+          speed_bps: 2.5 * 1024 * 1024,
+          current_file: "mods/sodium-fabric.jar",
+          slow_warning: true,
+        },
+        started_at: startIso,
+        completed_at: null,
+      },
+      {
+        id: "s-skip",
+        step_id: "HEALTH_GATE",
+        sequence: 2,
+        status: "SKIPPED",
+        progress: null,
+        elapsed_ms: 0,
+        message_key: null,
+        safe_to_retry: false,
+        context: {},
+        started_at: null,
+        completed_at: null,
+      },
+    ];
+
+    const { rerender } = render(
+      <OperationStepper
+        steps={steps}
+        currentStepId="DOWNLOAD_MODS"
+        nowMs={Date.parse("2026-11-25T10:00:05.500Z")}
+        operationStatus="RUNNING"
+      />,
+    );
+
+    // Clamped progress bar
+    const progressBar = screen.getByRole("progressbar");
+    expect(progressBar).toHaveAttribute("aria-valuenow", "100");
+
+    // Transfer strip & slow warning
+    const transfer = screen.getByTestId("step-transfer-summary-DOWNLOAD_MODS");
+    expect(transfer).toHaveTextContent("12 / 40 files");
+    expect(transfer).toHaveTextContent("15.0 MB / 50.0 MB");
+    expect(transfer).toHaveTextContent("2.5 MB/s");
+    expect(transfer).toHaveTextContent("mods/sodium-fabric.jar");
+    expect(screen.getByTestId("step-slow-warning-DOWNLOAD_MODS")).toHaveTextContent(
+      /Taking longer than usual/i,
+    );
+
+    // SKIPPED renders neutral skipped icon & badge (never green completed checkmark)
+    expect(screen.getByTestId("step-icon-skipped")).toBeInTheDocument();
+    expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
+    expect(screen.queryByTestId("step-icon-completed")).not.toBeInTheDocument();
+
+    expect(screen.queryByText("5.5s")).not.toBeInTheDocument();
+    rerender(
+      <OperationStepper
+        steps={steps.map((step) => step.step_id === "DOWNLOAD_MODS" ? { ...step, progress: 0.25 } : step)}
+        currentStepId="DOWNLOAD_MODS"
+        nowMs={Date.parse("2026-11-25T10:00:12.000Z")}
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(progressBar).toHaveAttribute("aria-valuenow", "25");
+    expect(transfer).toHaveTextContent("25%");
+  });
+
+  it("ticks during a stalled download without a fresh progress payload", () => {
+    vi.useFakeTimers();
+    try {
+      const started = new Date("2026-11-25T10:00:00Z");
+      vi.setSystemTime(started.getTime() + 65_700);
+      const steps: OperationStep[] = [{
+        id: "s-dl",
+        step_id: "DOWNLOAD_MODS",
+        sequence: 1,
+        status: "IN_PROGRESS",
+        progress: 0.19,
+        elapsed_ms: 10_914,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          completed_files: 115,
+          total_files: 257,
+          current_file: "mods/SnowUnderTrees-2.5.4+1.20.1.jar",
+        },
+        started_at: started.toISOString(),
+        completed_at: null,
+      }];
+      const { rerender } = render(<OperationStepper steps={steps} operationStatus="RUNNING" />);
+      expect(screen.getByRole("progressbar", { name: "Download Mods" })).not.toHaveAttribute("aria-valuenow");
+      expect(screen.getByText("65.7s")).toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(250); });
+      expect(screen.getByText("66.0s")).toBeInTheDocument();
+      expect(screen.getByText("115 / 257 files")).toBeInTheDocument();
+
+      const failed: OperationStep[] = [{ ...steps[0], status: "FAILED", elapsed_ms: 66_000 }];
+      rerender(<OperationStepper steps={failed} operationStatus="FAILED" />);
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(screen.getByText("66.0s")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const applyStep = (messageKey: string | null = null): OperationStep[] => [
+    {
+      id: "s-apply",
+      step_id: "APPLY_AND_COMMIT",
+      sequence: 5,
+      status: "IN_PROGRESS",
+      progress: 0.5,
+      elapsed_ms: 1000,
+      message_key: messageKey,
+      safe_to_retry: true,
+      context: {},
+      started_at: "2026-11-25T10:00:00Z",
+      completed_at: null,
+    },
+  ];
+
+  it("shows Apply Files in Simple Mode and never mentions Commit", () => {
+    render(
+      <OperationStepper
+        steps={applyStep()}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+        serverMode="simple"
+      />,
+    );
+    expect(screen.getByText("Apply Files")).toBeInTheDocument();
+    expect(screen.queryByText(/Commit/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
+  });
+
+  it("shows Apply & Commit in Advanced Mode", () => {
+    render(
+      <OperationStepper
+        steps={applyStep()}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+        serverMode="advanced"
+      />,
+    );
+    expect(screen.getByText("Apply & Commit")).toBeInTheDocument();
+    expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
+  });
+
+  it("labels the boot-verification step as Boot Check, never Health Gate", () => {
+    const steps: OperationStep[] = [
+      {
+        id: "s-hg",
+        step_id: "HEALTH_GATE",
+        sequence: 4,
+        status: "IN_PROGRESS",
+        progress: 0.5,
+        elapsed_ms: 1000,
+        message_key: "Health Gate",
+        safe_to_retry: false,
+        context: {},
+        started_at: "2026-11-25T10:00:00Z",
+        completed_at: null,
+      },
+    ];
+    render(
+      <OperationStepper
+        steps={steps}
+        currentStepId="HEALTH_GATE"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Boot Check")).toBeInTheDocument();
+    expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
+  });
+
+  it("labels a skipped boot-verification step as Boot Check with a Skipped badge", () => {
+    const steps: OperationStep[] = [
+      {
+        id: "s-hg-skipped",
+        step_id: "HEALTH_GATE",
+        sequence: 4,
+        status: "SKIPPED",
+        progress: null,
+        elapsed_ms: 0,
+        message_key: "Health Gate",
+        safe_to_retry: false,
+        context: {},
+        started_at: null,
+        completed_at: null,
+      },
+    ];
+    render(
+      <OperationStepper
+        steps={steps}
+        currentStepId={null}
+        operationStatus="COMPLETED"
+      />,
+    );
+    expect(screen.getByText("Boot Check")).toBeInTheDocument();
+    expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
+    expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
+  });
+
+  it("honors the backend mode-aware label when no mode prop is given", () => {
+    const { rerender } = render(
+      <OperationStepper
+        steps={applyStep("Apply Files")}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Apply Files")).toBeInTheDocument();
+    rerender(
+      <OperationStepper
+        steps={applyStep("Apply & Commit")}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Apply & Commit")).toBeInTheDocument();
   });
 });

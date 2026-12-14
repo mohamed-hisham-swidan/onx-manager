@@ -1,7 +1,4 @@
-"""P5-2 GitHub sync service engine.
-
-Normative contract: ``SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02`` P5, D-A, D-J,
-D-K, OD-v8.4-7, OD-v8.6-6, OD-v8.6-7.
+"""GitHub sync service engine.
 
 The engine keeps GitHub credentials out of ``.git/config``, the isolated
 ``gitconfig``, command lines, logs, DTOs, domain events, and database error
@@ -1202,12 +1199,23 @@ class GitHubSyncService:
             ).scalars().first()
 
             if existing is None:
+                from app.modules.versioning.domain.value_objects import (
+                    normalize_server_type_str,
+                )
+                from app.modules.versioning.infrastructure.git_commit_identity import (
+                    lockfile_identity_from_runner,
+                )
+
                 server = await active_session.get(ServerModel, segment)
+                lock_loader, lock_mc = await asyncio.to_thread(
+                    lockfile_identity_from_runner, runner, commit_sha
+                )
+                stored_type = getattr(server, "server_type", None)
+                stored_version = getattr(server, "minecraft_version", None)
                 manifest = CommitManifest(
-                    server_type=getattr(server, "server_type", None) or "vanilla",
-                    minecraft_version=(
-                        getattr(server, "minecraft_version", None) or "1.21.1"
-                    ),
+                    server_type=lock_loader
+                    or (normalize_server_type_str(stored_type) if stored_type else ""),
+                    minecraft_version=lock_mc or (str(stored_version) if stored_version else ""),
                 )
                 commit = ServerCommit(
                     id=commit_sha,

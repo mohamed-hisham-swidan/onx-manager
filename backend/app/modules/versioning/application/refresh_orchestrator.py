@@ -1,4 +1,4 @@
-"""Refresh staging, carry, swap, health gate, and triad rollback (P2-5d1/d2).
+"""Refresh staging, carry, swap, health gate, and triad rollback.
 
 This module is the foundation of the seven-step live refresh:
 
@@ -12,10 +12,9 @@ This module is the foundation of the seven-step live refresh:
   whose worker thread is always joined before cleanup (``H-6``);
 * previous-tree retention policy parsing and journaled cleanup
   (``D-P25-11``);
-* the 4-step Health Gate, automatic triad rollback (Class A+B fast rename or
+* the 4-step Boot Check, automatic triad rollback (Class A+B fast rename or
   re-export, Class C snapshot restore, Class E backup restore), the
-  ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin
-  (P2-5d2).
+  ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin.
 
 Lock order is fixed: ``ServerLifecycleLeaseManager`` first, then
 ``RepoLeaseManager``. The service layer enforces it; the rollback service
@@ -35,7 +34,6 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -46,21 +44,30 @@ from collections.abc import (
 )
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.exceptions import (
     ConflictError,
     FencingTokenMismatchError,
+    InfrastructureError,
     InsufficientStorageError,
+    MCSError,
     NotFoundError,
+    RefreshRecoveryRequiredError,
     ServerModeVersioningDisabledError,
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
+from app.modules.activity.infrastructure.models import ServerActivityLogModel
+from app.modules.backup.domain.aggregate import BackupAdmissionError, VerifiedBackupReceipt
+from app.modules.plugin.application.commands.reconcile_plugins import reconcile_server_plugins
+from app.modules.versioning.application.edit_preview import EditSelection, preview_server_edit
 from app.modules.versioning.application.refresh_recovery import (
     RefreshStartupReconciler,
 )
@@ -69,11 +76,14 @@ from app.modules.versioning.application.repo_lease import (
     RepoLeaseToken,
 )
 from app.modules.versioning.domain.lockfile import LockfileV21
-from app.modules.versioning.infrastructure.class_c_snapshot import (
-    ClassCSnapshotResult,
-    ClassCSnapshotService,
+from app.modules.versioning.domain.runtime_liveness import (
+    RuntimeLiveness,
+    RuntimeLivenessUnknownError,
+    RuntimeState,
 )
+from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
 from app.modules.versioning.infrastructure.directory_swap import (
+    TREE_IDENTITY_MARKER_NAME,
     DirectorySwapJournal,
     SwapResult,
     swap_directories,
@@ -118,7 +128,6 @@ CRASH_PATTERNS = (
 )
 
 _HOURS_RE = re.compile(r"\A([0-9]{1,3})h?\Z")
-_SWAP_THREAD_NAME = "onx-refresh-swap"
 
 
 # ----------------------------------------------------------------------
@@ -482,6 +491,9 @@ def discover_complement_entries(
     live = _existing_plain_directory(live_dir, "live_dir")
     staging = _existing_plain_directory(staging_dir, "staging_dir")
     superseded = frozenset(_validate_relative_entry(p) for p in superseded_paths if p)
+    blocked_parents = {
+        parent.as_posix() for path in superseded for parent in Path(path).parents
+    }
 
     carried: list[str] = []
     for dirpath, dirnames, filenames in os.walk(live, topdown=True, followlinks=False):
@@ -500,7 +512,7 @@ def discover_complement_entries(
             if relpath in superseded:
                 dirnames.remove(name)
                 continue
-            if not os.path.lexists(staging / relpath):
+            if relpath not in blocked_parents and not os.path.lexists(staging / relpath):
                 carried.append(relpath)
                 dirnames.remove(name)
         for name in filenames:
@@ -512,7 +524,7 @@ def discover_complement_entries(
                     details={"relpath": candidate.relative_to(live).as_posix()[:128]},
                 )
             relpath = candidate.relative_to(live).as_posix()
-            if relpath in superseded:
+            if relpath in superseded or relpath == TREE_IDENTITY_MARKER_NAME:
                 continue
             if not os.path.lexists(staging / relpath):
                 carried.append(relpath)
@@ -567,7 +579,7 @@ def _compute_upgrade_superseded_paths(
             "cache",
             "versions",
             "libraries",
-            ".fabric/server",
+            ".fabric",
             "plugins/.paper-remapped",
         ):
             superseded.add(cache_rel)
@@ -673,31 +685,21 @@ async def run_thread_shielded[T](target: Callable[[], T]) -> T:
     The await is shielded so task cancellation cannot strand the worker: the
     cancellation is re-raised only after the worker thread has finished (H-6).
     """
-    result: dict[str, Any] = {}
+    return await _finish_before_cancelling(asyncio.to_thread(target))
 
-    def runner() -> None:
-        try:
-            result["value"] = target()
-        except BaseException as exc:  # noqa: BLE001 - re-raised on the loop
-            result["error"] = exc
 
-    thread = threading.Thread(target=runner, name=_SWAP_THREAD_NAME, daemon=False)
-    thread.start()
-    join_task = asyncio.ensure_future(asyncio.to_thread(thread.join))
+async def _finish_before_cancelling[T](work: Awaitable[T]) -> T:
+    """Keep leases and compensation ordered after a non-interruptible mutation."""
+    worker = asyncio.ensure_future(work)
     try:
-        await asyncio.shield(join_task)
+        return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        while not join_task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(join_task)
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(worker)
+        if not worker.cancelled():
+            worker.exception()
         raise
-    finally:
-        if thread.is_alive():  # pragma: no cover - defensive
-            thread.join()
-    error = result.get("error")
-    if isinstance(error, BaseException):
-        raise error
-    return result["value"]
 
 
 # ----------------------------------------------------------------------
@@ -782,12 +784,17 @@ class RefreshOrchestrator:
         server_id: str,
         *,
         retention_policy: str | int = RETENTION_UNTIL_HEALTH_GATE,
+        clean: bool = True,
+        confirm_completed_until_confirm: bool = False,
     ) -> tuple[str, ...]:
         """Refuse an unconfirmed ``until_confirm`` tree, else clean prior ``.prev``.
 
         Returns the removed previous-tree paths. A retained tree from a prior
         ``until_confirm`` refresh blocks the next refresh with HTTP 409 until
-        the journal reaches ``UPGRADE_CONFIRMED``.
+        the journal reaches ``UPGRADE_CONFIRMED``. When
+        ``confirm_completed_until_confirm`` is set (a new intentional refresh
+        that has already taken its own fresh backup), a prior ``COMPLETED``
+        tree is confirmed and cleaned instead of blocking.
         """
         segment = validate_server_segment(server_id)
         requested, _ = parse_retention_policy(retention_policy)
@@ -802,6 +809,7 @@ class RefreshOrchestrator:
         # disk or whose linked ServerUpgradeModel is already terminal, must never
         # permanently deadlock future refreshes.
         orphan_cleanup_ids: set[str] = set()
+        auto_confirm_ids: set[str] = set()
         for record in retained:
             if record.phase in ("ROLLING_BACK", "ROLLED_BACK", "FAILED", "FAILED_CLEAN"):
                 orphan_cleanup_ids.add(record.journal_id)
@@ -851,18 +859,20 @@ class RefreshOrchestrator:
                     orphan_cleanup_ids.add(record.journal_id)
                     continue
 
+                if confirm_completed_until_confirm and record.phase == "COMPLETED":
+                    auto_confirm_ids.add(record.journal_id)
+                    continue
+
         for record in retained:
-            if record.journal_id in orphan_cleanup_ids:
+            if record.journal_id in orphan_cleanup_ids or record.journal_id in auto_confirm_ids:
                 continue
             if (
                 record.retention_policy == RETENTION_UNTIL_CONFIRM
                 and record.phase != "UPGRADE_CONFIRMED"
             ):
                 raise ConflictError(
-                    "A previous tree retained until confirmation blocks this refresh: "
-                    f"journal {record.journal_id}, path "
-                    f"{record.previous_path or record.staging_path}, "
-                    f"requested policy {requested}"
+                    "A previous update snapshot is still awaiting confirmation. "
+                    "Confirm the previous update, then try again."
                 )
 
         # A non-terminal journal still owns its previous tree as the operator's
@@ -870,15 +880,16 @@ class RefreshOrchestrator:
         # journal index) would degrade rollback to a re-export that may not even
         # be possible (F1).
         for record in retained:
-            if record.journal_id in orphan_cleanup_ids:
+            if record.journal_id in orphan_cleanup_ids or record.journal_id in auto_confirm_ids:
                 continue
             if not record.terminal:
                 raise ConflictError(
-                    f"A non-terminal refresh journal {record.journal_id} "
-                    f"({record.phase}) owns a retained previous tree; roll back "
-                    "or resolve it before refreshing"
+                    "A previous update is still being resolved. "
+                    "Roll back or confirm it, then try again."
                 )
 
+        if not clean:
+            return ()
         removed: list[str] = []
         for record in retained:
             candidate = record.staging_path if record.used_exchange else record.previous_path
@@ -896,9 +907,17 @@ class RefreshOrchestrator:
                             field="previous_path",
                             details={"path": str(path)[:256]},
                         )
-                    shutil.rmtree(path)
+                    await run_thread_shielded(partial(shutil.rmtree, path))
                     removed.append(str(path))
             await self._repository.mark_previous_tree_cleaned(record.journal_id)
+            if record.journal_id in auto_confirm_ids:
+                mark_confirmed = getattr(self._repository, "mark_upgrade_confirmed", None)
+                if callable(mark_confirmed):
+                    with contextlib.suppress(Exception):
+                        await mark_confirmed(
+                            record.journal_id, fencing_token=record.fencing_token
+                        )
+                await self._mark_linked_upgrades_confirmed(record.journal_id)
         return tuple(sorted(removed))
 
     async def _journal_linked_upgrade_is_terminal(self, journal_id: str) -> bool:
@@ -920,6 +939,27 @@ class RefreshOrchestrator:
                 )
         except Exception:
             return False
+
+    async def _mark_linked_upgrades_confirmed(self, journal_id: str) -> None:
+        """Mark any upgrade row linked to ``journal_id`` as confirmed (best effort)."""
+        session_factory = getattr(self._repository, "_session_factory", None)
+        if session_factory is None:
+            return
+        try:
+            from sqlalchemy import text
+
+            async with session_factory() as session:
+                await session.execute(
+                    text(
+                        "UPDATE server_upgrades SET status = 'confirmed', "
+                        "pinned_until_confirm = 0, confirmed_at = :now "
+                        "WHERE journal_id = :jid AND status = 'active_pinned'"
+                    ),
+                    {"jid": journal_id, "now": datetime.now(UTC)},
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - journal confirmation already succeeded
+            return
 
     def previous_tree_for(self, journal: RefreshJournalRecord) -> Path:
         """Resolve the retained previous tree path for a journal (path-validated)."""
@@ -984,7 +1024,8 @@ class RefreshOrchestrator:
         previous = previous_tree_path(live)
         if os.path.lexists(previous):
             raise ConflictError(
-                f"A previous tree already exists; clean it before refreshing: {previous}"
+                "A previous update snapshot still exists. "
+                "Confirm the previous update, then try again."
             )
 
         carrying = await self._repository.transition(
@@ -1027,6 +1068,8 @@ class RefreshOrchestrator:
                     export_id=carrying.export_id,
                     keep_previous=True,
                     exchange_supported=exchange_supported,
+                    operation_id=carrying.journal_id,
+                    operation_kind="refresh",
                 )
             except BaseException:
                 with contextlib.suppress(Exception):
@@ -1055,7 +1098,7 @@ class RefreshOrchestrator:
 
 
 # ----------------------------------------------------------------------
-# Health Gate (4 steps)
+# Boot Check (4 steps)
 # ----------------------------------------------------------------------
 
 
@@ -1193,9 +1236,9 @@ async def run_health_gate(
 class ServerRuntimePort(Protocol):
     """Minimal runtime surface the refresh/rollback services drive."""
 
-    def is_running(self) -> bool: ...
+    def runtime_liveness(self) -> RuntimeLiveness: ...
 
-    def stop(self) -> bool: ...
+    def stop(self, *, expected_identity: str | None = None) -> bool: ...
 
     def start(self) -> bool: ...
 
@@ -1206,10 +1249,104 @@ class ServerRuntimePort(Protocol):
     def ready(self) -> bool: ...
 
 
+@dataclass(frozen=True)
+class ManualRuntimeOverride:
+    """Operator attestation authorized by the synchronous maintenance route."""
+
+    actor_id: str
+    reason: str
+
+    def require_offline(self, run_health_gate: bool) -> None:
+        if run_health_gate:
+            raise ValidationError(
+                "Disable the Boot Check for emergency offline maintenance", field="run_health_gate"
+            )
+
+
+async def _admit_unknown_runtime(
+    observed: RuntimeLiveness,
+    override: ManualRuntimeOverride | None,
+    repository: RefreshJournalRepository,
+    *,
+    server_id: str,
+    journal_id: str,
+    operation: str,
+) -> None:
+    if observed.state != RuntimeState.UNKNOWN:
+        return
+    if override is None or not observed.override_allowed:
+        raise RuntimeLivenessUnknownError(
+            f"{operation} refused for server '{server_id}': "
+            f"runtime liveness is unknown ({observed.cause or 'no stop evidence'})"
+        )
+    # The regular activity writer can drop a record under SQLite contention.
+    # An emergency bypass requires a committed record before relying on it.
+    async with repository._get_async_factory()() as session:
+        session.add(
+            ServerActivityLogModel(
+                id=uuid.uuid4().hex,
+                server_id=server_id,
+                timestamp=datetime.now(UTC).timestamp(),
+                event_type="versioning.unknown_runtime_override",
+                actor_type="user",
+                actor_id=override.actor_id,
+                summary="Warning: operator proceeded without verified runtime stop",
+                details_json=json.dumps({
+                    "operation": operation,
+                    "journal_id": journal_id,
+                    "reason": override.reason,
+                    "observed_state": observed.state,
+                    "cause": observed.cause,
+                }),
+            )
+        )
+        await session.commit()
+
+
+async def _stop_and_verify(
+    runtime: ServerRuntimePort, observed: RuntimeLiveness, *, operation: str
+) -> RuntimeLiveness:
+    if not await run_thread_shielded(partial(runtime.stop, expected_identity=observed.identity)):
+        raise ConflictError(f"Server runtime did not confirm stop during {operation}")
+    stopped = await asyncio.to_thread(runtime.runtime_liveness)
+    if stopped.state == RuntimeState.UNKNOWN or (
+        stopped.identity is not None and stopped.identity != observed.identity
+    ):
+        raise RuntimeLivenessUnknownError(
+            f"Cannot verify the stopped runtime after {operation} stop: "
+            f"{stopped.cause or 'runtime identity changed'}"
+        )
+    if stopped.state != RuntimeState.STOPPED:
+        raise ConflictError(f"Server runtime is still running after stop during {operation}")
+    return stopped
+
+
+async def _recheck_offline(
+    runtime: ServerRuntimePort, prior: RuntimeLiveness, *, operation: str
+) -> None:
+    latest = await asyncio.to_thread(runtime.runtime_liveness)
+    if latest.state == RuntimeState.RUNNING:
+        raise ConflictError(f"Server runtime is running during {operation}; refusing live mutation")
+    if (
+        latest.state == RuntimeState.UNKNOWN
+        and not (prior.state == RuntimeState.UNKNOWN and latest.override_allowed)
+    ) or (
+        latest.identity is not None
+        and (prior.state == RuntimeState.STOPPED or prior.identity is not None)
+        and latest.identity != prior.identity
+    ):
+        raise RuntimeLivenessUnknownError(
+            f"Runtime offline evidence changed during {operation}: "
+            f"{latest.cause or 'runtime identity changed'}"
+        )
+
+
 class BackupServicePort(Protocol):
     """Pinned Tier-1/Class-E backup surface used by refresh and rollback."""
 
-    async def create_pinned_backup(self, server_id: str, live_dir: Path) -> str: ...
+    async def create_pinned_backup(
+        self, server_id: str, live_dir: Path, *, operation_id: str
+    ) -> VerifiedBackupReceipt: ...
 
     async def restore_backup(self, server_id: str, backup_id: str, live_dir: Path) -> None: ...
 
@@ -1242,46 +1379,97 @@ class Tier1BackupServiceAdapter:
     the versioning module can construct without crossing module boundaries.
     """
 
-    async def create_pinned_backup(self, server_id: str, live_dir: Path) -> str:
-        del live_dir  # The backup saga resolves the tree via the server provider.
+    async def create_pinned_backup(
+        self, server_id: str, live_dir: Path, *, operation_id: str
+    ) -> VerifiedBackupReceipt:
         from app.api.deps import build_backup_encryption, build_storage_backend
         from app.core.config import ConfigFactory
         from app.core.persistence.db import database
         from app.core.saga import SagaOrchestrator
-        from app.modules.backup.domain.aggregate import BackupJob, BackupType
+        from app.modules.backup.domain.aggregate import BackupStatus, BackupTier, BackupType
+        from app.modules.backup.infrastructure.models import BackupJobModel
         from app.modules.backup.infrastructure.repository import SQLBackupRepository
         from app.modules.shared.value_objects import BackupJobId, ServerId
         from app.services.backup_orchestrator import BackupSaga
 
-        backup_id = BackupJobId()
-        async with database.session_factory() as session:
-            repo = SQLBackupRepository(session)
-            job = BackupJob.create(
-                backup_id=backup_id,
-                server_id=ServerId(server_id),
-                backup_type=BackupType.FULL,
-                pinned=True,
-            )
-            await repo.save_job(job)
-            await session.commit()
-        settings = ConfigFactory.global_settings()
-        try:
-            await BackupSaga(SagaOrchestrator()).execute(
-                backup_id=backup_id,
-                server_id=ServerId(server_id),
-                storage=build_storage_backend(settings),
-                encryption=build_backup_encryption(settings.backup_encryption_key_path),
-                backup_type=BackupType.FULL,
-            )
-        except Exception:
+        backup_id = BackupJobId(operation_id)
+        target = ServerId(server_id)
+        created = False
+
+        async def create_job() -> None:
+            nonlocal created
             async with database.session_factory() as session:
-                repo = SQLBackupRepository(session)
-                failed = await repo.get_job(backup_id)
-                failed.mark_failed("Tier-1 refresh backup failed")
-                await repo.save_job(failed)
+                session.add(
+                    BackupJobModel(
+                        id=str(backup_id),
+                        server_id=server_id,
+                        backup_type=BackupType.FULL.value,
+                        tier=BackupTier.TIER_1.value,
+                        status=BackupStatus.PENDING.value,
+                        pinned=False,
+                    )
+                )
                 await session.commit()
+                created = True
+
+        async def release_failed_attempt(exc: BaseException) -> None:
+            if not created:
+                return
+            try:
+                async with database.session_factory() as session:
+                    repo = SQLBackupRepository(session)
+                    job = await repo.get_job(backup_id)
+                    if job.server_id != target:
+                        return
+                    if job.status in (BackupStatus.PENDING, BackupStatus.IN_PROGRESS):
+                        if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                            job.mark_failed_timeout("Mandatory backup interrupted")
+                        else:
+                            job.mark_failed("Mandatory backup could not be verified")
+                    job.unpin()
+                    await repo.save_job(job)
+                    await session.commit()
+            except Exception:
+                logger.exception("Could not release failed mandatory backup %s", backup_id)
+
+        try:
+            await _finish_before_cancelling(create_job())
+            settings = ConfigFactory.global_settings()
+            storage = build_storage_backend(settings)
+            encryption = build_backup_encryption(settings.backup_encryption_key_path)
+            proof = await BackupSaga(SagaOrchestrator()).execute(
+                backup_id=backup_id,
+                server_id=target,
+                storage=storage,
+                encryption=encryption,
+                backup_type=BackupType.FULL,
+                expected_live_dir=live_dir,
+            )
+            if proof is None:
+                raise BackupAdmissionError("Mandatory backup did not return physical proof")
+            async with database.session_factory() as session:
+                job = await SQLBackupRepository(session).get_job(backup_id)
+                if (
+                    job.status != BackupStatus.COMPLETED
+                    or job.server_id != target
+                    or job.backup_type != BackupType.FULL
+                    or job.tier != BackupTier.TIER_1
+                    or job.storage_path != proof.storage_path
+                    or job.size_bytes != proof.size_bytes
+                    or job.checksum != proof.checksum
+                ):
+                    raise BackupAdmissionError("Mandatory backup has no completed artifact")
+        except asyncio.CancelledError as exc:
+            await _finish_before_cancelling(release_failed_attempt(exc))
             raise
-        return str(backup_id)
+        except Exception as exc:
+            await _finish_before_cancelling(release_failed_attempt(exc))
+            if isinstance(exc, BackupAdmissionError):
+                raise
+            raise BackupAdmissionError("Mandatory backup could not be verified") from exc
+        return VerifiedBackupReceipt(
+            backup_id=str(backup_id), server_id=server_id, operation_id=operation_id
+        )
 
     async def restore_backup(self, server_id: str, backup_id: str, live_dir: Path) -> None:
         from app.modules.backup.application.restore_service import perform_safe_restore
@@ -1295,10 +1483,12 @@ class Tier1BackupServiceAdapter:
         from app.modules.backup.infrastructure.repository import SQLBackupRepository
         from app.modules.shared.value_objects import BackupJobId
 
-        del server_id
         async with database.session_factory() as session:
             repo = SQLBackupRepository(session)
-            await repo.set_pinned(BackupJobId(backup_id), pinned)
+            job = await repo.get_job(BackupJobId(backup_id))
+            if str(job.server_id) != server_id:
+                raise BackupAdmissionError("Backup belongs to a different server")
+            await repo.set_pinned(job.backup_id, pinned)
             await session.commit()
 
 
@@ -1308,10 +1498,6 @@ def _assert_no_session_lock(live: Path) -> None:
         raise ConflictError(
             f"{SESSION_LOCK_FILENAME} is still present in {live}; the server is not fully stopped"
         )
-
-
-def _as_awaitable(result: Any) -> Any:
-    return result if inspect.isawaitable(result) else None
 
 
 @dataclass
@@ -1415,6 +1601,7 @@ class TriadRollbackService:
         *,
         reason: str = "",
         fencing_token: int | None = None,
+        runtime_override: ManualRuntimeOverride | None = None,
     ) -> RollbackResult:
         """Restore Class A+B, Class C, and Class E, then journal ``ROLLED_BACK``."""
         segment = validate_server_segment(server_id)
@@ -1454,23 +1641,45 @@ class TriadRollbackService:
         lease_token = record.fencing_token if fencing_token is None else fencing_token
         journal_token = record.fencing_token
         self._assert_fence(segment, lease_token)
+        if record.phase == "QUIESCING":
+            raise RefreshRecoveryRequiredError(
+                segment, journal_id=record.journal_id, phase=record.phase
+            )
+        live = self._orchestrator._path_guard.validate_swap_path(
+            segment,
+            record.live_path,
+            field="live_path",
+            live_root=record.live_path,
+        )
+        if live.is_symlink() or not live.is_dir():
+            raise ValidationError("live_path is not a plain directory", field="live_path")
+        runtime = self._runtime
+        observed = (
+            await asyncio.to_thread(runtime.runtime_liveness)
+            if runtime is not None
+            else RuntimeLiveness(RuntimeState.UNKNOWN, cause="runtime adapter unavailable")
+        )
+        await _admit_unknown_runtime(
+            observed,
+            runtime_override,
+            self._repository,
+            server_id=segment,
+            journal_id=record.journal_id,
+            operation="rollback",
+        )
         journal = await self._repository.transition(
             record.journal_id,
             fencing_token=journal_token,
             phase="ROLLING_BACK",
             error=reason or None,
         )
-        live = self._orchestrator._path_guard.validate_swap_path(
-            segment,
-            journal.live_path,
-            field="live_path",
-            live_root=journal.live_path,
-        )
-        if live.is_symlink() or not live.is_dir():
-            raise ValidationError("live_path is not a plain directory", field="live_path")
         self._assert_fence(segment, lease_token)
-        await self._stop_runtime()
+        if observed.state == RuntimeState.RUNNING:
+            assert runtime is not None
+            await _stop_and_verify(runtime, observed, operation="rollback")
         _assert_no_session_lock(live)
+        if runtime is not None and observed.state != RuntimeState.RUNNING:
+            await _recheck_offline(runtime, observed, operation="rollback")
 
         used_previous = await self._restore_class_ab(segment, journal, live, lease_token)
         restored_class_c = False
@@ -1525,6 +1734,7 @@ class TriadRollbackService:
             phase="ROLLED_BACK",
             error=reason or "refresh rolled back",
         )
+        await reconcile_server_plugins(segment)
         return RollbackResult(
             journal=final,
             used_previous_tree=used_previous,
@@ -1544,12 +1754,44 @@ class TriadRollbackService:
         except ValidationError:
             previous = None
         if previous is not None and os.path.lexists(previous):
-            await asyncio.to_thread(
-                self._swap_previous_tree, segment, journal, live, previous, token
+            await run_thread_shielded(
+                partial(self._swap_previous_tree, segment, journal, live, previous, token)
             )
             return True
         await self._reexport_previous_tree(segment, journal, live, token)
         return False
+
+    @staticmethod
+    def _rollback_entries(live: Path, previous: Path, journal: RefreshJournalRecord) -> list[str]:
+        from app.core.allowlist import classify
+
+        planned = set(journal.carried_entries)
+        entries: list[str] = []
+
+        def collect(rel: str) -> None:
+            source = live / rel
+            if source.is_symlink():
+                raise ValidationError("Symlink in rollback source", field="live_path")
+            if source.is_dir():
+                if rel in planned:
+                    (previous / rel).parent.mkdir(parents=True, exist_ok=True)
+                    entries.append(rel)
+                    return
+                for child in source.iterdir():
+                    collect(child.relative_to(live).as_posix())
+            elif not source.is_file():
+                raise ValidationError("Non-regular rollback entry", field="live_path")
+            elif rel in planned or (
+                classify(rel) in ("C", "E")
+                and not rel.lower().endswith(".jar")
+                and rel not in (".onx-complete.json", TREE_IDENTITY_MARKER_NAME)
+            ):
+                (previous / rel).parent.mkdir(parents=True, exist_ok=True)
+                entries.append(rel)
+
+        for rel in discover_complement_entries(live, previous):
+            collect(rel)
+        return entries
 
     def _swap_previous_tree(
         self,
@@ -1568,11 +1810,16 @@ class TriadRollbackService:
         rollback_source = live.with_name(live.name + ROLLBACK_SOURCE_SUFFIX)
         if os.path.lexists(rollback_source):
             raise ConflictError(f"A stale rollback source blocks rollback: {rollback_source}")
+        entries = self._rollback_entries(live, previous, journal)
+        source_identity = previous.stat()
         os.rename(previous, rollback_source)
         swap_journal = DirectorySwapJournal(
             self._layout.journal / segment / ROLLBACK_SWAP_JOURNAL_FILENAME
         )
+        moved: list[str] = []
         try:
+            self._assert_fence(segment, token)
+            moved = carry_complement_entries(live, rollback_source, entries)
             self._assert_fence(segment, token)
             swap = swap_directories(
                 live,
@@ -1582,18 +1829,23 @@ class TriadRollbackService:
                 previous_main_sha=journal.previous_main_sha,
                 target_main_sha=journal.target_main_sha,
                 keep_previous=False,
+                operation_id=journal.journal_id,
+                operation_kind="rollback",
             )
         except BaseException:
-            with contextlib.suppress(OSError):
-                if os.path.lexists(rollback_source) and not os.path.lexists(previous):
-                    os.rename(rollback_source, previous)
+            if (
+                rollback_source.exists() and live.is_dir() and not os.path.lexists(previous)
+                and os.path.samestat(source_identity, rollback_source.lstat())
+            ):
+                restore_carried_entries(live, rollback_source, moved)
+                os.rename(rollback_source, previous)
             raise
         broken = swap.previous_tree_path
         if os.path.lexists(broken):
             if broken.is_symlink() or not broken.is_dir():
                 raise ValidationError("Broken tree is not a plain directory", field="previous_path")
             self._assert_fence(segment, token)
-            carry_complement_entries(broken, live)
+            assert_carried_entries_present(live, moved)
             shutil.rmtree(broken)
 
     async def _reexport_previous_tree(
@@ -1617,26 +1869,20 @@ class TriadRollbackService:
         if os.path.lexists(staging):
             raise ConflictError(f"A stale rollback tree blocks rollback: {staging}")
         try:
-            result = self._stage_export(
-                staging,
-                journal.previous_main_sha,
-                export_id=journal.export_id or journal.journal_id,
-                fencing_verifier=lambda: self._assert_fence(segment, token),
+            await _finish_before_cancelling(
+                self._export_rollback_tree(staging, journal, segment, token)
             )
-            awaitable = _as_awaitable(result)
-            if awaitable is not None:
-                await awaitable
         except BaseException:
             with contextlib.suppress(OSError):
                 if os.path.lexists(staging) and not staging.is_symlink():
-                    shutil.rmtree(staging)
+                    await run_thread_shielded(partial(shutil.rmtree, staging))
             raise
         if staging.is_symlink() or not staging.is_dir():
             raise ValidationError(
                 "Re-export did not produce a staging directory", field="staging_path"
             )
         self._assert_fence(segment, token)
-        carried = discover_complement_entries(live, staging)
+        carried = await asyncio.to_thread(discover_complement_entries, live, staging)
         # Persist the inverse-carry plan before the first rename so a crash is
         # recoverable even when the swap never reaches its journal.
         await self._repository.transition(
@@ -1645,6 +1891,37 @@ class TriadRollbackService:
             phase="ROLLING_BACK",
             carried_entries=carried,
         )
+        await run_thread_shielded(
+            partial(self._swap_rollback_tree, segment, journal, live, staging, token, carried)
+        )
+
+    async def _export_rollback_tree(
+        self, staging: Path, journal: RefreshJournalRecord, segment: str, token: int
+    ) -> None:
+        export = self._stage_export
+        assert export is not None
+        staged = partial(
+            export,
+            staging,
+            journal.previous_main_sha,
+            export_id=journal.export_id or journal.journal_id,
+            fencing_verifier=lambda: self._assert_fence(segment, token),
+        )
+        result = (
+            staged() if inspect.iscoroutinefunction(export) else await asyncio.to_thread(staged)
+        )
+        if inspect.isawaitable(result):
+            await result
+
+    def _swap_rollback_tree(
+        self,
+        segment: str,
+        journal: RefreshJournalRecord,
+        live: Path,
+        staging: Path,
+        token: int,
+        carried: list[str],
+    ) -> None:
         try:
             carry_complement_entries(live, staging, entries=carried)
             self._assert_fence(segment, token)
@@ -1659,6 +1936,8 @@ class TriadRollbackService:
                 previous_main_sha=journal.previous_main_sha,
                 target_main_sha=journal.target_main_sha,
                 keep_previous=False,
+                operation_id=journal.journal_id,
+                operation_kind="rollback",
             )
         except BaseException:
             # Match carry_and_swap: return every moved entry to live before the
@@ -1674,22 +1953,6 @@ class TriadRollbackService:
                 raise ValidationError("Broken tree is not a plain directory", field="previous_path")
             shutil.rmtree(broken)
 
-    async def _stop_runtime(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            return
-        if await asyncio.to_thread(runtime.is_running):
-            confirmed = await asyncio.to_thread(runtime.stop)
-            if not confirmed:
-                raise ConflictError("Server runtime did not confirm stop during rollback")
-        # B-2: never swap the live tree under a container that a fresh inspect
-        # still reports running. The journal stays ROLLING_BACK and the caller
-        # fails closed for operator reconciliation.
-        if await asyncio.to_thread(runtime.is_running):
-            raise ConflictError(
-                "Server runtime is still running after stop during rollback; "
-                "refusing to touch the live tree"
-            )
 
     async def _load(self, server_id: str, journal_id: str | None) -> RefreshJournalRecord:
         if journal_id is None:
@@ -1756,6 +2019,9 @@ class LiveRefreshRequest:
     target_lockfile: LockfileV21 | None = None
     force_full_upgrade_path: bool = False
     run_health_gate: bool = True
+    start_after_apply: bool = False
+    edit_selection: EditSelection | None = None
+    reset_main_ref_to: str | None = None
 
     @property
     def is_full_upgrade(self) -> bool:
@@ -1781,6 +2047,15 @@ class LiveRefreshResult:
     class_c_snapshot_id: str
     pre_upgrade_backup_id: str
     rolled_back: bool = False
+
+
+@dataclass
+class _RefreshAttempt:
+    before_stop: RuntimeLiveness | None = None
+    stop_confirmed: bool = False
+    merge_attempted: bool = False
+    backup_id: str = ""
+    snapshot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -1832,23 +2107,6 @@ def _read_deployed_lockfile_sync(
     return None
 
 
-def resolve_refresh_boot_timeout(
-    *candidates: Any,
-    default: float,
-) -> float:
-    """Pick the Health Gate boot timeout: the largest configured positive value.
-
-    A server may configure ``startup_timeout_seconds`` and/or
-    ``health_gate_boot_timeout_seconds``; the live refresh must honor the most
-    generous one rather than silently falling back to the global default.
-    """
-    values: list[float] = []
-    for raw in candidates:
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            continue
-        if raw > 0:
-            values.append(float(raw))
-    return max(values) if values else float(default)
 
 
 async def _sync_main_branch_head(
@@ -1946,6 +2204,7 @@ async def _sync_server_metadata_from_lockfile(
             prev_snapshot = {
                 "minecraft_version": writable.minecraft_version,
                 "server_type": writable.server_type,
+                "startup_jar": getattr(writable, "startup_jar", None),
                 "launch_config_json": writable.launch_config_json,
             }
             changed = False
@@ -1982,11 +2241,21 @@ async def _sync_server_metadata_from_lockfile(
                     existing_lc.setdefault("working_directory", "")
                     writable.launch_config_json = json.dumps(existing_lc)
                     changed = True
-            elif (
-                target_loader
-                and target_loader not in {"forge", "neoforge", "quilt"}
-                and "startup_command" in existing_lc
-            ):
+            elif target_loader and target_loader not in {"forge", "neoforge", "quilt"}:
+                if (live_dir / "server.jar").is_file():
+                    if getattr(writable, "startup_jar", None) != "server.jar":
+                        writable.startup_jar = "server.jar"
+                        changed = True
+                    if existing_lc and existing_lc.get("startup_jar") != "server.jar":
+                        existing_lc["startup_jar"] = "server.jar"
+                        writable.launch_config_json = json.dumps(existing_lc)
+                        changed = True
+                if "startup_command" in existing_lc:
+                    existing_lc.pop("startup_command", None)
+                    writable.launch_config_json = json.dumps(existing_lc)
+                    changed = True
+            elif "startup_command" in existing_lc:
+                # Clear stale startup_command when target unix_args.txt is absent.
                 existing_lc.pop("startup_command", None)
                 writable.launch_config_json = json.dumps(existing_lc)
                 changed = True
@@ -2023,6 +2292,8 @@ async def _restore_server_metadata_snapshot(
             writable = cast(Any, srv)
             writable.minecraft_version = prev_snapshot["minecraft_version"]
             writable.server_type = prev_snapshot["server_type"]
+            if "startup_jar" in prev_snapshot and prev_snapshot["startup_jar"] is not None:
+                writable.startup_jar = prev_snapshot["startup_jar"]
             writable.launch_config_json = prev_snapshot["launch_config_json"]
             await session.commit()
 
@@ -2088,6 +2359,7 @@ class LiveRefreshService:
         self._lease_wait_timeout = lease_wait_timeout
         self._holder = holder or f"LiveRefreshService:{os.getpid()}"
         self._now = now or (lambda: datetime.now(UTC))
+        self._reset_main_ref = reset_main_ref
         self._rollback = rollback_service or TriadRollbackService(
             layout,
             repository=self._repository,
@@ -2204,13 +2476,18 @@ class LiveRefreshService:
         health_gate: Any | None = None,
         stage_export: StageExportPort | None = None,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
+        on_backup_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
+        on_log: Callable[[str], Awaitable[None]] | None = None,
+        runtime_override: ManualRuntimeOverride | None = None,
     ) -> LiveRefreshResult:
         """Run the seven-step refresh; roll back automatically on failure."""
         _require_posix_live_refresh()
+        if runtime_override is not None:
+            runtime_override.require_offline(request.run_health_gate)
         segment = validate_server_segment(request.server_id)
         effective_retention = (
             RETENTION_UNTIL_CONFIRM
-            if request.is_full_upgrade
+            if request.is_full_upgrade or request.edit_selection is not None
             else request.retention_policy
         )
         policy, delta = parse_retention_policy(effective_retention)
@@ -2220,7 +2497,8 @@ class LiveRefreshService:
         async with self._lease_context(segment) as lease:
             token = lease.fencing_token
             guard = lease.guard
-            self._orchestrator.preflight(
+            await asyncio.to_thread(
+                self._orchestrator.preflight,
                 segment,
                 live_dir=live,
                 staging_dir=staging,
@@ -2240,9 +2518,82 @@ class LiveRefreshService:
                 await asyncio.to_thread(
                     preflight_secrets, segment, live, request.target_main_sha
                 )
-            await self._orchestrator.prepare_prior_previous_tree(segment, retention_policy=policy)
-            journal = await self._quiesce(segment, request, live, staging, policy, token, guard)
+            runtime = self._require_runtime()
+            observed = await asyncio.to_thread(runtime.runtime_liveness)
+            pre_stop_observed: RuntimeLiveness | None = None
+            if request.edit_selection is not None:
+                stopped_for_edit_preview = False
+                if observed.state == RuntimeState.RUNNING:
+                    if not request.start_after_apply:
+                        raise ConflictError(
+                            "Stop the server and review a fresh edit preview before deploying"
+                        )
+                    pre_stop_observed = observed
+                    observed = await _stop_and_verify(runtime, observed, operation="refresh")
+                    stopped_for_edit_preview = True
+                preview = None
+                try:
+                    preview = await preview_server_edit(
+                        self._layout, segment, "deploy", request.target_main_sha, root=live
+                    )
+                    preview.resolve(request.edit_selection)
+                except ConflictError as exc:
+                    if stopped_for_edit_preview:
+                        conflicting_files = (
+                            [entry.path for entry in preview.entries if entry.action == "conflict"]
+                            if preview is not None
+                            else []
+                        )
+                        raise MCSError(
+                            "Live files conflict with main. Resolve conflicts before starting.",
+                            code="LIVE_SYNC_CONFLICT",
+                            http_status=409,
+                            details={
+                                "preview_id": preview.preview_id if preview is not None else None,
+                                "main_sha": request.target_main_sha,
+                                "deployed_sha": request.previous_main_sha,
+                                "conflicting_files": conflicting_files,
+                            },
+                        ) from exc
+                    raise
+            if runtime_override is None:
+                await _admit_unknown_runtime(
+                    observed,
+                    None,
+                    self._repository,
+                    server_id=segment,
+                    journal_id="",
+                    operation="refresh",
+                )
+            await self._orchestrator.prepare_prior_previous_tree(
+                segment,
+                retention_policy=policy,
+                clean=False,
+                confirm_completed_until_confirm=True,
+            )
+            if guard is not None:
+                await guard.assert_live()
+            journal = await self._repository.create(
+                server_id=segment,
+                fencing_token=token,
+                live_path=live,
+                staging_path=staging,
+                previous_path=previous_tree_path(live),
+                export_id=request.export_id or None,
+                phase="QUIESCING",
+                previous_main_sha=request.previous_main_sha,
+                target_main_sha=request.target_main_sha,
+                retention_policy=policy,
+                runtime_liveness=observed,
+            )
+            attempt = _RefreshAttempt()
+            if pre_stop_observed is not None:
+                attempt.before_stop = pre_stop_observed
+                attempt.stop_confirmed = True
             try:
+                journal = await _finish_before_cancelling(
+                    self._quiesce(journal, runtime, observed, attempt, guard, runtime_override)
+                )
                 return await self._refresh_locked(
                     segment,
                     request,
@@ -2253,46 +2604,58 @@ class LiveRefreshService:
                     delta,
                     token,
                     guard,
+                    attempt=attempt,
                     pre_stage_hook=pre_stage_hook,
                     health_gate=health_gate,
                     stage_export_override=stage_export,
                     on_stage=on_stage,
+                    on_backup_progress=on_backup_progress,
+                    on_log=on_log,
                 )
             except BaseException as exc:
-                await self._compensate(journal, token, exc, guard)
+                try:
+                    await _finish_before_cancelling(
+                        self._compensate(journal, token, exc, guard, attempt=attempt)
+                    )
+                except Exception:
+                    logger.exception("Could not settle refresh %s", journal.journal_id)
+                if isinstance(exc, OperationalError):
+                    # CommandBus retries SQLite lock errors; never replay an
+                    # operation after acquiring its durable mutation intent.
+                    raise InfrastructureError("Refresh journal operation failed") from exc
                 raise
 
     async def _quiesce(
         self,
-        segment: str,
-        request: LiveRefreshRequest,
-        live: Path,
-        staging: Path,
-        policy: str,
-        token: int,
-        guard: FencingGuard | None = None,
+        journal: RefreshJournalRecord,
+        runtime: ServerRuntimePort,
+        observed: RuntimeLiveness,
+        attempt: _RefreshAttempt,
+        guard: FencingGuard | None,
+        runtime_override: ManualRuntimeOverride | None,
     ) -> RefreshJournalRecord:
         if guard is not None:
             await guard.assert_live()
-        runtime = self._require_runtime()
-        if await asyncio.to_thread(runtime.is_running):
-            confirmed = await asyncio.to_thread(runtime.stop)
-            if not confirmed:
-                raise ConflictError(f"Server '{segment}' did not confirm stop; refresh aborted")
-        _assert_no_session_lock(live)
+        if observed.state == RuntimeState.RUNNING:
+            attempt.before_stop = observed
+            observed = await _stop_and_verify(runtime, observed, operation="refresh")
+            attempt.stop_confirmed = True
+        _assert_no_session_lock(Path(journal.live_path))
+        await _admit_unknown_runtime(
+            observed,
+            runtime_override,
+            self._repository,
+            server_id=journal.server_id,
+            journal_id=journal.journal_id,
+            operation="refresh",
+        )
         if guard is not None:
             await guard.assert_live()
-        return await self._repository.create(
-            server_id=segment,
-            fencing_token=token,
-            live_path=live,
-            staging_path=staging,
-            previous_path=previous_tree_path(live),
-            export_id=request.export_id or None,
+        return await self._repository.transition(
+            journal.journal_id,
+            fencing_token=journal.fencing_token,
             phase="QUIESCED",
-            previous_main_sha=request.previous_main_sha,
-            target_main_sha=request.target_main_sha,
-            retention_policy=policy,
+            runtime_liveness=observed,
         )
 
     def _collect_dynamic_class_c(
@@ -2458,6 +2821,7 @@ class LiveRefreshService:
         token: int,
         guard: FencingGuard | None = None,
         *,
+        attempt: _RefreshAttempt,
         pre_stage_hook: Callable[
             [RefreshJournalRecord], Awaitable[str | None] | str | None
         ]
@@ -2465,13 +2829,43 @@ class LiveRefreshService:
         health_gate: Any | None = None,
         stage_export_override: StageExportPort | None = None,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
+        on_backup_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
+        on_log: Callable[[str], Awaitable[None]] | None = None,
     ) -> LiveRefreshResult:
         backup = self._require_backup()
         stage_export = stage_export_override or self._require_stage_export()
         runtime = self._require_runtime()
+        offline = journal.runtime_liveness
+        assert offline is not None  # _quiesce records the admitted stop evidence.
 
         if guard is not None:
             await guard.assert_live()
+        if on_backup_progress is not None:
+            await on_backup_progress(
+                0.15, {"phase": "backup", "message": "Creating a restore point"}
+            )
+        # Own the pin before creating its row so the backup API cannot remove
+        # the artifact in the gap between read-back and BACKED_UP.
+        journal = await self._transition(
+            journal.journal_id,
+            guard=guard,
+            token=token,
+            phase="BACKING_UP",
+            pre_upgrade_backup_id=journal.journal_id,
+        )
+        receipt = await backup.create_pinned_backup(segment, live, operation_id=journal.journal_id)
+        if (
+            not isinstance(receipt, VerifiedBackupReceipt)
+            or not receipt.backup_id
+            or receipt.server_id != segment
+            or receipt.operation_id != journal.journal_id
+        ):
+            raise BackupAdmissionError("Mandatory backup receipt does not match this refresh")
+        attempt.backup_id = receipt.backup_id
+        if on_backup_progress is not None:
+            await on_backup_progress(
+                0.45, {"phase": "snapshot", "message": "Saving a configuration snapshot"}
+            )
 
         dynamic_class_c_paths: set[str] = set()
         try:
@@ -2485,40 +2879,58 @@ class LiveRefreshService:
         except Exception:
             dynamic_class_c_paths = set()
 
-        snapshot: ClassCSnapshotResult = await asyncio.to_thread(
-            self._class_c.create_snapshot,
-            segment,
-            live,
-            dynamic_class_c=dynamic_class_c_paths,
-            pinned=True,
-        )
+        async def _capture_snapshot() -> None:
+            snapshot = await asyncio.to_thread(
+                self._class_c.create_snapshot,
+                segment,
+                live,
+                dynamic_class_c=dynamic_class_c_paths,
+                pinned=False,
+            )
+            attempt.snapshot_id = snapshot.snapshot_id
+
+        await _finish_before_cancelling(_capture_snapshot())
         if guard is not None:
             await guard.assert_live()
-        backup_id = await backup.create_pinned_backup(segment, live)
+        await _recheck_offline(runtime, offline, operation="refresh")
+        _assert_no_session_lock(live)
         journal = await self._transition(
             journal.journal_id,
             guard=guard,
             token=token,
             phase="BACKED_UP",
-            pre_upgrade_backup_id=backup_id,
-            class_c_snapshot_id=snapshot.snapshot_id,
+            pre_upgrade_backup_id=attempt.backup_id,
+            class_c_snapshot_id=attempt.snapshot_id,
+        )
+        await self._unpin_prior_completed_snapshots(segment, backup, guard)
+        await self._orchestrator.prepare_prior_previous_tree(
+            segment, retention_policy=policy, confirm_completed_until_confirm=True
         )
 
         effective_target_main_sha = request.target_main_sha
         if pre_stage_hook is not None:
             if guard is not None:
                 await guard.assert_live()
-            hook_result = pre_stage_hook(journal)
-            hook_awaitable = _as_awaitable(hook_result)
-            if hook_awaitable is not None:
-                hook_result = await hook_awaitable
-            if isinstance(hook_result, str) and hook_result:
-                effective_target_main_sha = hook_result
-                journal = await self._update_journal_target_main_sha(
-                    journal,
-                    fencing_token=token,
-                    target_main_sha=effective_target_main_sha,
+            if on_backup_progress is not None and journal.previous_main_sha:
+                await on_backup_progress(
+                    0.72, {"phase": "merge", "message": "Merging the prepared upgrade"}
                 )
+
+            async def _merge_and_record() -> RefreshJournalRecord:
+                attempt.merge_attempted = bool(journal.previous_main_sha)
+                hook_result = pre_stage_hook(journal)
+                if inspect.isawaitable(hook_result):
+                    hook_result = await hook_result
+                if isinstance(hook_result, str) and hook_result:
+                    return await self._update_journal_target_main_sha(
+                        journal, fencing_token=token, target_main_sha=hook_result
+                    )
+                return journal
+
+            journal = await _finish_before_cancelling(_merge_and_record())
+            effective_target_main_sha = journal.target_main_sha or effective_target_main_sha
+        if on_backup_progress is not None:
+            await on_backup_progress(0.95, {"phase": "ready", "message": "Restore point ready"})
 
         journal = await self._transition(
             journal.journal_id, guard=guard, token=token, phase="STAGING"
@@ -2527,37 +2939,94 @@ class LiveRefreshService:
             await on_stage("STAGE_FILES")
         if guard is not None:
             await guard.assert_live()
-        with staging_enospc_guard(staging, live_dir=live):
-            fencing_verifier = guard.check if guard is not None else _noop_fencing_verifier
-            if inspect.iscoroutinefunction(stage_export):
-                await stage_export(
-                    staging,
-                    effective_target_main_sha,
-                    export_id=journal.export_id or request.export_id,
-                    fencing_verifier=fencing_verifier,
-                )
-            else:
-                staged = await asyncio.to_thread(
+
+        async def _stage() -> None:
+            with staging_enospc_guard(staging, live_dir=live):
+                export = partial(
                     stage_export,
                     staging,
                     effective_target_main_sha,
                     export_id=journal.export_id or request.export_id,
-                    fencing_verifier=fencing_verifier,
+                    fencing_verifier=guard.check if guard is not None else _noop_fencing_verifier,
                 )
-                awaitable = _as_awaitable(staged)
-                if awaitable is not None:
-                    await awaitable
+                staged = (
+                    export() if inspect.iscoroutinefunction(stage_export)
+                    else await asyncio.to_thread(export)
+                )
+                if inspect.isawaitable(staged):
+                    await staged
 
-        superseded_paths = _compute_upgrade_superseded_paths(live, staging, request)
+        await _finish_before_cancelling(_stage())
+
+        superseded_paths = await asyncio.to_thread(
+            _compute_upgrade_superseded_paths, live, staging, request
+        )
+        if request.edit_selection is not None:
+            preview = await preview_server_edit(
+                self._layout, segment, "deploy", effective_target_main_sha, root=live
+            )
+            try:
+                explicit = await run_thread_shielded(
+                    partial(preview.overlay, live, staging, request.edit_selection)
+                )
+            except ConflictError as exc:
+                if request.start_after_apply:
+                    raise MCSError(
+                        "Live files conflict with main. Resolve conflicts before starting.",
+                        code="LIVE_SYNC_CONFLICT",
+                        http_status=409,
+                        details={
+                            "preview_id": preview.preview_id,
+                            "main_sha": effective_target_main_sha,
+                            "deployed_sha": request.previous_main_sha,
+                            "conflicting_files": [
+                                entry.path
+                                for entry in preview.entries
+                                if entry.action == "conflict"
+                            ],
+                        },
+                    ) from exc
+                raise
+            superseded_paths.update(explicit)
+            await _recheck_offline(runtime, offline, operation="refresh")
+            _assert_no_session_lock(live)
+            latest = await preview_server_edit(
+                self._layout, segment, "deploy", effective_target_main_sha, root=live
+            )
+            try:
+                latest.resolve(request.edit_selection)
+                # A carry may change before staging, never during the overlay.
+                if latest.live_sha256 != preview.live_sha256:
+                    raise ConflictError("Live files changed while staging the deployment")
+            except ConflictError as exc:
+                if request.start_after_apply:
+                    raise MCSError(
+                        "Live files conflict with main. Resolve conflicts before starting.",
+                        code="LIVE_SYNC_CONFLICT",
+                        http_status=409,
+                        details={
+                            "preview_id": latest.preview_id,
+                            "main_sha": effective_target_main_sha,
+                            "deployed_sha": request.previous_main_sha,
+                            "conflicting_files": [
+                                entry.path
+                                for entry in latest.entries
+                                if entry.action == "conflict"
+                            ],
+                        },
+                    ) from exc
+                raise
         if on_stage is not None:
             await on_stage("SWAP_LIVE_TREE")
-        carried = await self._orchestrator.carry_and_swap(
-            journal,
-            fencing_token=token,
-            retention_policy=policy,
-            now=self._now(),
-            guard=guard,
-            superseded_paths=superseded_paths,
+        carried = await _finish_before_cancelling(
+            self._orchestrator.carry_and_swap(
+                journal,
+                fencing_token=token,
+                retention_policy=policy,
+                now=self._now(),
+                guard=guard,
+                superseded_paths=superseded_paths,
+            )
         )
         journal = carried.journal
 
@@ -2570,9 +3039,7 @@ class LiveRefreshService:
             session_factory=repo_sf,
         )
 
-        if not request.run_health_gate:
-            health = HealthGateResult(passed=True, reason="Skipped by user")
-        else:
+        if request.run_health_gate:
             journal = await self._transition(
                 journal.journal_id, guard=guard, token=token, phase="STARTING"
             )
@@ -2581,17 +3048,24 @@ class LiveRefreshService:
             mark_refresh_start = getattr(runtime, "mark_refresh_start", None)
             if callable(mark_refresh_start):
                 mark_refresh_start(self._now())
+
+        if request.run_health_gate or request.start_after_apply:
+            # The start guard must recognize our active swap even without a health check.
             prepare_start = getattr(runtime, "prepare_start", None)
             if callable(prepare_start):
                 prepare_start(journal.journal_id)
             try:
-                started = await asyncio.to_thread(runtime.start)
+                started = await run_thread_shielded(runtime.start)
             except BaseException:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
                 raise
             if not started:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
                 raise ConflictError(f"Server '{segment}' failed to start after the swap")
+
+        if not request.run_health_gate:
+            health = HealthGateResult(passed=True, reason="Skipped by user")
+        else:
             journal = await self._transition(
                 journal.journal_id, guard=guard, token=token, phase="VERIFYING_HEALTH"
             )
@@ -2608,12 +3082,29 @@ class LiveRefreshService:
                 )
             if not health.passed:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
-                rolled = await self._rollback.rollback(
-                    segment,
-                    journal.journal_id,
-                    reason=health.reason or f"health gate failed at {health.failed_step}",
-                    fencing_token=token,
+                if on_log is not None:
+                    await on_log("Boot Check failed; restoring the previous live version...")
+                rolled = await _finish_before_cancelling(
+                    self._rollback.rollback(
+                        segment,
+                        journal.journal_id,
+                        reason=health.reason or f"health gate failed at {health.failed_step}",
+                        fencing_token=token,
+                    )
                 )
+                if request.reset_main_ref_to and self._reset_main_ref is not None:
+                    await run_thread_shielded(
+                        partial(
+                            self._reset_main_ref,
+                            segment,
+                            request.reset_main_ref_to,
+                        )
+                    )
+                    await _sync_main_branch_head(
+                        getattr(self._repository, "_session_factory", None),
+                        segment,
+                        request.reset_main_ref_to,
+                    )
                 return LiveRefreshResult(
                     journal=rolled.journal,
                     health=health,
@@ -2624,6 +3115,7 @@ class LiveRefreshService:
 
         if on_stage is not None:
             await on_stage("FINALIZE")
+        await reconcile_server_plugins(segment)
 
         if policy == RETENTION_UNTIL_HEALTH_GATE:
             # Record COMPLETED (terminal) before deleting the previous tree so a
@@ -2636,8 +3128,9 @@ class LiveRefreshService:
                 phase="COMPLETED",
                 previous_tree_retained=True,
             )
-            await self._clean_previous(journal, guard)
-            journal = await self._repository.get(journal.journal_id) or journal
+            if request.run_health_gate:
+                await self._clean_previous(journal, guard)
+                journal = await self._repository.get(journal.journal_id) or journal
         elif policy == RETENTION_UNTIL_CONFIRM:
             journal = await self._transition(
                 journal.journal_id,
@@ -2669,6 +3162,8 @@ class LiveRefreshService:
         token: int,
         exc: BaseException,
         guard: FencingGuard | None = None,
+        *,
+        attempt: _RefreshAttempt | None = None,
     ) -> None:
         current = await self._repository.get(journal.journal_id)
         if current is None or current.terminal:
@@ -2676,6 +3171,7 @@ class LiveRefreshService:
         if guard is not None:
             # Never mutate a tree for a lease this writer no longer owns.
             await guard.assert_live()
+        merged_main = attempt is not None and attempt.merge_attempted
         if current.phase in ("CARRIED", "STARTING", "HEALTH_CHECK", "VERIFYING_HEALTH"):
             with contextlib.suppress(Exception):
                 await self._rollback.rollback(
@@ -2724,6 +3220,7 @@ class LiveRefreshService:
                         live,
                         current.carried_entries,
                     )
+                await self._clean_interrupted_stage(current, guard, merged_main=merged_main)
                 await self._repository.transition(
                     journal.journal_id,
                     fencing_token=token,
@@ -2736,13 +3233,118 @@ class LiveRefreshService:
                     journal.journal_id,
                 )
             return
-        if current.phase in ("QUIESCED", "BACKED_UP", "STAGING", "ROLLBACK_REQUIRED"):
-            with contextlib.suppress(Exception):
-                await self._repository.transition(
-                    journal.journal_id,
-                    fencing_token=token,
-                    phase="FAILED_CLEAN",
-                    error=f"refresh aborted before the swap: {exc}"[:200],
+        if current.phase in (
+            "QUIESCING", "QUIESCED", "BACKING_UP", "BACKED_UP", "STAGING", "ROLLBACK_REQUIRED"
+        ):
+            await self._clean_interrupted_stage(current, guard, merged_main=merged_main)
+            unverified = current.phase == "BACKING_UP"
+            if attempt is not None and unverified:
+                if attempt.backup_id:
+                    await self._require_backup().set_pinned(
+                        current.server_id, attempt.backup_id, False
+                    )
+                if attempt.snapshot_id:
+                    await asyncio.to_thread(
+                        self._class_c.unpin_snapshot, current.server_id, attempt.snapshot_id
+                    )
+            if attempt is not None and attempt.before_stop is not None:
+                if not attempt.stop_confirmed:
+                    # A timed-out stop may still be in flight. Leave the intent
+                    # active rather than attempting to start against that stop.
+                    return
+                runtime = self._require_runtime()
+                try:
+                    observed = await asyncio.to_thread(runtime.runtime_liveness)
+                    if observed.state != RuntimeState.STOPPED or (
+                        observed.identity is not None
+                        and observed.identity != attempt.before_stop.identity
+                    ):
+                        raise ConflictError("Cannot confirm the original runtime is stopped")
+                    _assert_no_session_lock(Path(current.live_path))
+                    if guard is not None:
+                        await guard.assert_live()
+                    prepare_start = getattr(runtime, "prepare_start", None)
+                    if callable(prepare_start):
+                        prepare_start(current.journal_id)
+                    if not await run_thread_shielded(runtime.start):
+                        raise ConflictError("Runtime did not restart after aborted refresh")
+                except Exception as restart_error:
+                    await self._repository.transition(
+                        journal.journal_id,
+                        fencing_token=token,
+                        phase="QUIESCING",
+                        error=(
+                            f"runtime restart after aborted refresh failed: {restart_error}"[:200]
+                        ),
+                        runtime_liveness=attempt.before_stop,
+                        pre_upgrade_backup_id="" if unverified else None,
+                    )
+                    return
+            await self._repository.transition(
+                journal.journal_id,
+                fencing_token=token,
+                phase="FAILED_CLEAN",
+                pre_upgrade_backup_id="" if unverified else None,
+                error=f"refresh aborted before the swap: {exc}"[:200],
+            )
+
+    async def _clean_interrupted_stage(
+        self, journal: RefreshJournalRecord, guard: FencingGuard | None, *, merged_main: bool
+    ) -> None:
+        if guard is not None:
+            await guard.assert_live()
+        if (
+            merged_main
+            and self._reset_main_ref is not None
+            and journal.previous_main_sha
+            and journal.target_main_sha
+            and journal.target_main_sha != journal.previous_main_sha
+        ):
+            await run_thread_shielded(
+                partial(self._reset_main_ref, journal.server_id, journal.previous_main_sha)
+            )
+        if journal.phase in ("STAGING", "CARRYING"):
+            staging = self._orchestrator._path_guard.validate_swap_path(
+                journal.server_id, journal.staging_path, field="staging_path",
+                live_root=journal.live_path,
+            )
+
+            def _remove_owned_stage() -> None:
+                marker = staging / ".onx-complete.json"
+                if staging.is_symlink() or marker.is_symlink():
+                    return
+                try:
+                    data = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return
+                if isinstance(data, dict) and data.get("export_id") == journal.export_id:
+                    shutil.rmtree(staging)
+
+            await run_thread_shielded(_remove_owned_stage)
+
+    async def _unpin_prior_completed_snapshots(
+        self, segment: str, backup: BackupServicePort, guard: FencingGuard | None = None
+    ) -> None:
+        """Unpin artifacts of prior completed snapshots a new refresh supersedes.
+
+        Called only after the new refresh has created its own backup and
+        snapshot, so releasing the prior pins cannot strand the server
+        without a rollback artifact.
+        """
+        for record in await self._repository.list_retained_previous_trees():
+            if record.server_id != segment:
+                continue
+            if record.retention_policy != RETENTION_UNTIL_CONFIRM or record.phase != "COMPLETED":
+                continue
+            if record.pre_upgrade_backup_id:
+                if guard is not None:
+                    await guard.assert_live()
+                await backup.set_pinned(segment, record.pre_upgrade_backup_id, False)
+            if record.class_c_snapshot_id:
+                if guard is not None:
+                    await guard.assert_live()
+                await asyncio.to_thread(
+                    self._class_c.unpin_snapshot, segment, record.class_c_snapshot_id
                 )
 
     async def _clean_previous(
@@ -2750,7 +3352,9 @@ class LiveRefreshService:
     ) -> bool:
         if guard is not None:
             await guard.assert_live()
-        removed = await asyncio.to_thread(self._orchestrator.clean_previous_tree, journal)
+        removed = await run_thread_shielded(
+            partial(self._orchestrator.clean_previous_tree, journal)
+        )
         await self._repository.mark_previous_tree_cleaned(journal.journal_id)
         return removed
 
@@ -2840,6 +3444,9 @@ class LiveRefreshService:
         *,
         reason: str = "",
         run_health_gate: bool = False,
+        on_stage: Callable[[str], Awaitable[None]] | None = None,
+        on_restored: Callable[[], Awaitable[None]] | None = None,
+        runtime_override: ManualRuntimeOverride | None = None,
     ) -> RollbackResult:
         """Roll back while holding the lifecycle then repo lease.
 
@@ -2848,20 +3455,37 @@ class LiveRefreshService:
         booted and verified after the file/metadata rollback completes.
         """
         _require_posix_live_refresh()
+        if runtime_override is not None:
+            runtime_override.require_offline(run_health_gate)
         segment = validate_server_segment(server_id)
         async with self._lease_context(segment) as lease:
-            result = await self._rollback.rollback(
-                segment,
-                journal_id,
-                reason=reason,
-                fencing_token=lease.fencing_token,
-            )
+            active = await self._repository.get_active_for_server(segment)
+            if active is not None and active.phase == "QUIESCING":
+                raise RefreshRecoveryRequiredError(
+                    segment, journal_id=active.journal_id, phase=active.phase
+                )
+
+            async def _restore() -> RollbackResult:
+                restored = await self._rollback.rollback(
+                    segment,
+                    journal_id,
+                    reason=reason,
+                    fencing_token=lease.fencing_token,
+                    runtime_override=runtime_override,
+                )
+                if on_restored is not None:
+                    await on_restored()
+                return restored
+
+            result = await _finish_before_cancelling(_restore())
             if not run_health_gate:
                 return result
 
+            if on_stage is not None:
+                await on_stage("HEALTH_GATE")
             runtime = self._require_runtime()
             try:
-                started = await asyncio.to_thread(runtime.start)
+                started = await run_thread_shielded(runtime.start)
             except BaseException:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(runtime.stop)
@@ -2872,18 +3496,23 @@ class LiveRefreshService:
                 raise ConflictError(
                     "Server failed to start after rollback; live files were restored"
                 )
-            health = await self._evaluator(runtime).evaluate()
+            try:
+                health = await self._evaluator(runtime).evaluate()
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await run_thread_shielded(runtime.stop)
+                raise
             if not health.passed:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(runtime.stop)
                 reason_text = health.reason or health.failed_step or "unknown"
                 logger.warning(
-                    "Post-rollback Health Gate failed for %s: %s",
+                    "Post-rollback Boot Check failed for %s: %s",
                     segment,
                     reason_text,
                 )
                 raise ConflictError(
-                    f"Health Gate failed after rollback: {reason_text}. "
+                    f"Boot Check failed after rollback: {reason_text}. "
                     "The restored server was left stopped."
                 )
             return result
@@ -2917,6 +3546,8 @@ class RefreshServerCommand(Command):
     server_id: str
     request: LiveRefreshRequest
     actor_id: str | None = None
+    runtime_override: ManualRuntimeOverride | None = None
+    reset_main_on_rollback: bool = False
 
 
 class ConfirmUpgradeCommand(Command):
@@ -2933,6 +3564,7 @@ class RollbackRefreshCommand(Command):
     journal_id: str | None = None
     reason: str = ""
     run_health_gate: bool = False
+    runtime_override: ManualRuntimeOverride | None = None
 
 
 class ReleaseRefreshPinsCommand(Command):
@@ -2948,12 +3580,22 @@ RefreshServiceFactory = (
 
 
 async def _resolve_refresh_service(
-    service: RefreshServiceFactory, server_id: str
+    service: RefreshServiceFactory,
+    server_id: str,
+    *,
+    reset_main_on_rollback: bool = False,
 ) -> LiveRefreshService:
     """Resolve a per-request service, awaiting an async factory when supplied."""
     if isinstance(service, LiveRefreshService):
         return service
-    result = service(server_id)
+    try:
+        params = inspect.signature(service).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "reset_main_on_rollback" in params:
+        result = service(server_id, reset_main_on_rollback=reset_main_on_rollback)  # type: ignore[operator]
+    else:
+        result = service(server_id)  # type: ignore[operator]
     if inspect.isawaitable(result):
         return await cast(Awaitable[LiveRefreshService], result)
     return cast(LiveRefreshService, result)
@@ -2972,7 +3614,15 @@ class RefreshServerCommandHandler(CommandHandler[RefreshServerCommand]):
                 "command server_id does not match the refresh request",
                 field="server_id",
             )
-        service = await _resolve_refresh_service(self._service, command.server_id)
+        service = await _resolve_refresh_service(
+            self._service,
+            command.server_id,
+            reset_main_on_rollback=bool(
+                getattr(command, "reset_main_on_rollback", False)
+            ),
+        )
+        if command.runtime_override is not None:
+            return await service.refresh(command.request, runtime_override=command.runtime_override)
         return await service.refresh(command.request)
 
 
@@ -3002,6 +3652,7 @@ class RollbackRefreshCommandHandler(CommandHandler[RollbackRefreshCommand]):
             command.journal_id,
             reason=command.reason,
             run_health_gate=command.run_health_gate,
+            **({"runtime_override": command.runtime_override} if command.runtime_override else {}),
         )
 
 
@@ -3061,7 +3712,6 @@ __all__ = [
     "discover_complement_entries",
     "parse_retention_policy",
     "previous_tree_path",
-    "resolve_refresh_boot_timeout",
     "required_free_bytes",
     "restore_carried_entries",
     "run_health_gate",

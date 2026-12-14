@@ -86,6 +86,8 @@ from scripts.preflight import resolve_preferred_backend_port  # noqa: E402
 
 from app.core.process_utils import _verify_process_identity as backend_verify  # noqa: E402
 
+pytestmark = pytest.mark.no_isolated_db
+
 _PREFLIGHT_SH = _REPO_ROOT / "scripts" / "preflight.sh"
 _INSTALL_SH = _REPO_ROOT / "install.sh"
 _INSTALL_PS1 = _REPO_ROOT / "install.ps1"
@@ -1502,12 +1504,22 @@ def test_installer_hardening_and_launcher_posix_quoting(
         "newgrp docker",
         'ln -sfn "$INSTALL_DIR" "$STANDARD_LOCAL_DIR"',
         "desktop/assets/icon.svg",
-        'ExecStart=\\"${VENV_DIR}/bin/uvicorn\\"',
+        (
+            r'ExecStart=\"${VENV_DIR}/bin/python\" '
+            r'\"${BACKEND_DIR}/app/services/native_update.py\" '
+            "serve --host ${BIND_HOST} --port ${PORT}"
+        ),
         ".bootstrap_token",
         "journalctl -u onx-manager",
         "onx logs",
         "${NODE_RUNTIME_DIR}/bin/npm",
-        'if [ -d "\\$ONX_HOME/.git" ]',
+        (
+            'if [ -f "${INSTALL_DIR}/.onx-update/active.json" ]; then\n'
+            '    log_error "This installation is managed by onx update; '
+            'do not reinstall over it."\n'
+            "    exit 1\n"
+            "fi"
+        ),
     ):
         assert token in ish, f"Missing expected token in install.sh: {token}"
     assert "docs/assets/logo.svg" not in ish

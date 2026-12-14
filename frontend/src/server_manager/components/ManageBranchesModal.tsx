@@ -187,7 +187,7 @@ export function ManageBranchesModal({
         {error && (
           <div
             role="alert"
-            className="flex items-center gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+            className="notice-danger flex items-center gap-2"
           >
             <Icon name="alert" size={16} className="shrink-0" />
             <span className="flex-1">{error}</span>
@@ -204,7 +204,7 @@ export function ManageBranchesModal({
         {confirmArchiveName && (
           <div
             role="alert"
-            className="rounded-lg border border-status-warning-border bg-status-warning-bg p-4 space-y-2 animate-fade-in"
+            className="notice-warning space-y-2"
           >
             <div className="flex items-center gap-2 text-sm font-semibold text-status-warning">
               <Icon name="alert" size={18} />
@@ -236,7 +236,7 @@ export function ManageBranchesModal({
         {confirmDeleteName && (
           <div
             role="alert"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-4 space-y-2 animate-fade-in"
+            className="notice-danger space-y-2"
           >
             <div className="flex items-center gap-2 text-sm font-semibold text-status-danger">
               <Icon name="trash" size={18} />
@@ -269,7 +269,7 @@ export function ManageBranchesModal({
           <div
             role="alert"
             data-testid="force-delete-branch-prompt"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-4 space-y-2 animate-fade-in"
+            className="notice-danger space-y-2"
           >
             <div className="flex items-center gap-2 text-sm font-semibold text-status-danger">
               <Icon name="alert" size={18} />

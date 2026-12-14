@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -76,7 +78,6 @@ from app.modules.monitoring.infrastructure.health import (
     HealthResult,
     check_database,
     check_disk,
-    check_dlq_depth,
 )
 from app.modules.server.domain.diagnostics import FailureCode
 from app.modules.server.domain.events import (
@@ -634,22 +635,11 @@ class TestIntegrityRecoveryAndMonitoringHealth:
         assert _parse_tick_query("Target tick rate: 20.0 per second.") is None
         assert _parse_tick_query("Average time per tick: 80.0ms") == 12.5
 
-        # F025/F026/F027: DB, Disk, DLQ checks
+        # Database and disk checks
         assert (await check_database()).status == "up"
         assert (await check_disk()).status in ("up", "degraded")
         with patch("shutil.disk_usage", side_effect=OSError("Drive unavailable")):
             assert (await check_disk()).status == "degraded"
-
-        with patch(
-            "app.modules.event_store.repository.SQLEventRepository.get_dead_letter_count",
-            new=AsyncMock(return_value=5),
-        ):
-            assert (await check_dlq_depth()).status == "degraded"
-        with patch(
-            "app.modules.event_store.repository.SQLEventRepository.get_dead_letter_count",
-            new=AsyncMock(return_value=0),
-        ):
-            assert (await check_dlq_depth()).status == "up"
 
         # HealthCheckRegistry
         reg = HealthCheckRegistry()
@@ -679,3 +669,174 @@ class TestIntegrityRecoveryAndMonitoringHealth:
         assert isinstance(_check_disk_space(), float) and _check_disk_space() >= 0
         assert isinstance(_check_memory(), float)
         assert isinstance(_get_load_average(), float) and _get_load_average() >= 0
+
+
+class TestGuardEventLoopHygiene:
+    async def test_environment_scan_runs_probe_off_event_loop(self, monkeypatch) -> None:
+        import threading
+
+        from app.modules.health.infrastructure import environment as environment_module
+
+        main_ident = threading.get_ident()
+        seen: dict[str, int] = {}
+
+        def fake_detect() -> list[str]:
+            seen["ident"] = threading.get_ident()
+            return ["java=21"]
+
+        monkeypatch.setattr(environment_module, "_detect_java_versions", fake_detect)
+        report = await HostEnvironmentScanner().scan("srv-guard")
+        assert report.java_versions == ["java=21"]
+        assert seen["ident"] != main_ident
+
+    def test_java_version_probe_result_is_cached(self, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        from app.modules.health.infrastructure import environment as environment_module
+
+        environment_module._clear_java_versions_cache()
+        calls = {"count": 0}
+
+        def fake_run(*_args: object, **_kwargs: object) -> object:
+            calls["count"] += 1
+            return SimpleNamespace(stderr='openjdk version "21.0.3" 2024', stdout="")
+
+        monkeypatch.setattr(environment_module.subprocess, "run", fake_run)
+        try:
+            first = environment_module._detect_java_versions()
+            second = environment_module._detect_java_versions()
+        finally:
+            environment_module._clear_java_versions_cache()
+        assert first == second
+        assert calls["count"] == 4
+
+    async def test_integrity_check_runs_scan_off_event_loop(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import threading
+
+        from app.modules.health.infrastructure import integrity as integrity_module
+
+        main_ident = threading.get_ident()
+        seen: dict[str, int] = {}
+        original_check_jar = integrity_module._check_jar
+
+        def spy_check_jar(srvd: Path, checks: list) -> None:
+            seen["ident"] = threading.get_ident()
+            original_check_jar(srvd, checks)
+
+        monkeypatch.setattr(integrity_module, "_check_jar", spy_check_jar)
+
+        srv_dir = tmp_path / "srv-integrity"
+        srv_dir.mkdir()
+        (srv_dir / "server.properties").write_text(
+            "server-port=25565\nlevel-name=world\ngamemode=survival\n", encoding="utf-8"
+        )
+        (srv_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+        (srv_dir / "server.jar").write_bytes(b"fake-jar")
+
+        report = await FilesystemIntegrityChecker().check(
+            "srv-integrity", scope="quick", root_path=str(srv_dir)
+        )
+        assert seen["ident"] != main_ident
+        assert report.overall_status == "pass"
+
+
+@pytest.mark.asyncio
+class TestHealthLaunchProof:
+    """Desktop launch-nonce proof on GET /health (exact HMAC, bounded challenge)."""
+
+    async def test_exact_hmac_for_valid_challenges_and_no_nonce_echo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        nonce = "synthetic-launch-nonce-for-health-proof-tests"
+        monkeypatch.setenv("ONX_LAUNCH_NONCE", nonce)
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            for challenge in ("a", "AbC123", "A" * 64, "Zx9DistinctiveChallenge"):
+                resp = await client.get("/health", params={"challenge": challenge})
+                assert resp.status_code == 200
+                assert resp.json()["status"] == "ok"
+                expected = hmac.new(
+                    nonce.encode(), challenge.encode("ascii"), hashlib.sha256
+                ).hexdigest()
+                assert resp.headers.get("x-onx-health-proof") == expected
+                assert nonce not in resp.text
+                assert all(nonce not in value for value in resp.headers.values())
+            distinctive = await client.get(
+                "/health", params={"challenge": "Zx9DistinctiveChallenge"}
+            )
+            assert distinctive.status_code == 200
+            assert "Zx9DistinctiveChallenge" not in distinctive.text
+
+    async def test_no_proof_for_missing_empty_invalid_long_or_non_ascii_challenge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        monkeypatch.setenv("ONX_LAUNCH_NONCE", "synthetic-launch-nonce-for-health-proof-tests")
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            cases: list[dict[str, str] | None] = [
+                None,
+                {"challenge": ""},
+                {"challenge": "A" * 65},
+                {"challenge": "bad-challenge_1!"},
+                {"challenge": "café"},
+                {"challenge": "é" * 8},
+            ]
+            for params in cases:
+                resp = await client.get("/health", params=params)
+                assert resp.status_code == 200
+                assert resp.json()["status"] == "ok"
+                assert "x-onx-health-proof" not in resp.headers
+
+    async def test_no_proof_when_launch_nonce_unset_or_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            monkeypatch.delenv("ONX_LAUNCH_NONCE", raising=False)
+            resp = await client.get("/health", params={"challenge": "AbC123"})
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "ok"
+            assert "x-onx-health-proof" not in resp.headers
+
+            monkeypatch.setenv("ONX_LAUNCH_NONCE", "")
+            resp = await client.get("/health", params={"challenge": "AbC123"})
+            assert resp.status_code == 200
+            assert "x-onx-health-proof" not in resp.headers

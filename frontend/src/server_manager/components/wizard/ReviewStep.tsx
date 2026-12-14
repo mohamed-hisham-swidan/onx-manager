@@ -1,16 +1,16 @@
 import { useEffect, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
-import { FORGE_EDITION_LABELS, forgeEditionForVersion } from "@/server_manager/utils/forgeEdition";
 import { resolveJavaMajorForMcVersion } from "@/server_manager/utils/javaRuntime";
 import { serverModeLabel } from "@/server_manager/utils/serverMode";
 import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
-import type { WizardData } from "./types";
+import type { SelectedWizardModpack, WizardData } from "./types";
 
 interface ReviewStepProps {
   data: WizardData;
   creating: boolean;
   installModpack?: boolean;
+  selectedModpack?: SelectedWizardModpack | null;
   statusMessage?: string | null;
   onCreate: () => void;
   onBack: () => void;
@@ -61,6 +61,7 @@ function formatSoftwareDisplay(serverType: string): string {
 function buildCreationSummaryNote(
   data: WizardData,
   installModpack: boolean,
+  selectedModpack?: SelectedWizardModpack | null,
 ): string {
   const software = formatSoftwareDisplay(data.serverType);
   const version = data.minecraftVersion || "selected";
@@ -77,7 +78,9 @@ function buildCreationSummaryNote(
   if (data.selectedAddons.length > 0) {
     extras.push(`installs ${data.selectedAddons.length} selected add-on${data.selectedAddons.length > 1 ? "s" : ""}`);
   }
-  if (installModpack) {
+  if (selectedModpack) {
+    extras.push(`inspects and installs ${selectedModpack.title}`);
+  } else if (installModpack) {
     extras.push("opens the modpack installer");
   }
   extras.push("and prepares your server.");
@@ -88,6 +91,7 @@ export function ReviewStep({
   data,
   creating,
   installModpack = false,
+  selectedModpack = null,
   statusMessage = null,
   onCreate,
   onBack,
@@ -145,10 +149,6 @@ export function ReviewStep({
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text-muted">Server Runtime</span>
-              <span className="font-medium text-text-primary">Docker Container</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
               <span className="text-text-muted">Server Port</span>
               <span className="font-mono font-medium text-text-primary tabular-nums">{port}</span>
             </div>
@@ -171,14 +171,6 @@ export function ReviewStep({
                 {data.minecraftVersion}
               </span>
             </div>
-            {data.serverType === "forge" && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-text-muted">Forge Edition</span>
-                <span className="font-medium text-text-primary">
-                  {FORGE_EDITION_LABELS[forgeEditionForVersion(data.minecraftVersion)].label}
-                </span>
-              </div>
-            )}
             <div className="flex items-center justify-between gap-2">
               <span className="text-text-muted">Java Version</span>
               <span className="font-mono font-medium text-text-primary">Java {javaMajor}</span>
@@ -285,18 +277,38 @@ export function ReviewStep({
         </section>
 
         {/* 5. Add-ons / Modpack */}
-        {((modded && installModpack) || data.selectedAddons.length > 0) && (
+        {(selectedModpack || (modded && installModpack) || data.selectedAddons.length > 0) && (
           <section className="space-y-2">
             <h4 className="border-b border-border-subtle pb-1.5 text-xs font-bold uppercase tracking-wider text-text-muted">
-              {modded ? "Mods & Modpack" : "Plugins"}
+              {selectedModpack ? "Modpack" : modded ? "Mods" : "Plugins"}
             </h4>
-            {modded && installModpack && (
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="text-text-muted">Modpack</span>
-                <span className="font-medium text-text-primary">
-                  Launch installer immediately after creation
-                </span>
+            {selectedModpack ? (
+              <div className="space-y-1.5 text-xs" data-testid="review-selected-modpack">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-muted">Pack</span>
+                  <span className="font-semibold text-text-primary text-right">
+                    {selectedModpack.title}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-muted">Source</span>
+                  <span className="font-medium text-text-primary text-right">
+                    {selectedModpack.source === "modrinth"
+                      ? `Modrinth · v${selectedModpack.versionNumber}`
+                      : `Local file · ${selectedModpack.file.name}`}
+                  </span>
+                </div>
               </div>
+            ) : (
+              modded &&
+              installModpack && (
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-text-muted">Modpack</span>
+                  <span className="font-medium text-text-primary">
+                    Launch installer immediately after creation
+                  </span>
+                </div>
+              )
             )}
             {data.selectedAddons.length > 0 && (
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -315,7 +327,7 @@ export function ReviewStep({
           className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-muted p-3 text-xs text-text-secondary"
         >
           <Icon name="info" size={15} className="mt-0.5 shrink-0 text-accent-primary" />
-          <p>{buildCreationSummaryNote(data, installModpack)}</p>
+          <p>{buildCreationSummaryNote(data, installModpack, selectedModpack)}</p>
         </div>
       </div>
 

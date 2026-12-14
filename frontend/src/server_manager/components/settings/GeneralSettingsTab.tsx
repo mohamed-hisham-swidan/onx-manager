@@ -6,7 +6,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useUpdateSettings } from "@/server_manager/hooks/useSettings";
 import { toast } from "@/stores/toastStore";
 import type { SettingsResponse } from "@/types";
-import { AdvancedEngineSettingsDrawer } from "./AdvancedEngineSettingsDrawer";
+import { AdvancedEngineSettingsModal } from "./AdvancedEngineSettingsModal";
 import {
   ENGINE_SETTING_KEYS,
   GENERAL_SETTING_KEYS,
@@ -38,8 +38,9 @@ const CPU_PRESETS = [
 
 const STARTUP_TIMEOUT_PRESETS = [
   { label: "60s", value: 60 },
-  { label: "120s (Default)", value: 120 },
-  { label: "300s (Heavy Modpacks)", value: 300 },
+  { label: "120s", value: 120 },
+  { label: "300s", value: 300 },
+  { label: "600s (Default · Modpacks)", value: 600 },
 ];
 
 export interface GeneralSettingsTabProps {
@@ -59,7 +60,7 @@ export function GeneralSettingsTab({ settings }: GeneralSettingsTabProps) {
   const [formData, setFormData] = useState<SystemFormState>(effectiveBaseline);
   const [rawDrafts, setRawDrafts] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
 
   if (syncedSettings !== settings) {
@@ -414,7 +415,7 @@ export function GeneralSettingsTab({ settings }: GeneralSettingsTabProps) {
               type="button"
               variant="secondary"
               size="sm"
-              onClick={() => setDrawerOpen(true)}
+              onClick={() => setDetailsOpen(true)}
             >
               Configure Engine →
             </Button>
@@ -461,9 +462,9 @@ export function GeneralSettingsTab({ settings }: GeneralSettingsTabProps) {
         )}
       </form>
 
-      <AdvancedEngineSettingsDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+      <AdvancedEngineSettingsModal
+        open={detailsOpen}
+        onClose={() => setDetailsOpen(false)}
         settings={settings}
         canWrite={canWriteSettings}
       />

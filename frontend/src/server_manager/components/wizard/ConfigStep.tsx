@@ -1,8 +1,7 @@
 import { type WizardData, RAM_PRESETS } from "./types";
 import { Icon } from "@/components/ui/Icon";
 import { ServerModeChooser } from "./ServerModeChooser";
-import { useHostResources } from "@/server_manager/hooks/useHostResources";
-import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
+import type { HostResourceBudget } from "@/types";
 
 interface RamStepperFieldProps {
   label: string;
@@ -12,7 +11,7 @@ interface RamStepperFieldProps {
   onChange: (val: number | "") => void;
 }
 
-export function RamStepperField({
+function RamStepperField({
   label,
   value,
   placeholder,
@@ -41,11 +40,7 @@ export function RamStepperField({
         <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider">
           {label}
         </label>
-        {gbDisplay && (
-          <span className="text-[11px] font-bold text-accent-primary bg-accent-primary/20 px-2 py-0.5 rounded-full border border-accent-primary/40">
-            {gbDisplay}
-          </span>
-        )}
+        {gbDisplay && <span className="text-[11px] text-text-muted">{gbDisplay}</span>}
       </div>
       <div className="relative flex items-stretch rounded-lg border border-border-default bg-surface-page focus-within:ring-2 focus-within:ring-accent-primary focus-within:border-accent-primary shadow-xs overflow-hidden">
         <button
@@ -86,6 +81,7 @@ export function RamStepperField({
 
 interface ConfigStepProps {
   data: WizardData;
+  hostBudget: HostResourceBudget | undefined;
   dockerAvailable?: boolean | null;
   advancedEnabled?: boolean;
   onChange: (d: Partial<WizardData>) => void;
@@ -95,13 +91,13 @@ interface ConfigStepProps {
 
 export function ConfigStep({
   data,
+  hostBudget,
   dockerAvailable,
   advancedEnabled = false,
   onChange,
   onNext,
   onBack,
 }: ConfigStepProps) {
-  const { data: hostBudget } = useHostResources();
   const allocatableMaxRam = hostBudget?.allocatable_ram_mb ?? 262144;
   const minRamNum = typeof data.minMemoryMb === "number" ? data.minMemoryMb : 0;
   const maxRamNum = typeof data.maxMemoryMb === "number" ? data.maxMemoryMb : 0;
@@ -134,53 +130,16 @@ export function ConfigStep({
           advancedEnabled={advancedEnabled}
         />
 
-        <div>
-          <label className="block text-sm font-medium text-text-secondary mb-1">
-            Server Runtime
-          </label>
-          <div className="grid grid-cols-1 gap-3">
-            <button
-              type="button"
-              data-testid="docker-provider-card"
-              disabled={dockerAvailable === false}
-              onClick={() => onChange({ provider: "docker" })}
-              className={`text-left p-3.5 rounded-xl border-2 transition-all cursor-pointer ${
-                dockerAvailable === false
-                  ? "opacity-50 cursor-not-allowed border-border-subtle bg-surface-page/50"
-                  : "border-accent-primary bg-accent-primary/15 shadow-xs"
-              }`}
-              title="Runs safely isolated in its own Docker container"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-sm text-text-primary">
-                  Docker Container
-                </span>
-                {dockerAvailable === false && (
-                  <span className="text-[10px] bg-status-warning-bg text-status-warning px-1.5 py-0.5 rounded font-medium border border-status-warning/30">
-                    Docker not running
-                  </span>
-                )}
-                {dockerAvailable === true && (
-                  <span className="text-[10px] bg-status-success-bg text-status-success px-1.5 py-0.5 rounded font-medium border border-status-success/30">
-                    Docker ready
-                  </span>
-                )}
-              </div>
-              <div className="text-xs text-text-muted mt-0.5">
-                Runs safely isolated in its own Docker container
-              </div>
-            </button>
+        {dockerAvailable === false && (
+          <div
+            role="alert"
+            data-testid="docker-unavailable-warning"
+            className="rounded-lg border border-status-warning/30 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
+          >
+            Docker must be running to create and start this server. Start Docker,
+            then refresh this page.
           </div>
-          {dockerAvailable === false && (
-            <div
-              role="alert"
-              className="mt-3 rounded-lg border border-status-warning/30 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
-            >
-              Docker is required to create and run servers. Start Docker and refresh
-              this page.
-            </div>
-          )}
-        </div>
+        )}
 
         <div className="grid grid-cols-2 gap-4">
           <div>
@@ -205,14 +164,7 @@ export function ConfigStep({
           </div>
         </div>
 
-        <div className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3.5">
-          {hostBudget && (
-            <HostResourceBudgetBar
-              budget={hostBudget}
-              requestedRamMb={typeof data.maxMemoryMb === "number" ? data.maxMemoryMb : null}
-              compact
-            />
-          )}
+        <div className="space-y-3.5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <RamStepperField
               label="Min RAM"
@@ -267,15 +219,6 @@ export function ConfigStep({
               Minimum RAM ({minRamNum} MB) cannot exceed Maximum RAM ({maxRamNum} MB).
             </p>
           )}
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-text-secondary mb-1">MOTD</label>
-          <input
-            value={data.motd}
-            onChange={(e) => onChange({ motd: e.target.value })}
-            className="w-full px-3.5 py-2.5 rounded-lg border border-border-default bg-surface-page text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent-primary shadow-xs"
-          />
         </div>
       </div>
 

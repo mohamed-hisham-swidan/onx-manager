@@ -26,6 +26,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.http_client import get_http_client
+from app.core.upstream import upstream_segment
 from app.core.version import get_app_version
 from app.modules.plugin.infrastructure.providers.base import (
     PluginCatalogProvider,
@@ -42,7 +43,9 @@ logger = logging.getLogger(__name__)
 MODRINTH_API_BASE = "https://api.modrinth.com/v2"
 
 MODRINTH_TIMEOUT_SECONDS: int = 30
-MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS: int = 60
+MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS: int = 30
+_DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 15
+_DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 180
 MODRINTH_MAX_RETRIES: int = 2
 MODRINTH_BATCH_CHUNK_SIZE: int = 200
 MODRINTH_BATCH_MAX_RETRIES: int = 3
@@ -55,7 +58,6 @@ _GAME_VERSION_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,32}\Z")
 _CACHE_LOCK = threading.Lock()
 _TTL_CACHE: OrderedDict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, Any]] = OrderedDict()
 _SHARED_RATELIMIT_NOT_BEFORE: float = 0.0
-_DOWNLOAD_RETRYABLE_STATUS_CODES = frozenset({0, 429, 500, 502, 503, 504})
 _RANGE_INITIAL_BYTES: int = 64 * 1024
 _RANGE_CONCURRENCY: int = 6
 _RANGE_MAX_PART_BYTES: int = 512 * 1024
@@ -64,9 +66,10 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+)\Z", re.IGNORECASE)
 _DOWNLOAD_STREAM_TIMEOUT = (
     aiohttp.ClientTimeout(
         total=None,
-        connect=MODRINTH_TIMEOUT_SECONDS,
-        sock_connect=MODRINTH_TIMEOUT_SECONDS,
+        connect=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+        sock_connect=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
         sock_read=MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS,
+        ceil_threshold=float("inf"),
     )
     if aiohttp is not None
     else None
@@ -74,6 +77,10 @@ _DOWNLOAD_STREAM_TIMEOUT = (
 
 _SHA512_RE = re.compile(r"\A[0-9a-f]{128}\Z")
 _SHA1_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+
+
+def _is_retryable_download(exc: DownloadError) -> bool:
+    return exc.status in (0, 429) or 500 <= exc.status < 600
 
 
 @dataclass(frozen=True)
@@ -132,6 +139,7 @@ _PLUGIN_LOADER_FACETS = (
 
 _MOD_CATEGORIES = ("fabric", "forge", "neoforge", "quilt")
 _MOD_FACET = '["project_type:mod"]'
+_MODPACK_FACET = '["project_type:modpack"]'
 _MOD_LOADER_FACETS = (
     '["categories:fabric","categories:forge","categories:neoforge","categories:quilt"]'
 )
@@ -146,6 +154,25 @@ _LOADER_CATEGORY_NAMES = frozenset(
         "minestom",
     }
 )
+
+
+def _safe_http_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not hostname:
+        return None
+    if any(ch.isspace() for ch in hostname):
+        return None
+    return cleaned
 
 
 class ModrinthProvider(PluginCatalogProvider):
@@ -167,6 +194,8 @@ class ModrinthProvider(PluginCatalogProvider):
         loader: str | None = None,
         sort: str = "relevance",
         game_version: str | None = None,
+        category: str | None = None,
+        server_side: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> PluginSearchPage:
@@ -175,6 +204,10 @@ class ModrinthProvider(PluginCatalogProvider):
             facet_type = _MOD_FACET
             facet_loaders = _MOD_LOADER_FACETS
             target_type = "mod"
+        elif pt == "modpack":
+            facet_type = _MODPACK_FACET
+            facet_loaders = _MOD_LOADER_FACETS
+            target_type = "modpack"
         else:
             facet_type = _PLUGIN_FACET
             facet_loaders = _PLUGIN_LOADER_FACETS
@@ -184,7 +217,9 @@ class ModrinthProvider(PluginCatalogProvider):
         # (e.g. purpur -> purpur|paper|spigot|bukkit) strictly within the requested
         # project_type family so project_type=plugin&loader=fabric never leaks mods.
         allowed_family_loaders = (
-            set(_MOD_CATEGORIES) if target_type == "mod" else set(_PLUGIN_CATEGORIES)
+            set(_MOD_CATEGORIES)
+            if target_type in ("mod", "modpack")
+            else set(_PLUGIN_CATEGORIES)
         )
         loader_token = (loader or "").strip().lower()
         if loader_token and re.fullmatch(r"[a-z0-9-]{1,50}", loader_token):
@@ -204,7 +239,11 @@ class ModrinthProvider(PluginCatalogProvider):
             )
 
         facet_groups = [facet_type, facet_loaders]
-        if target_type == "mod":
+        if category and re.fullmatch(r"[a-z0-9-]{1,50}", category):
+            facet_groups.append(f'["categories:{category}"]')
+        if server_side in ("required", "optional"):
+            facet_groups.append(f'["server_side:{server_side}"]')
+        elif target_type in ("mod", "modpack"):
             facet_groups.append('["server_side:required","server_side:optional"]')
         gv_token = (game_version or "").strip()
         if gv_token and _GAME_VERSION_RE.fullmatch(gv_token):
@@ -241,6 +280,8 @@ class ModrinthProvider(PluginCatalogProvider):
                 project_types.append("mod")
             if target_type not in project_types:
                 continue
+            if target_type == "modpack" and hit.get("server_side") not in ("required", "optional"):
+                continue
             results.append(
                 PluginSearchResult(
                     project_id=hit.get("project_id", ""),
@@ -271,14 +312,14 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     async def get_project(self, project_id: str) -> PluginProject:
-        data = await self._get_json(f"/project/{project_id}")
+        data = await self._get_json(f"/project/{upstream_segment(project_id)}")
         author = data.get("author") or ""
         team_id = data.get("team")
         if not author and team_id:
             # Modrinth v2/v3 project payloads carry a team id instead of the
             # author; resolve the team's owner for the canonical author name.
             try:
-                members = await self._get_json(f"/team/{team_id}/members")
+                members = await self._get_json(f"/team/{upstream_segment(team_id)}/members")
                 if not isinstance(members, list):
                     members = []
                 owner = next(
@@ -307,8 +348,8 @@ class ModrinthProvider(PluginCatalogProvider):
             downloads=data.get("downloads", 0),
             follows=follows,
             icon_url=data.get("icon_url", ""),
-            wiki_url=data.get("wiki_url"),
-            source_url=data.get("source_url"),
+            wiki_url=_safe_http_url(data.get("wiki_url")),
+            source_url=_safe_http_url(data.get("source_url")),
             client_side=data.get("client_side"),
             server_side=data.get("server_side"),
         )
@@ -320,7 +361,7 @@ class ModrinthProvider(PluginCatalogProvider):
         limit: int | None = None,
         offset: int = 0,
     ) -> PluginVersionsPage:
-        data = await self._get_json(f"/project/{project_id}/version")
+        data = await self._get_json(f"/project/{upstream_segment(project_id)}/version")
         all_versions = [self._parse_version(v) for v in data]
         if limit is None:
             return PluginVersionsPage(items=all_versions, total=len(all_versions))
@@ -330,7 +371,7 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     async def get_version(self, version_id: str) -> PluginVersionInfo:
-        data = await self._get_json(f"/version/{version_id}")
+        data = await self._get_json(f"/version/{upstream_segment(version_id)}")
         return self._parse_version(data)
 
     async def download(
@@ -350,31 +391,27 @@ class ModrinthProvider(PluginCatalogProvider):
                 f"Untrusted download URL: host '{host}' is not a valid Modrinth domain",
             )
         client = get_http_client()
-        last_exception: Exception | None = None
-        for attempt in range(MODRINTH_MAX_RETRIES + 1):
-            try:
-                content = await self._do_download(client, url)
-                break
-            except (DownloadError, DownloadTimeoutError) as e:
-                if (
-                    isinstance(e, DownloadError)
-                    and e.status not in _DOWNLOAD_RETRYABLE_STATUS_CODES
-                ):
-                    raise
-                last_exception = e
-                if attempt < MODRINTH_MAX_RETRIES:
-                    wait = 1.0 * (2**attempt)
-                    logger.warning(
-                        "Modrinth download attempt %d failed for %s, retrying in %.1fs",
-                        attempt + 1,
-                        url,
-                        wait,
-                    )
-                    await asyncio.sleep(wait)
-                    continue
-                raise
-        else:
-            raise last_exception  # type: ignore[misc]
+        try:
+            async with asyncio.timeout(_DOWNLOAD_TOTAL_TIMEOUT_SECONDS):
+                for attempt in range(MODRINTH_MAX_RETRIES + 1):
+                    try:
+                        content = await self._do_download(client, url)
+                        break
+                    except (DownloadError, DownloadTimeoutError) as exc:
+                        if attempt == MODRINTH_MAX_RETRIES or (
+                            isinstance(exc, DownloadError) and not _is_retryable_download(exc)
+                        ):
+                            raise
+                        wait = 1.0 * (2**attempt)
+                        logger.warning(
+                            "Modrinth download attempt %d failed for %s, retrying in %.1fs",
+                            attempt + 1,
+                            url,
+                            wait,
+                        )
+                        await asyncio.sleep(wait)
+        except TimeoutError as exc:
+            raise DownloadTimeoutError(url, _DOWNLOAD_TOTAL_TIMEOUT_SECONDS) from exc
 
         self._verify_checksum(url, content, expected_sha1, expected_sha512)
         return content
@@ -383,7 +420,8 @@ class ModrinthProvider(PluginCatalogProvider):
     async def _read_response_bytes(resp: Any, url: str) -> bytes:
         buffer = bytearray()
         while True:
-            chunk = await resp.content.read(65536)
+            async with asyncio.timeout(MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS):
+                chunk = await resp.content.read(65536)
             if not chunk:
                 break
             if len(buffer) + len(chunk) > _MAX_PLUGIN_DOWNLOAD_BYTES:
@@ -433,10 +471,7 @@ class ModrinthProvider(PluginCatalogProvider):
                     )
                     last_exc.__cause__ = e
                 except (DownloadError, DownloadTimeoutError) as e:
-                    if (
-                        isinstance(e, DownloadError)
-                        and e.status not in _DOWNLOAD_RETRYABLE_STATUS_CODES
-                    ):
+                    if isinstance(e, DownloadError) and not _is_retryable_download(e):
                         raise
                     last_exc = e
                 except Exception as e:
@@ -522,12 +557,17 @@ class ModrinthProvider(PluginCatalogProvider):
                 offset = part_end + 1
 
             semaphore = asyncio.Semaphore(_RANGE_CONCURRENCY)
-            parts = await asyncio.gather(
-                *[
-                    cls._download_range_part(client, url, r_start, r_end, semaphore)
-                    for r_start, r_end in ranges
-                ]
-            )
+            tasks = [
+                asyncio.create_task(cls._download_range_part(client, url, start, end, semaphore))
+                for start, end in ranges
+            ]
+            try:
+                parts = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
             out = bytearray(total)
             out[0 : len(first_bytes)] = first_bytes
@@ -748,7 +788,7 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     # ------------------------------------------------------------------
-    # P5.5 hash-only batch identification (additive; no slug guessing)
+    # Hash-only batch identification (additive; no slug guessing)
     # ------------------------------------------------------------------
 
     def __init__(self) -> None:

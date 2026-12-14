@@ -84,6 +84,10 @@ export function useSchedulesList() {
   return useQuery({
     queryKey: queryKeys.schedules.list(),
     queryFn: () => api.listSchedules(),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60_000,
+    retry: false,
   });
 }
 

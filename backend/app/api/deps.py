@@ -1,10 +1,10 @@
 import logging
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth_utils import resolve_bearer_token
+from app.core.auth_utils import authenticate_request, store_auth_context_on_request
 from app.core.authorization import (
     authorize_server_action,
     is_admin_or_owner_context,
@@ -14,7 +14,7 @@ from app.core.authorization import (
 from app.core.command_bus import CommandBus
 from app.core.config import AppSettings, ConfigFactory
 from app.core.event_bus import EventBus
-from app.core.exceptions import PermissionDenied
+from app.core.exceptions import AuthenticationError, PermissionDenied
 from app.core.persistence.db import get_db
 from app.core.query_bus import QueryBus
 from app.modules.storage.base import StorageBackend
@@ -84,39 +84,34 @@ def get_optional_event_bus() -> EventBus | None:
 
 
 async def get_current_user(
-    request: Request = None,
+    request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
-    authorization: str = Header(default=""),
 ) -> dict:
-    if not authorization:
-        if request is not None:
-            from app.core.local_auth import resolve_local_auto_auth
+    existing = getattr(request.state, "auth_context", None)
+    if isinstance(existing, dict) and existing.get("db_resolved"):
+        return existing
 
-            client_host = request.client.host if request.client else None
-            local_claims = await resolve_local_auto_auth(client_host, request.headers, db)
-            if local_claims is not None:
-                return local_claims
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = authorization.removeprefix("Bearer ")
-    if not token:
-        raise HTTPException(status_code=401, detail="Empty token")
     try:
-        return await resolve_bearer_token(token, db)
+        ctx = await authenticate_request(request, db)
+    except PermissionDenied:
+        raise
+    except AuthenticationError as e:
+        raise HTTPException(status_code=401, detail=e.message) from e
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Unexpected error resolving bearer token: %s", e, exc_info=True)
+        logger.error("Authentication lookup failed: error_type=%s", type(e).__name__)
         raise HTTPException(status_code=401, detail="Authentication failed") from e
+
+    store_auth_context_on_request(request, ctx)
+    return ctx
 
 
 def require_permission(permission: str):
-    """FastAPI dependency factory: require a permission from the caller's token claims.
+    """Require a permission from the live authority of the presented credential.
 
-    `admin:full` always satisfies the check. Missing or expired tokens are
-    rejected by the underlying `get_current_user` (401); an authenticated
-    caller without the required permission gets a `PermissionDenied` (403).
+    `admin:full` satisfies the check. Reject missing or expired credentials
+    with 401 and insufficient permissions with 403.
     """
 
     async def _check(current_user: dict = Depends(get_current_user)) -> dict:  # noqa: B008
@@ -129,7 +124,7 @@ def require_permission(permission: str):
 
 
 def require_marketplace_access(permission: str = "plugin:manage"):
-    """FastAPI dependency factory: allow plugin admins OR assigned server_admins without plugins denied."""
+    """Allow plugin admins and server admins whose plugin capability is not denied."""
 
     async def _check(current_user: dict = Depends(get_current_user)) -> dict:  # noqa: B008
         permissions = current_user.get("permissions", [])
@@ -174,22 +169,6 @@ def _has_global_wildcard(permissions: set[str] | list[str]) -> bool:
     return "global.*" in permissions or "global:*" in permissions
 
 
-def _api_key_has_explicit_server_scope(user_perms: set[str]) -> bool:
-    """Return True when an API key explicitly declares server-action scopes.
-
-    Keys with no server-action scopes (e.g. unscoped personal keys or keys carrying
-    only fleet-level permissions like ``settings:read`` / ``server:create``) defer to
-    the user's live server ownership and membership roles. Keys that explicitly declare
-    server-action scopes (e.g. ``server:read`` or ``server.{id}.view``) are strictly
-    capped to those declared actions even when the caller owns the server.
-    """
-    return any(
-        p != "server:create"
-        and p.startswith(("server.", "server:", "backup:", "plugin:", "exposure:"))
-        for p in user_perms
-    )
-
-
 def _api_key_satisfies_server_actions(
     user_perms: set[str], server_id: str, required_permissions: tuple[str, ...]
 ) -> bool:
@@ -217,6 +196,7 @@ def _api_key_satisfies_server_actions(
         "files.logs": {"server:read", "server:write"},
         "players": {"server:read", "server:write"},
         "settings": {"server:write"},
+        "backup:create": {"server:write"},
         "backup": {
             "backup:read",
             "backup:create",
@@ -356,7 +336,7 @@ def require_server_permission(*permissions: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         user_perms = set(current_user.get("permissions", []))
@@ -385,10 +365,6 @@ def require_server_permission(*permissions: str):
 
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(user_perms, str(server_id), permissions)
         ):
             raise PermissionDenied("API key lacks required permission")
@@ -442,7 +418,7 @@ def require_exposure_grant(permission: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         user_perms = set(current_user.get("permissions", []))
@@ -453,10 +429,6 @@ def require_exposure_grant(permission: str):
 
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(user_perms, str(path_id), (permission,))
         ):
             raise PermissionDenied("API key lacks required exposure permission")
@@ -575,10 +547,6 @@ def require_backup_permission(permission: str):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(
                 user_perms, str(backup_row.server_id), (action,)
             )
@@ -612,7 +580,7 @@ def require_files_read_permission(permission: str = "server.{id}.files.read"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         server_id = request.path_params.get("server_id")
@@ -624,10 +592,6 @@ def require_files_read_permission(permission: str = "server.{id}.files.read"):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(
                 user_perms, str(server_id), (target_action, permission)
             )
@@ -670,10 +634,6 @@ def require_versioning_permission(permission: str):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and permission not in user_perms
             and not _api_key_satisfies_server_actions(user_perms, str(server_id), (action,))
         ):
@@ -698,6 +658,14 @@ def require_versioning_permission(permission: str):
     return _check
 
 
+def _require_resource_scope(user: dict, action: str, server_id: str = "") -> None:
+    if user.get("auth_type") != "api_key":
+        return
+    scopes = set(user.get("permissions", ()))
+    if not _api_key_satisfies_server_actions(scopes, server_id, (action,)):
+        raise PermissionDenied("API key lacks required permission")
+
+
 def require_alert_rule_permission(permission: str = "settings:write"):
     """FastAPI dependency factory: server-scoped or admin alert rule management."""
 
@@ -706,6 +674,7 @@ def require_alert_rule_permission(permission: str = "settings:write"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        _require_resource_scope(current_user, "settings")
         if is_admin_or_owner_context(current_user):
             return current_user
 
@@ -717,6 +686,7 @@ def require_alert_rule_permission(permission: str = "settings:write"):
                 await db.execute(select(AlertRuleModel).where(AlertRuleModel.id == rule_id))
             ).scalar_one_or_none()
             if row is not None and row.server_id:
+                _require_resource_scope(current_user, "settings", str(row.server_id))
                 auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                     db, current_user, str(row.server_id)
                 )
@@ -740,24 +710,18 @@ def require_schedule_permission(permission: str = "settings:write"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        _require_resource_scope(current_user, "backup:create")
         if is_admin_or_owner_context(current_user):
             return current_user
 
         schedule_id = request.path_params.get("schedule_id")
         target_server_id: str | None = None
         if schedule_id:
-            import json as _json
-
             from app.tasks.scheduler import CronJobModel
 
             row = await db.get(CronJobModel, schedule_id)
-            if row is not None and row.params_json:
-                try:
-                    parsed = _json.loads(row.params_json)
-                    if isinstance(parsed, dict) and parsed.get("server_id"):
-                        target_server_id = str(parsed["server_id"])
-                except Exception:
-                    target_server_id = None
+            if row is not None and row.task_name == "run_backup_task":
+                target_server_id = row.server_id
         else:
             try:
                 body = await request.json()
@@ -769,6 +733,7 @@ def require_schedule_permission(permission: str = "settings:write"):
                 target_server_id = None
 
         if target_server_id:
+            _require_resource_scope(current_user, "backup:create", target_server_id)
             auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                 db, current_user, target_server_id
             )
@@ -792,11 +757,10 @@ def require_operation_permission(permission: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        action = "view" if permission == "server:read" else "settings"
+        _require_resource_scope(current_user, action)
         if is_admin_or_owner_context(current_user):
             return current_user
-
-        is_read = permission == "server:read"
-        action = "view" if is_read else "settings"
         op_id = request.path_params.get("operation_id")
         target_type: str | None = None
         target_id: str | None = None
@@ -822,6 +786,7 @@ def require_operation_permission(permission: str):
             return current_user
 
         if target_type == "server" and target_id:
+            _require_resource_scope(current_user, action, target_id)
             auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                 db, current_user, target_id
             )

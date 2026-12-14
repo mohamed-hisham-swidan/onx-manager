@@ -65,7 +65,7 @@ export const Chip: React.FC<ChipProps> = ({
             onRemove();
           }}
           aria-label="Remove"
-          className="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/15 focus:outline-hidden"
+          className="ml-0.5 rounded-full p-0.5 hover:bg-surface-hover focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
         >
           <Icon name="x" size={removeSize} />
         </button>

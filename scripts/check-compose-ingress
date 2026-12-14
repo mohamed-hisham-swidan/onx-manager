@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verify Compose ingress boundary:
+# 1. Base docker-compose.yml publishes zero host ports on backend and >=1 on frontend.
+# 2. Merged base + docker-compose.dood.yml publishes zero host ports on backend.
+# 3. Merged base + docker-compose.dev-api.yml binds backend strictly to 127.0.0.1:8000.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+TMP_DATA_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DATA_DIR"' EXIT
+export ONX_HOST_DATA_DIR="$TMP_DATA_DIR/servers"
+
+check_json() {
+  local label="$1"
+  local expr="$2"
+  shift 2
+  local rendered
+  rendered="$(docker compose "$@" config --no-env-resolution --format json)"
+  python3 -c '
+import json
+import sys
+
+label = sys.argv[1]
+mode = sys.argv[2]
+doc = json.load(sys.stdin)
+services = doc.get("services", {})
+backend_ports = services.get("backend", {}).get("ports") or []
+frontend_ports = services.get("frontend", {}).get("ports") or []
+
+if mode == "private":
+    if len(backend_ports) != 0:
+        sys.exit(f"FAIL [{label}]: backend must publish 0 host ports, got {backend_ports!r}")
+    if len(frontend_ports) == 0:
+        sys.exit(f"FAIL [{label}]: frontend must publish at least 1 host port")
+elif mode == "dev-loopback":
+    if len(backend_ports) != 1:
+        sys.exit(f"FAIL [{label}]: expected 1 backend loopback port, got {backend_ports!r}")
+    port = backend_ports[0]
+    host_ip = port.get("host_ip")
+    published = str(port.get("published"))
+    target = int(port.get("target", 0))
+    if host_ip != "127.0.0.1" or published != "8000" or target != 8000:
+        sys.exit(
+            f"FAIL [{label}]: backend dev-api port must bind 127.0.0.1:8000->8000, got {port!r}"
+        )
+else:
+    sys.exit(f"Unknown mode: {mode}")
+
+print(f"PASS [{label}]")
+' "$label" "$expr" <<<"$rendered"
+}
+
+check_json "base docker-compose.yml" "private" -f docker-compose.yml
+check_json "merged docker-compose.dood.yml" "private" -f docker-compose.yml -f docker-compose.dood.yml
+check_json "merged docker-compose.dev-api.yml" "dev-loopback" -f docker-compose.yml -f docker-compose.dev-api.yml
