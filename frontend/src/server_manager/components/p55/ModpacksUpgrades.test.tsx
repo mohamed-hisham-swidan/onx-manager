@@ -1375,7 +1375,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "main",
           setBranch,
           gitBacked: true,
@@ -1799,7 +1799,7 @@ describe("UpgradePinnedBanner", () => {
 
     const { rerender } = renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "main",
           setBranch,
           gitBacked: true,
@@ -1819,7 +1819,7 @@ describe("UpgradePinnedBanner", () => {
       <QueryClientProvider client={makeClient()}>
         <MemoryRouter>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: "upgrade-1.21.4",
               setBranch,
               gitBacked: true,
@@ -1867,7 +1867,7 @@ describe("UpgradePinnedBanner", () => {
 
     renderWithProviders(
       <ServerBranchContext.Provider
-        value={{
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
           branch: "upgrade-1.21.4",
           setBranch,
           gitBacked: true,

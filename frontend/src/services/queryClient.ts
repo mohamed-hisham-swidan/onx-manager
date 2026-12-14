@@ -100,7 +100,10 @@ export const queryKeys = {
     detail: (id: string) => ["users", "detail", id] as const,
   },
   monitoring: {
-    metrics: (serverId?: string) => ["monitoring", "metrics", serverId] as const,
+    metrics: (serverId?: string, branch?: string) =>
+      branch && branch !== "main"
+        ? ["monitoring", "metrics", serverId, branch] as const
+        : ["monitoring", "metrics", serverId] as const,
   },
   health: {
     daemon: () => ["health", "daemon"] as const,

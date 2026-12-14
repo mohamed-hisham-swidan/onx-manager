@@ -10,6 +10,7 @@ export interface ServerRuntimeInfoPanelProps {
   server: ServerDetailResponse;
   runtime?: RuntimeDiagnosticsResponse | null;
   isRunning: boolean;
+  isBranchView?: boolean;
   gamePort?: number | null;
   rconPort?: number | null;
 }
@@ -66,13 +67,14 @@ export function ServerRuntimeInfoPanel({
   server,
   runtime,
   isRunning,
+  isBranchView = false,
   gamePort,
   rconPort,
 }: ServerRuntimeInfoPanelProps) {
   const { copy } = useClipboard();
   const stoppedLabel = "Not running";
 
-  const pid = isRunning ? (runtime?.pid ?? server.deployment_pid ?? null) : null;
+  const pid = isRunning ? (runtime?.pid ?? (isBranchView ? null : server.deployment_pid ?? null)) : null;
   const containerId = shortContainerId(runtime?.container_id);
   const containerLabel = runtime?.container_name
     ? containerId
@@ -81,13 +83,13 @@ export function ServerRuntimeInfoPanel({
     : containerId ?? (runtime?.runtime_handle ?? null);
   const internalIp = isRunning
     ? (runtime?.internal_ip ??
-      (server.deployment_host ? `${server.deployment_host}` : null))
+      (!isBranchView && server.deployment_host ? `${server.deployment_host}` : null))
     : null;
-  const resolvedGamePort = gamePort ?? runtime?.port ?? server.port;
+  const resolvedGamePort = gamePort ?? runtime?.port ?? (isBranchView ? "—" : server.port);
   const resolvedRconPort = rconPort ?? runtime?.rcon_port ?? null;
   const uptimeSeconds =
-    runtime?.uptime_seconds ?? server.uptime_seconds ?? null;
-  const rootPath = server.root_path ?? null;
+    runtime?.uptime_seconds ?? (isBranchView ? null : server.uptime_seconds ?? null);
+  const rootPath = isBranchView ? null : server.root_path ?? null;
   const [hidden, setHidden] = useState(() => {
     try { return localStorage.getItem("onx.hideHostPath") === "true"; }
     catch { return true; }

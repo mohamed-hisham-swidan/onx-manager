@@ -45,6 +45,7 @@ interface ServerConsoleProps {
   serverName?: string;
   branch?: string;
   serverStatus?: string;
+  unprovisioned?: boolean;
   tps?: number | null;
   players?: number;
   maxPlayers?: number;
@@ -119,6 +120,7 @@ export function ServerConsole({
   serverName,
   branch,
   serverStatus,
+  unprovisioned = false,
   tps,
   players,
   maxPlayers,
@@ -216,6 +218,7 @@ export function ServerConsole({
   const { data: history, refetch: refetchHistory } = useQuery({
     queryKey: queryKeys.console.history(serverId, branch),
     queryFn: async () => {
+      if (unprovisioned) return { lines: [] as string[] };
       try {
         const tail = await api.getServerConsole(serverId, 200, branch);
         const previous = queryClient.getQueryData<{ lines: string[] }>(queryKeys.console.history(serverId, branch));
@@ -231,12 +234,7 @@ export function ServerConsole({
     refetchInterval: (query) => {
       const historyCount = query.state.data?.lines?.length ?? 0;
       const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
-      if (isBranchMode) {
-        if (!isRunning) return false;
-        if (isBooting && !hasVisibleLines) return 1500;
-        if (isWsConnected && !isConsoleChannelDegraded) return 60_000;
-        return 3000;
-      }
+      if (isBranchMode) return isRunning ? 2500 : false;
       if (!isRunning) {
         return false;
       }
@@ -388,9 +386,10 @@ export function ServerConsole({
   });
 
   const allLines = useMemo(() => {
+    if (unprovisioned) return [];
     const historyLines = history?.lines ?? [];
     return mergeDeduplicatedLines(historyLines, streamedLines, Math.max(MAX_CONSOLE_LINES, historyLines.length + streamedLines.length));
-  }, [history?.lines, streamedLines]);
+  }, [history?.lines, streamedLines, unprovisioned]);
 
   // Clamp clearedCount safely if a new boot / smaller history replaces allLines
   const effectiveClearedCount = clearedCount > allLines.length ? 0 : clearedCount;
@@ -648,13 +647,17 @@ export function ServerConsole({
             data-testid="console-output-viewport"
             className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 space-y-0.5 select-text leading-relaxed"
           >
-            {filteredLines.length === 0 ? (
+            {unprovisioned ? (
+              <p className="text-terminal-muted font-sans">Ready to start. Choose a data template or start with a fresh world.</p>
+            ) : filteredLines.length === 0 ? (
               <p className="text-terminal-muted font-sans">
                 {searchQuery || levelFilter !== "all"
                   ? "No logs matching your active filter."
                   : isBooting
                     ? "Container is starting — attaching to live console output..."
-                    : "No console output yet."}
+                    : isBranchMode && serverStatus === "stopped"
+                      ? "Container stopped. Start to resume this world."
+                      : "No console output yet."}
               </p>
             ) : (
               filteredLines.map((entry) => {

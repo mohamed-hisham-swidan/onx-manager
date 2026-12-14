@@ -56,7 +56,11 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         branch_started_at: float | None = None
         branch_pid: int | None = None
         branch_name = (query.branch or "").strip()
-        if branch_name and branch_name != "main":
+        is_branch = bool(branch_name and branch_name != "main")
+        status = server.status.value if server.status else "unknown"
+        if is_branch:
+            external_id = runtime_handle = port = supervisor = None
+            status = "unprovisioned"
             provider_type = "docker"
             provider = provider_factory.get(provider_type)
             with contextlib.suppress(Exception):
@@ -65,10 +69,7 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
                 from app.modules.versioning.infrastructure.branch_runtime_service import (
                     build_branch_container_name,
                 )
-                from app.modules.versioning.infrastructure.models import (
-                    ServerBranchModel,
-                    ServerRuntimeModel,
-                )
+                from app.modules.versioning.infrastructure.models import ServerRuntimeModel
 
                 async with database.session_factory() as branch_session:
                     runtime_res = await branch_session.execute(
@@ -76,30 +77,15 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
                         .where(
                             ServerRuntimeModel.server_id == query.server_id,
                             ServerRuntimeModel.branch_name == branch_name,
+                            ServerRuntimeModel.status.in_(
+                                ("starting", "running", "stopped", "crashed")
+                            ),
                         )
                         .order_by(ServerRuntimeModel.started_at.desc())
                     )
-                    branch_runtime = None
-                    for candidate in runtime_res.scalars().all():
-                        if str(getattr(candidate, "status", "")).lower() in (
-                            "starting",
-                            "running",
-                        ):
-                            branch_runtime = candidate
-                            break
-                    if branch_runtime is None:
-                        branch_res = await branch_session.execute(
-                            select(ServerBranchModel).where(
-                                ServerBranchModel.server_id == query.server_id,
-                                ServerBranchModel.name == branch_name,
-                            )
-                        )
-                        branch_row = branch_res.scalars().first()
-                        if branch_row is not None and branch_row.active_runtime_id:
-                            branch_runtime = await branch_session.get(
-                                ServerRuntimeModel, branch_row.active_runtime_id
-                            )
+                    branch_runtime = runtime_res.scalars().first()
                     if branch_runtime is not None:
+                        status = branch_runtime.status
                         external_id = build_branch_container_name(
                             query.server_id, branch_name, str(branch_runtime.id)
                         )
@@ -115,44 +101,28 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
                                 port = int(port_set["game_port"])
                             if port_set.get("rcon_port"):
                                 branch_rcon_port = int(port_set["rcon_port"])
-                    else:
-                        branch_res = await branch_session.execute(
-                            select(ServerBranchModel).where(
-                                ServerBranchModel.server_id == query.server_id,
-                                ServerBranchModel.name == branch_name,
-                            )
-                        )
-                        branch_row = branch_res.scalars().first()
-                        port_set = (
-                            getattr(branch_row, "port_set_json", None) if branch_row else None
-                        )
-                        if isinstance(port_set, dict):
-                            if port_set.get("game_port"):
-                                port = int(port_set["game_port"])
-                            if port_set.get("rcon_port"):
-                                branch_rcon_port = int(port_set["rcon_port"])
-
-        handle = ServerHandle(
-            provider=provider_type,
-            server_id=query.server_id,
-            external_id=external_id or f"onx-{query.server_id}",
-        )
-
         alive = False
-        pid = branch_pid or (server.runtime.pid if server.runtime else None)
+        pid = branch_pid if is_branch else (server.runtime.pid if server.runtime else None)
         provider_status = None
         container_info: dict = {}
+        if not is_branch or external_id:
+            handle = ServerHandle(
+                provider=provider_type,
+                server_id=query.server_id,
+                external_id=external_id or f"onx-{query.server_id}",
+            )
+            try:
+                provider_status = (await provider.status(handle)).value
+                alive = provider_status == "running"
+            except Exception:
+                provider_status = "error"
 
-        try:
-            provider_status = (await provider.status(handle)).value
-            alive = provider_status == "running"
-        except Exception:
-            provider_status = "error"
-
-        try:
-            container_info = await provider.get_container_runtime_info(handle) or {}
-        except Exception:
-            container_info = {}
+            try:
+                container_info = await provider.get_container_runtime_info(handle) or {}
+            except Exception:
+                container_info = {}
+        else:
+            provider_status = "unprovisioned"
 
         if container_info:
             if container_info.get("running"):
@@ -193,34 +163,36 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
 
         owner_conflicts = []
         validation_chain = []
-        try:
-            from app.modules.server.application.runtime_ownership import RuntimeOwnershipManager
+        if not is_branch:
+            try:
+                from app.modules.server.application.runtime_ownership import RuntimeOwnershipManager
 
-            async with database.session_factory() as diag_session:
-                diag_repo: ServerRepository = SQLServerRepository(diag_session)
-                mgr = RuntimeOwnershipManager(diag_repo)
-                snapshot = await mgr.discover_all()
-                for conflict in snapshot.conflicts:
-                    affected = getattr(conflict, "affected_servers", None) or []
-                    resource_sid = getattr(getattr(conflict, "resource", None), "server_id", None)
-                    conflict_sid = getattr(conflict, "server_id", None)
-                    if (
-                        query.server_id not in affected
-                        and conflict_sid != query.server_id
-                        and resource_sid != query.server_id
-                    ):
-                        continue
-                    owner_conflicts.append(
-                        {
-                            "reason": conflict.reason.value,
-                            "detail": conflict.detail,
-                            "auto_resolvable": conflict.auto_resolvable,
-                        }
-                    )
-                validation = await mgr.validate_runtime(query.server_id)
-                validation_chain = validation.chain
-        except Exception:
-            pass
+                async with database.session_factory() as diag_session:
+                    diag_repo: ServerRepository = SQLServerRepository(diag_session)
+                    mgr = RuntimeOwnershipManager(diag_repo)
+                    snapshot = await mgr.discover_all()
+                    for conflict in snapshot.conflicts:
+                        affected = getattr(conflict, "affected_servers", None) or []
+                        resource = getattr(conflict, "resource", None)
+                        resource_sid = getattr(resource, "server_id", None)
+                        conflict_sid = getattr(conflict, "server_id", None)
+                        if (
+                            query.server_id not in affected
+                            and conflict_sid != query.server_id
+                            and resource_sid != query.server_id
+                        ):
+                            continue
+                        owner_conflicts.append(
+                            {
+                                "reason": conflict.reason.value,
+                                "detail": conflict.detail,
+                                "auto_resolvable": conflict.auto_resolvable,
+                            }
+                        )
+                    validation = await mgr.validate_runtime(query.server_id)
+                    validation_chain = validation.chain
+            except Exception:
+                pass
 
         if container_info.get("running") and container_info.get("uptime_seconds"):
             uptime = float(container_info["uptime_seconds"])
@@ -229,7 +201,8 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         elif supervisor and supervisor.is_running:
             uptime = supervisor.uptime
         elif (
-            server.runtime
+            not is_branch
+            and server.runtime
             and server.status
             and server.status.value in ("running", "starting")
         ):
@@ -257,7 +230,7 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         diag_data = {
             "server_id": query.server_id,
             "server_name": server_name,
-            "status": server.status.value if server.status else "unknown",
+            "status": status,
             "alive": alive,
             "pid": pid,
             "provider": provider_type,
@@ -271,17 +244,21 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
             "restart_count": (
                 int(container_info["restart_count"])
                 if container_info.get("restart_count") is not None
-                else (server.runtime.restart_count if server.runtime else 0)
+                else (server.runtime.restart_count if not is_branch and server.runtime else 0)
             ),
             "failure_code": None,
             "failure_reason": None,
             "last_logs": None,
             "last_exception": None,
             "last_verification_timestamp": time.time(),
-            "supervised": RuntimeSupervisor.is_supervised(query.server_id),
+            "supervised": not is_branch and RuntimeSupervisor.is_supervised(query.server_id),
             "runtime_handle": runtime_handle,
             "provider_status": provider_status,
-            "last_crash_time": server.runtime.last_crash_time if server.runtime else None,
+            "last_crash_time": (
+                server.runtime.last_crash_time
+                if not is_branch and server.runtime
+                else None
+            ),
             "port": port,
             "port_owner": port_owner,
             "tmux_session": runtime_handle,
@@ -290,7 +267,7 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
             "container_id": container_info.get("container_id"),
             "container_name": container_info.get("container_name") or runtime_handle,
             "java_version": java_version,
-            "rcon_port": container_info.get("rcon_port") or branch_rcon_port,
+            "rcon_port": branch_rcon_port if is_branch else container_info.get("rcon_port"),
             "started_at": container_info.get("started_at") or branch_started_at,
             "image": container_info.get("image"),
             "owner_conflicts": owner_conflicts,

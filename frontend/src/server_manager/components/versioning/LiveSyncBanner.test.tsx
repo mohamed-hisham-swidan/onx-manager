@@ -100,7 +100,7 @@ function renderBanner(branch = "main", serverRunning = false) {
   return render(
     <QueryClientProvider client={qc}>
       <ServerBranchContext.Provider
-        value={{ branch, setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+        value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch, setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
       >
         <LiveSyncBanner serverId="srv-1" serverRunning={serverRunning} />
       </ServerBranchContext.Provider>

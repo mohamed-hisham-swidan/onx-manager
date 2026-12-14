@@ -1783,6 +1783,9 @@ async def resolve_addon_config(
     branch_root = await query_bus.ask(
         GetBranchFilesRootQuery(server_id=server_id, branch=body.branch or None)
     )
+    branch = (body.branch or "main").strip()
+    if branch and branch != "main" and branch_root is None:
+        return not_generated
     if branch_root is None:
         match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
         if match is None:
@@ -1794,6 +1797,11 @@ async def resolve_addon_config(
     if worktree_match is not None:
         return _addon_config_response(worktree_match, "found")
 
+    if branch and branch != "main":
+        export = await _resolve_logs_runtime_root(server_id, branch, query_bus)
+        if export is None or export.parent != live_root / ".onx" / "branch-exports":
+            return not_generated
+        live_root = export
     live_match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
     if live_match is None:
         return not_generated

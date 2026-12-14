@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 from datetime import UTC, datetime
 
 from app.core.exceptions import NotFoundError
@@ -95,11 +97,41 @@ async def _observe_network(server, ctx: dict, routes: list[dict]) -> dict:
 
 def _game_security_warnings(server, ctx: dict) -> list[str]:
     if ctx["is_branch"]:
-        return ["Branch authentication and whitelist state are unknown; verify server.properties."]
+        from app.core.allowlist import open_safe_path_fd
+        from app.modules.server.application.branch_settings import _parse_properties_text
+
+        unknown = [
+            "Branch authentication and whitelist state are unknown; "
+            "verify server.properties."
+        ]
+        root = getattr(getattr(server, "deployment", None), "root_path", None)
+        if not root or not ctx.get("branch_name"):
+            return unknown
+        try:
+            fd = open_safe_path_fd(
+                str(root), f".onx/worktrees/{ctx['branch_name']}/server.properties",
+                flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return unknown
+                data = stream.read(65537)
+            if len(data) > 65536:
+                return unknown
+            props = _parse_properties_text(data.decode("utf-8"))
+        except (OSError, ValueError):
+            return unknown
+        online = props.get("online-mode", "true").lower() == "true"
+        whitelist = not ctx.get("allow_public_test_join", False) or (
+            props.get("white-list", "false").lower() == "true"
+        )
+    else:
+        online = server.properties.online_mode
+        whitelist = server.properties.whitelist
     warnings = []
-    if not server.properties.online_mode:
+    if not online:
         warnings.append("online-mode=false: Minecraft does not verify player identities.")
-    if not server.properties.whitelist:
+    if not whitelist:
         warnings.append("The Minecraft whitelist is not enabled.")
     return warnings
 

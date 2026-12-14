@@ -402,7 +402,7 @@ describe("ServerVersioningPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={[initialUrl]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: options?.initialBranch ?? "main",
               setBranch,
               gitBacked: true,
@@ -890,7 +890,7 @@ describe("ServerVersioningPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-vers-1/versioning?branch=modpack-install-17447c87"]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: "modpack-install-17447c87",
               setBranch: setBranchSpy,
               gitBacked: true,

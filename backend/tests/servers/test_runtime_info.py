@@ -172,6 +172,53 @@ async def test_runtime_diagnostics_handler_populates_container_fields() -> None:
     assert result.data["uptime_seconds"] > 0
 
 
+@pytest.mark.asyncio
+async def test_unprovisioned_branch_diagnostics_never_leak_main_container() -> None:
+    assert database._session_factory is not None
+    sid = "srv-runtime-info-branch"
+    async with database._session_factory() as session:
+        await SQLServerRepository(session).save(_make_docker_server(sid))
+        await session.commit()
+
+    fake_provider = MagicMock()
+    fake_provider.provider_type = "docker"
+    fake_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+    fake_provider.get_container_runtime_info = AsyncMock(
+        return_value=parse_container_runtime_inspect(_inspect_payload(running=True))
+    )
+    fake_provider.get_runtime_pid = AsyncMock(return_value=4242)
+
+    with (
+        patch(
+            "app.modules.server.application.queries.get_runtime_diagnostics.provider_factory.get",
+            return_value=fake_provider,
+        ),
+        patch.object(RuntimeSupervisor, "get_for", return_value=None),
+        patch.object(RuntimeSupervisor, "is_supervised", return_value=False),
+    ):
+        result = await GetServerRuntimeDiagnosticsHandler().handle(
+            GetServerRuntimeDiagnosticsQuery(server_id=sid, branch="dev")
+        )
+
+    fake_provider.status.assert_not_awaited()
+    fake_provider.get_container_runtime_info.assert_not_awaited()
+    data = result.data
+    assert data["status"] == "unprovisioned"
+    assert data["provider_status"] == "unprovisioned"
+    assert data["alive"] is False
+    assert data["pid"] is None
+    assert data["port"] is None
+    assert data["rcon_port"] is None
+    assert data["runtime_handle"] is None
+    assert data["container_name"] is None
+    assert data["container_id"] is None
+    assert data["internal_ip"] is None
+    assert data["uptime_seconds"] == 0.0
+    assert data["supervised"] is False
+    assert data["restart_count"] == 0
+    assert data["last_crash_time"] is None
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Branch runtime requires POSIX")
 @pytest.mark.asyncio
 async def test_branch_runtime_status_populates_container_fields() -> None:

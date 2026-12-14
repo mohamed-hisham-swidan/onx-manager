@@ -391,3 +391,103 @@ async def test_record_starting_persists_starting_and_container_id(
     with pytest.raises(InfrastructureError, match="no longer exists"):
         await service._record_starting("srv-other", RUNTIME_ID, "d" * 64)
     assert runtime.status == "stopped"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_reconcile_stale_dead_runtime_detaches_branch_exposure() -> None:
+    from app.core.persistence.db import database
+    from app.modules.server.infrastructure.models import ServerModel
+    from app.modules.versioning.infrastructure.models import (
+        ServerBranchModel,
+        ServerCommitModel,
+        ServerRuntimeModel,
+    )
+
+    assert database._session_factory is not None
+    async with database.session_factory() as session:
+        session.add(
+            ServerModel(
+                id="srv-reconcile-detach",
+                name="Reconcile Detach",
+                server_type="paper",
+                minecraft_version="1.21.1",
+                memory_min_mb=1024,
+                memory_max_mb=2048,
+                cpu_cores=1,
+                status="stopped",
+                mode="advanced",
+            )
+        )
+        await session.flush()
+        session.add(
+            ServerCommitModel(
+                id="commit-reconcile-detach",
+                server_id="srv-reconcile-detach",
+                message="seed",
+                manifest_json={},
+            )
+        )
+        await session.flush()
+        session.add_all(
+            [
+                ServerBranchModel(
+                    id="br-detach-dead",
+                    server_id="srv-reconcile-detach",
+                    name="dead-branch",
+                    runtime_status="running",
+                    active_runtime_id="rt-detach-dead",
+                ),
+                ServerBranchModel(
+                    id="br-detach-live",
+                    server_id="srv-reconcile-detach",
+                    name="live-branch",
+                    runtime_status="running",
+                    active_runtime_id="rt-detach-live",
+                ),
+                ServerRuntimeModel(
+                    id="rt-detach-dead",
+                    server_id="srv-reconcile-detach",
+                    commit_id="commit-reconcile-detach",
+                    branch_name="dead-branch",
+                    container_id="cid-detach-dead",
+                    status="running",
+                ),
+                ServerRuntimeModel(
+                    id="rt-detach-live",
+                    server_id="srv-reconcile-detach",
+                    commit_id="commit-reconcile-detach",
+                    branch_name="live-branch",
+                    container_id="cid-detach-live",
+                    status="running",
+                ),
+            ]
+        )
+        await session.commit()
+
+    async def _runner(args: list[str]) -> tuple[int, str]:
+        if args[-1] == "cid-detach-dead":
+            return 0, "false|137|true"
+        if args[-1] == "cid-detach-live":
+            return 0, "true|0|false"
+        return 1, "unexpected"
+
+    teardown = AsyncMock()
+    try:
+        original = brs_mod._teardown_branch_exposure_best_effort
+        brs_mod._teardown_branch_exposure_best_effort = teardown  # type: ignore[misc]
+        async with database.session_factory() as session:
+            healed = await brs_mod.reconcile_stale_branch_runtimes(
+                session, docker_runner=_runner
+            )
+            await session.commit()
+    finally:
+        brs_mod._teardown_branch_exposure_best_effort = original  # type: ignore[misc]
+
+    assert healed == ["rt-detach-dead"]
+    teardown.assert_awaited_once_with("srv-reconcile-detach", "dead-branch")
+    async with database.session_factory() as session:
+        dead = await session.get(ServerRuntimeModel, "rt-detach-dead")
+        live = await session.get(ServerRuntimeModel, "rt-detach-live")
+        assert dead is not None and dead.status == "crashed"
+        assert live is not None and live.status == "running"

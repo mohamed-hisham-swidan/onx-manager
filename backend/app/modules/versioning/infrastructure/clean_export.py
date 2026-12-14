@@ -389,6 +389,68 @@ class CleanExportService:
             if archive_dir is not None:
                 shutil.rmtree(archive_dir, ignore_errors=True)
 
+    def refresh_branch(self, request: CleanExportRequest, previous_commit: str) -> None:
+        """Stage committed settings before replacing files in a stopped export."""
+        root = Path(request.destination)
+        if root.resolve() != root or not root.is_dir():
+            raise ValidationError("Invalid branch export directory")
+        runner = self._branch_service.open_runner(
+            validate_server_segment(request.server_id), validate_server_root(request.server_root)
+        )
+        commit = self._resolve_commit(runner, request.commit_sha)
+        deleted: set[str] = set()
+        if previous_commit and previous_commit != commit:
+            old = self._resolve_commit(runner, previous_commit)
+            changes = runner.run(
+                "diff", "--no-renames", "--name-only", "--diff-filter=D", "-z", old, commit, "--"
+            )
+            deleted = {p for p in changes.stdout.split("\0") if p}
+        with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+            stage = Path(tmp) / "settings"
+            stage.mkdir()
+            archive = Path(tmp) / "export.tar"
+            runner.run(
+                "archive", "--format=tar", "--no-worktree-attributes", f"--output={archive}", commit
+            )
+            self._extract_archive(archive, stage)
+            self._inject_class_d(stage, request)
+            if request.lockfile is not None:
+                self._materialize_class_a(root, request.lockfile, overwrite=True)
+            files = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
+            for path in sorted(files | deleted):
+                rel = _validate_export_relpath(path)
+                always_refresh = {
+                    "server.properties",
+                    "onx-jars.lock.json",
+                    "user_jvm_args.txt",
+                    "eula.txt",
+                }
+                if rel not in always_refresh and (
+                    classify(rel, dynamic_class_c=request.dynamic_class_c) != "B"
+                ):
+                    continue
+                parent, _, name = rel.rpartition("/")
+                flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+                if parent:
+                    # Create missing parents through the descriptor-relative safe walker.
+                    if rel in files:
+                        self._copy_tree_file(stage, root, rel, rel, overwrite=True)
+                        continue
+                    try:
+                        fd = open_safe_path_fd(str(root), parent, flags=flags)
+                    except FileNotFoundError:
+                        continue
+                else:
+                    fd = os.open(root, flags)
+                try:
+                    if rel in files:
+                        os.replace(stage / rel, name, dst_dir_fd=fd)
+                    else:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=fd)
+                finally:
+                    os.close(fd)
+
     def assert_no_unresolved_secrets(
         self,
         server_id: str,

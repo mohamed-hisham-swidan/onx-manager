@@ -1244,6 +1244,34 @@ class TestJavaEndpointSrvResolution:
                 25565,
             )
 
+    @pytest.mark.parametrize(
+        "host",
+        ["mc.example.ply.gg", "mc.example.playit.gg", "mc.example.playit.plus"],
+    )
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            lambda host: dns.resolver.NXDOMAIN(f"_minecraft._tcp.{host}."),
+            lambda host: dns.resolver.NoAnswer(
+                f"_minecraft._tcp.{host}.", dns.rdatatype.SRV, dns.rdataclass.IN
+            ),
+        ],
+        ids=["nxdomain", "noanswer"],
+    )
+    async def test_srv_missing_on_playit_host_propagates_instead_of_default_port(
+        self, host: str, make_error: Callable[[str], Exception]
+    ) -> None:
+        error = make_error(host)
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                side_effect=error,
+            ),
+            pytest.raises(type(error)),
+        ):
+            await _java_endpoint(host, None)
+
     async def test_srv_timeout_propagates_for_diagnostic_mapping(self) -> None:
         with (
             patch(
@@ -1385,6 +1413,15 @@ class TestReachabilityProbeStates:
         assert result is not None
         assert result[0] == "server_offline"
         assert "start the server" in result[2]
+
+    def test_classify_branch_starting_waits_instead_of_offline_or_probe(self) -> None:
+        payload = self._ready_payload()
+        payload["branch_runtime_status"] = "starting"
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "tunnel_starting"
+        assert result[1] == "starting"
+        assert result[2] == "Server is starting."
 
     def test_classify_unsupported_for_cloudflare_tcp(self) -> None:
         payload = self._ready_payload()
@@ -2048,7 +2085,7 @@ class TestDeferredExposureActivation:
                     ServerExposureTarget(
                         id="tgt-companion-bedrock",
                         exposure_id="exp-branch-companion",
-                        local_port=19132,
+                        local_port=25632,
                         protocol=TargetProtocol.UDP,
                         service_type=ServiceType.BEDROCK,
                         status=ExposureStatus.DISABLED,
@@ -2092,7 +2129,11 @@ class TestDeferredExposureActivation:
                     commit_id="d" * 40,
                     branch_name="test",
                     status="running",
-                    port_set_json={"game_port": 25600, "rcon_port": 25700},
+                    port_set_json={
+                        "game_port": 25600,
+                        "rcon_port": 25700,
+                        "plugin_ports": {"bedrock": 25632},
+                    },
                 )
             )
             await session.commit()
@@ -2119,7 +2160,7 @@ class TestDeferredExposureActivation:
             by_service = {t.service_type: t for t in exp.targets}
             assert set(by_service) == {ServiceType.JAVA, ServiceType.BEDROCK}
             assert by_service[ServiceType.JAVA].local_port == 25600
-            assert by_service[ServiceType.BEDROCK].local_port == 19132
+            assert by_service[ServiceType.BEDROCK].local_port == 25632
 
     async def test_put_reenable_while_teardown_pending_is_guarded(self, tmp_path: Path) -> None:
         from app.core.exceptions import ConflictError
@@ -2845,6 +2886,382 @@ class TestPortForwardManualAndUpnp:
                     external_port=70000,
                 )
             )
+
+
+class TestBranchIsolatedTargets:
+    """Branch targets must validate against the branch port set only."""
+
+    async def _seed_branch_runtime(
+        self,
+        tmp_path: Path,
+        sid: str,
+        *,
+        status: str = "running",
+        plugin_ports: dict[str, int] | None = None,
+        game_port: int = 25600,
+    ) -> EventBus:
+        from app.modules.versioning.infrastructure.models import (
+            ServerBranchModel,
+            ServerCommitModel,
+            ServerRuntimeModel,
+        )
+
+        await seed_server(sid, sid, tmp_path / sid, port=25565, mode="advanced", status="running")
+        async with database.session_factory() as session:
+            session.add(
+                ServerBranchModel(id=f"br-{sid}", server_id=sid, name="dev")
+            )
+            session.add(
+                ServerCommitModel(
+                    id="c" * 40, server_id=sid, message="branch head", manifest_json={}
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerRuntimeModel(
+                    id=f"rt-{sid}",
+                    server_id=sid,
+                    commit_id="c" * 40,
+                    branch_name="dev",
+                    status=status,
+                    port_set_json={
+                        "game_port": game_port,
+                        "rcon_port": 25601,
+                        "plugin_ports": plugin_ports or {},
+                    },
+                )
+            )
+            await session.commit()
+        return EventBus()
+
+    async def test_branch_context_keeps_starting_status(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.commands import (
+            resolve_server_branch_exposure_context,
+        )
+        from app.modules.server.infrastructure.repository import SQLServerRepository
+        from app.modules.shared.value_objects import ServerId
+
+        bus = await self._seed_branch_runtime(tmp_path, "srv-ctx-starting", status="starting")
+        _ = bus
+        async with UnitOfWork() as uow:
+            server = await SQLServerRepository(uow.session).get(ServerId("srv-ctx-starting"))
+            assert server is not None
+            ctx = await resolve_server_branch_exposure_context(uow.session, server, "dev")
+
+        assert ctx["is_branch"] is True
+        assert ctx["branch_runtime_status"] == "starting"
+        assert ctx["game_port"] == 25600
+
+    async def test_create_java_target_on_branch_uses_branch_game_port(
+        self, tmp_path: Path
+    ) -> None:
+        bus = await self._seed_branch_runtime(tmp_path, "srv-branch-java")
+        res = await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-branch-java", branch_name="dev")
+        )
+        assert res.data["local_port"] == 25600
+
+        with pytest.raises(InvalidValueError):
+            await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(
+                    server_id="srv-branch-java",
+                    branch_name="dev",
+                    service_type="java",
+                    local_port=25565,
+                )
+            )
+
+    async def test_create_java_target_on_unprovisioned_branch_raises_validation_error(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        sid = "srv-branch-java-unprov"
+        await seed_server(sid, sid, tmp_path / sid, port=25565, mode="advanced", status="running")
+        async with database.session_factory() as session:
+            session.add(ServerBranchModel(id=f"br-{sid}", server_id=sid, name="dev"))
+            await session.commit()
+
+        bus = EventBus()
+        with pytest.raises(ValidationError):
+            await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(server_id=sid, branch_name="dev")
+            )
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get(sid, branch_name="dev")
+        assert saved is None or saved.targets == []
+
+    async def test_create_companion_on_branch_uses_allocated_port_not_main_registration(
+        self, tmp_path: Path
+    ) -> None:
+        bus = await self._seed_branch_runtime(
+            tmp_path, "srv-branch-bedrock", plugin_ports={"bedrock": 25632}
+        )
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-branch-bedrock",
+                service_type="bedrock",
+                protocol="udp",
+                port=19132,
+            )
+        )
+        res = await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(
+                server_id="srv-branch-bedrock", branch_name="dev", service_type="bedrock"
+            )
+        )
+        assert res.data["service_type"] == "bedrock"
+        assert res.data["local_port"] == 25632
+
+    async def test_create_companion_on_branch_without_allocated_port_never_falls_back(
+        self, tmp_path: Path
+    ) -> None:
+        bus = await self._seed_branch_runtime(
+            tmp_path, "srv-branch-bedrock-missing", plugin_ports={"voice": 25603}
+        )
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-branch-bedrock-missing",
+                service_type="bedrock",
+                protocol="udp",
+                port=19132,
+            )
+        )
+        with pytest.raises(UnregisteredPortError):
+            await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(
+                    server_id="srv-branch-bedrock-missing",
+                    branch_name="dev",
+                    service_type="bedrock",
+                )
+            )
+        async with UnitOfWork() as uow:
+            dev = await SQLServerExposureRepository(uow.session).get(
+                "srv-branch-bedrock-missing", branch_name="dev"
+            )
+        assert dev is None or dev.targets == []
+
+    async def test_cloudflare_enable_forwards_branch_name_and_port(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bus = await self._seed_branch_runtime(tmp_path, "srv-branch-cf-enable")
+        exposure_id = "exp-branch-cf-enable"
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-branch-cf-enable",
+                    branch_name="dev",
+                    method=ExposureMethod.CLOUDFLARE_TCP,
+                    id=exposure_id,
+                    desired_state=DesiredState.DISABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="tgt-branch-cf-enable",
+                            exposure_id=exposure_id,
+                            local_port=25600,
+                            protocol=TargetProtocol.TCP,
+                            service_type=ServiceType.JAVA,
+                            status=ExposureStatus.DISABLED,
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+
+        fake_client = _FakeCloudflareClient()
+        monkeypatch.setattr(exposure_commands, "CloudflareClient", lambda _t: fake_client)
+        monkeypatch.setattr(
+            exposure_commands,
+            "get_server_cloudflared_supervisor",
+            lambda _sid: _FakeServerSupervisor(),
+        )
+        res = await EnableServerExposureHandler(bus).handle(
+            EnableServerExposureCommand(
+                server_id="srv-branch-cf-enable",
+                branch_name="dev",
+                cloudflare_token="tok",
+                hostname="mc.example.com",
+                acknowledged_warning=True,
+            )
+        )
+
+        assert res.data["branch_name"] == "dev"
+        assert fake_client.ingresses[0][1] == [
+            {"hostname": "mc.example.com", "service": "tcp://127.0.0.1:25600"},
+            {"service": "http_status:404"},
+        ]
+        async with UnitOfWork() as uow:
+            main = await SQLServerExposureRepository(uow.session).get("srv-branch-cf-enable")
+        assert main is None
+
+    async def test_router_mapping_moves_to_resumed_branch_port(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bus = await self._seed_branch_runtime(tmp_path, "srv-router", game_port=25602)
+        upnp = _FakeUPnPService()
+        monkeypatch.setattr(exposure_commands, "AsyncUPnPService", lambda: upnp)
+        exposure = ServerExposure(
+            server_id="srv-router",
+            branch_name="dev",
+            method=ExposureMethod.PORT_FORWARD,
+            id="branch-router",
+            desired_state=DesiredState.ENABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="branch-router-java",
+                    exposure_id="branch-router",
+                    local_port=25600,
+                    status=ExposureStatus.PENDING_START,
+                    error_code="PENDING_START",
+                )
+            ],
+        )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(exposure)
+            await uow.commit()
+
+        assert await exposure_commands.reconcile_pending_exposure_on_start(
+            "srv-router", "dev", event_bus=bus
+        )
+        assert [mapping["internal_port"] for mapping in upnp.attempts] == [25602]
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get("srv-router", "dev")
+        assert saved is not None
+        assert saved.targets[0].local_port == 25602
+        assert saved.targets[0].status == ExposureStatus.ACTIVE
+
+    async def test_cloudflare_port_drift_fails_closed_with_ingress_changed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bus = await self._seed_branch_runtime(
+            tmp_path, "srv-branch-cf-drift", game_port=25602
+        )
+        exposure_id = "exp-branch-cf-drift"
+        exposure = ServerExposure(
+            server_id="srv-branch-cf-drift",
+            branch_name="dev",
+            method=ExposureMethod.CLOUDFLARE_TCP,
+            id=exposure_id,
+            desired_state=DesiredState.ENABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="tgt-branch-cf-drift",
+                    exposure_id=exposure_id,
+                    local_port=25600,
+                    protocol=TargetProtocol.TCP,
+                    service_type=ServiceType.JAVA,
+                    status=ExposureStatus.PENDING_START,
+                    public_address="mc.example.com",
+                    error_code="PENDING_START",
+                    error_message="saved",
+                )
+            ],
+        )
+        exposure.set_cloudflare_credentials(
+            "tun-cf-1", exposure_commands._panel_encryption().encrypt(b"cf-token")
+        )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(exposure)
+            await uow.commit()
+        monkeypatch.setattr(
+            exposure_commands,
+            "get_server_cloudflared_supervisor",
+            lambda _sid: _FakeServerSupervisor(),
+        )
+
+        result = await exposure_commands.reconcile_pending_exposure_on_start(
+            "srv-branch-cf-drift", "dev", event_bus=bus
+        )
+
+        assert result is False
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get(
+                "srv-branch-cf-drift", branch_name="dev"
+            )
+        assert saved is not None
+        assert saved.desired_state == DesiredState.ENABLED
+        assert saved.has_cloudflare_credentials is False
+        assert saved.cloudflare_tunnel_id is None
+        assert saved.targets[0].local_port == 25602
+        assert saved.targets[0].error_code == "INGRESS_CHANGED"
+        assert saved.targets[0].status == ExposureStatus.ERROR
+
+
+class TestBranchGameSecurityWarnings:
+    def _server(self, root: Path, *, online: bool = True, whitelist: bool = True):
+        return SimpleNamespace(
+            deployment=SimpleNamespace(root_path=str(root)),
+            properties=SimpleNamespace(online_mode=online, whitelist=whitelist),
+        )
+
+    def _write_branch_props(self, root: Path, content: str) -> None:
+        props = root / ".onx" / "worktrees" / "dev" / "server.properties"
+        props.parent.mkdir(parents=True, exist_ok=True)
+        props.write_text(content, encoding="utf-8")
+
+    def test_branch_props_online_mode_off_and_whitelist_off_warn(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        self._write_branch_props(tmp_path, "online-mode=false\nwhite-list=false\n")
+        ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": True}
+
+        warnings = _game_security_warnings(self._server(tmp_path), ctx)
+
+        assert warnings == [
+            "online-mode=false: Minecraft does not verify player identities.",
+            "The Minecraft whitelist is not enabled.",
+        ]
+
+    def test_branch_props_secure_values_produce_no_warnings(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        self._write_branch_props(tmp_path, "online-mode=true\nwhite-list=true\n")
+        ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": False}
+
+        assert _game_security_warnings(self._server(tmp_path), ctx) == []
+
+    def test_private_branch_export_enforces_whitelist(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        self._write_branch_props(tmp_path, "online-mode=true\nwhite-list=false\n")
+        ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": False}
+
+        assert _game_security_warnings(self._server(tmp_path), ctx) == []
+
+    def test_branch_missing_props_falls_back_to_unknown_warning(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": False}
+
+        assert _game_security_warnings(self._server(tmp_path), ctx) == [
+            "Branch authentication and whitelist state are unknown; "
+            "verify server.properties."
+        ]
+
+    def test_branch_props_symlink_is_not_followed(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        outside = tmp_path / "outside.properties"
+        outside.write_text("online-mode=false\nwhite-list=false\n", encoding="utf-8")
+        props = tmp_path / ".onx" / "worktrees" / "dev" / "server.properties"
+        props.parent.mkdir(parents=True, exist_ok=True)
+        props.symlink_to(outside)
+        ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": False}
+
+        assert _game_security_warnings(self._server(tmp_path), ctx) == [
+            "Branch authentication and whitelist state are unknown; "
+            "verify server.properties."
+        ]
+
+    def test_main_warnings_still_use_server_properties(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.queries import _game_security_warnings
+
+        server = self._server(tmp_path, online=False, whitelist=False)
+
+        assert _game_security_warnings(server, {"is_branch": False}) == [
+            "online-mode=false: Minecraft does not verify player identities.",
+            "The Minecraft whitelist is not enabled.",
+        ]
 
 
 class TestBranchScopedDeletePort:

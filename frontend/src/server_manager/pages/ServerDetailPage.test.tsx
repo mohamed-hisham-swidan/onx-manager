@@ -111,6 +111,8 @@ let mockBranchContext: {
   isMainBranch: boolean;
   isReadOnly: boolean;
   setBranch: ReturnType<typeof vi.fn>;
+  selectedDataTemplateId: string;
+  setSelectedDataTemplateId: ReturnType<typeof vi.fn>;
 } | null = null;
 
 vi.mock("@/server_manager/context/ServerBranchContext", () => ({

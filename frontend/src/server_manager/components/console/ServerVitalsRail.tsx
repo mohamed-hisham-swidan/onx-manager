@@ -21,6 +21,8 @@ export interface ServerVitalsRailProps {
   isBranchView: boolean;
   branchGamePort?: number | null;
   isRunning: boolean;
+  isStarting?: boolean;
+  branchUptimeSeconds?: number | null;
   runtime?: RuntimeDiagnosticsResponse | null;
   metrics?: MetricsSnapshot[];
   exposure?: ServerExposureResponse | null;
@@ -153,6 +155,7 @@ function JoinCheck({ serverId, branch, address, method }: {
   const state = check.isError || check.isPaused ? "Check unavailable"
     : check.isPending ? "Checking…"
     : failed ? "Connection broken"
+    : result?.probe_reason === "dns_pending" ? "Waiting for DNS"
     : result?.reachable === true ? "Reachable" : "Not verified";
   const latency = state === "Reachable" && result?.latency_ms != null
     ? " · " + Math.round(result.latency_ms) + " ms" : "";
@@ -215,6 +218,8 @@ export function ServerVitalsRail({
   isBranchView,
   branchGamePort,
   isRunning,
+  isStarting = !isBranchView && server.status === "starting",
+  branchUptimeSeconds,
   runtime,
   metrics,
   exposure,
@@ -224,14 +229,12 @@ export function ServerVitalsRail({
   const { copy } = useClipboard();
 
   // Live 1-second ticking uptime seeded from runtime or server detail
-  const baseUptimeSeconds = !isBranchView && isRunning
-    ? (runtime?.uptime_seconds && runtime.uptime_seconds > 0
-        ? runtime.uptime_seconds
-        : (server.uptime_seconds ?? 0))
-    : 0;
+  const baseUptimeSeconds = !isRunning ? 0 : isBranchView
+    ? branchUptimeSeconds || runtime?.uptime_seconds || 0
+    : runtime?.uptime_seconds || server.uptime_seconds || 0;
 
   // Canonical Join Address (never leaks 172.17.x.x or 0.0.0.0)
-  const publicAddress = exposure?.desired_state === "ENABLED" ? javaAddress(exposure) : null;
+  const publicAddress = (!isBranchView || isRunning || isStarting) && exposure?.desired_state === "ENABLED" && exposure.aggregate_status === "ACTIVE" ? javaAddress(exposure) : null;
   const resolvedAccess = resolveAccessAddress(server);
   const fallbackJoin = resolveJoinAddress(server);
   const joinAddress = publicAddress || (isBranchView
@@ -255,10 +258,9 @@ export function ServerVitalsRail({
   // Metrics & Sparklines
   // Stream live container CPU/RAM metrics during both `running` and `starting`,
   // while keeping Uptime, TPS, and Online Players strictly gated until `running`.
-  const isStarting = !isBranchView && server.status === "starting";
   const showContainerMetrics = isRunning || isStarting;
   const sortedMetrics =
-    !isBranchView && showContainerMetrics && metrics?.length
+    showContainerMetrics && metrics?.length
       ? [...metrics].sort((a, b) => {
           const ta = Date.parse(a.timestamp);
           const tb = Date.parse(b.timestamp);
@@ -292,7 +294,7 @@ export function ServerVitalsRail({
 
   const cpuTone = getCpuTone(currentMetric?.cpu_percent ?? null);
   const ramTone = getRamTone(ramPercent);
-  const hasLiveTps = !isBranchView && isRunning && currentMetric?.tps != null;
+  const hasLiveTps = isRunning && currentMetric?.tps != null;
   const conflictCount = runtime?.owner_conflicts?.length ?? 0;
 
   return (
@@ -416,17 +418,15 @@ export function ServerVitalsRail({
             <Icon name="activity" size={14} className="text-accent-primary" />
             <span>Live Performance</span>
           </h3>
-          {!isBranchView && (
             <OnlinePlayersCard
-              key={serverId}
+              key={`${serverId}:${branch}`}
               serverId={serverId}
               branch={branch}
               isRunning={isRunning}
-              livePlayersCount={currentMetric?.players ?? null}
+              livePlayersCount={isRunning ? currentMetric?.players ?? null : null}
               maxPlayers={server.max_players}
               canConsole={canConsole}
             />
-          )}
         </div>
 
         <div className="grid gap-4 lg:max-[1480px]:grid-cols-3 lg:max-[1480px]:divide-x lg:max-[1480px]:divide-border-subtle lg:max-[1480px]:[&>div:not(:first-child)]:pl-4">

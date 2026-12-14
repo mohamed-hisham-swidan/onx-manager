@@ -305,6 +305,7 @@ export function ServerExposurePage() {
     : aggregateStatus === "ACTIVE" ? "Active" : "Offline";
   const probeDisabledReason = !isEnabled ? "Enable a public route to test it." : isPendingStart
     ? "Tunnel will activate when the server starts — start the server before testing reachability."
+    : isServerStarting ? "Wait for Minecraft to finish starting before testing reachability."
     : isTunnelStarting
       ? "Tunnel is still starting — wait a moment and try again."
       : isServerOfflineKnown
@@ -312,7 +313,8 @@ export function ServerExposurePage() {
         : null;
   const publicJavaAddress = isEnabled ? javaRoute?.public_address : null;
   const testResult = reachabilityResult?.reachable === true ? "Reachable"
-    : reachabilityResult?.reachable === false ? "Unreachable" : "Not tested";
+    : reachabilityResult?.reachable === false ? "Unreachable"
+    : reachabilityResult?.probe_reason === "dns_pending" ? "Waiting for DNS" : "Not tested";
   const actionClass = "inline-flex items-center gap-1.5 rounded-lg border border-border-default px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50";
   return (
     <div className="@container mx-auto w-full max-w-6xl space-y-4">

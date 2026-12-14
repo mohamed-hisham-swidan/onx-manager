@@ -113,7 +113,7 @@ function renderWithBranch(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/servers/srv-wave2/settings?tab=lifecycle"]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch,
               setBranch,
               gitBacked: true,

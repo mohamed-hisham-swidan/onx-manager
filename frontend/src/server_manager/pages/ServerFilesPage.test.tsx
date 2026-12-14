@@ -94,6 +94,8 @@ function renderPage(
   branchCtx?: {
     branch: string;
     setBranch: (b: string) => void;
+    selectedDataTemplateId: string;
+    setSelectedDataTemplateId: (id: string) => void;
     gitBacked: boolean;
     serverMode?: "simple" | "advanced";
     isMainProtected?: boolean;
@@ -545,6 +547,7 @@ describe("ServerFilesPage", () => {
     const { unmount } = renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
       branch: "main",
       setBranch: vi.fn(),
+      selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
       gitBacked: true,
       isMainProtected: true,
     });
@@ -557,7 +560,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?view=live-state&file=%2Fwhitelist.json&branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     );
     const liveTextarea = await screen.findByRole("textbox");
     expect(liveTextarea).toHaveAttribute("readonly");
@@ -569,6 +572,7 @@ describe("ServerFilesPage", () => {
     renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
       branch: "main",
       setBranch: vi.fn(),
+      selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
       gitBacked: true,
       isMainProtected: false,
     });
@@ -853,7 +857,7 @@ describe("ServerFilesPage", () => {
     const { unmount } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=main"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, isMainProtected: true },
     );
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
     const dropzoneMain = screen.getByTestId("files-dropzone");
@@ -868,7 +872,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     );
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
     const dropzoneDev = screen.getByTestId("files-dropzone");
@@ -907,7 +911,7 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountSimple } = renderPage(
       "srv-1",
       ["/servers/srv-1/files"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: false, serverMode: "simple" },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
     expect(screen.queryByText("Managed Binary")).not.toBeInTheDocument();
@@ -921,7 +925,7 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountSimpleLogs } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?tab=logs"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: false, serverMode: "simple" },
+      { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("Read-only view of live runtime logs.")).toBeInTheDocument();
     expect(screen.queryByText(/Git/i)).not.toBeInTheDocument();
@@ -931,7 +935,7 @@ describe("ServerFilesPage", () => {
     const { unmount: unmountAdv } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
     expect(screen.getByText("Managed Binary")).toBeInTheDocument();
@@ -951,7 +955,7 @@ describe("ServerFilesPage", () => {
     renderPage(
       "srv-1",
       ["/servers/srv-1/files?tab=logs&branch=dev"],
-      { branch: "dev", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" },
+      { branch: "dev", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" },
     );
     expect(await screen.findByText("Read-only view of live runtime logs (not tracked in Git)")).toBeInTheDocument();
   });
@@ -1252,7 +1256,7 @@ describe("ServerFilesPage", () => {
         <MemoryRouter initialEntries={["/servers/srv-1/files?path=mods"]}>
           <BranchSwitchProbe />
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+            value={{ branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, serverMode: "advanced" }}
           >
             <Routes>
               <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />

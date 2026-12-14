@@ -107,11 +107,12 @@ export function useServerRuntime(serverId: string, branch?: string) {
   const api = useApi();
   const isWsConnected = useWSStore((s) => s.connected);
   const isServerChannelDegraded = useIsChannelDegraded("server:*");
+  const isBranch = Boolean(branch && branch !== "main");
   return useQuery({
     queryKey: [...queryKeys.servers.detail(serverId), "runtime", branch ?? "main"],
     queryFn: () => api.getServerRuntime(serverId, branch),
     enabled: !!serverId,
-    refetchInterval: isWsConnected && !isServerChannelDegraded ? 60_000 : 10000,
+    refetchInterval: isBranch ? 10_000 : isWsConnected && !isServerChannelDegraded ? 60_000 : 10000,
   });
 }
 

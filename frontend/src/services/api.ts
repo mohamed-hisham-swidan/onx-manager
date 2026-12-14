@@ -1218,9 +1218,9 @@ export function createApiClient(
       }),
 
     // Monitoring & Health
-    getMetrics: (serverId: string, limit?: number, requestKind: RequestKind = "poll") =>
+    getMetrics: (serverId: string, limit?: number, requestKind: RequestKind = "poll", branch?: string) =>
       request<MetricsSnapshot[]>("/api/v1/monitoring/metrics", {
-        params: { server_id: serverId, limit: limit?.toString() },
+        params: { server_id: serverId, limit: limit?.toString(), branch },
         requestKind,
       }),
     getServerHealthStatus: (serverId: string, requestKind: RequestKind = "poll") =>

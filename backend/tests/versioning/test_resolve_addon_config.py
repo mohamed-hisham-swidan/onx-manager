@@ -182,7 +182,7 @@ async def test_branch_worktree_match_wins_without_importing(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="POSIX-only branch worktree resolution tests")
-async def test_branch_imports_only_missing_class_b_files_from_live(
+async def test_branch_never_imports_class_b_files_from_main_live_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, header = await _setup_advanced_server(tmp_path, monkeypatch)
@@ -197,17 +197,97 @@ async def test_branch_imports_only_missing_class_b_files_from_live(
         )
         assert res.status_code == 200
         body = res.json()
+        assert body["status"] == "not_generated"
+        assert body["message"] == NOT_GENERATED_MESSAGE
+        assert body["path"] is None
+        assert body["imported_files"] == 0
+
+    assert not (dev_worktree / "plugins" / "Chunky").exists()
+    assert (root / "plugins" / "Chunky" / "config.yml").read_text() == "live-config: true\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only branch worktree resolution tests")
+async def test_branch_imports_class_b_files_from_branch_export_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.persistence.db import database
+    from app.modules.versioning.infrastructure.models import (
+        ServerBranchModel,
+        ServerCommitModel,
+        ServerRuntimeModel,
+    )
+
+    root, header = await _setup_advanced_server(tmp_path, monkeypatch)
+    dev_worktree = root / ".onx" / "worktrees" / "dev"
+    _seed_live_chunky_config(root)
+    export_root = root / ".onx" / "branch-exports" / "rt-export-1"
+    _write(export_root / "plugins" / "Chunky" / "config.yml", "export-config: true\n")
+    _write(export_root / "plugins" / "Chunky" / "nested" / "deep.yml", "export-deep: true\n")
+    _write(export_root / "plugins" / "Chunky" / "Chunky.jar", "export-jar")
+    assert database._session_factory is not None
+    async with database.session_factory() as session:
+        session.add(
+            ServerCommitModel(
+                id="commit-export-1",
+                server_id=SERVER_ID,
+                message="export seed",
+                manifest_json={},
+            )
+        )
+        await session.flush()
+        from sqlalchemy import select
+
+        branch_row = (
+            await session.execute(
+                select(ServerBranchModel).where(
+                    ServerBranchModel.server_id == SERVER_ID,
+                    ServerBranchModel.name == "dev",
+                )
+            )
+        ).scalars().first()
+        if branch_row is None:
+            session.add(
+                ServerBranchModel(
+                    id="br-export-1",
+                    server_id=SERVER_ID,
+                    name="dev",
+                    active_runtime_id="rt-export-1",
+                )
+            )
+        else:
+            branch_row.active_runtime_id = "rt-export-1"
+        session.add(
+            ServerRuntimeModel(
+                id="rt-export-1",
+                server_id=SERVER_ID,
+                commit_id="commit-export-1",
+                branch_name="dev",
+                status="stopped",
+                export_path=str(export_root),
+            )
+        )
+        await session.commit()
+
+    async with open_test_client() as client:
+        res = await client.post(
+            f"/api/v1/servers/{SERVER_ID}/files/resolve-addon-config",
+            json={"addon_kind": "plugin", "candidates": ["chunky"], "branch": "dev"},
+            headers=header,
+        )
+        assert res.status_code == 200
+        body = res.json()
         assert body["status"] == "imported"
         assert body["imported_files"] == 2
         assert body["path"] == "plugins/Chunky"
 
     assert (dev_worktree / "plugins" / "Chunky" / "config.yml").read_text() == (
-        "live-config: true\n"
+        "export-config: true\n"
     )
-    assert (dev_worktree / "plugins" / "Chunky" / "nested" / "deep.yml").exists()
+    assert (dev_worktree / "plugins" / "Chunky" / "nested" / "deep.yml").read_text() == (
+        "export-deep: true\n"
+    )
     assert not (dev_worktree / "plugins" / "Chunky" / "Chunky.jar").exists()
-    assert not (dev_worktree / "plugins" / "Chunky" / "data.db").exists()
-    assert not (dev_worktree / "plugins" / "Chunky" / "key.pem").exists()
 
 
 @pytest.mark.asyncio

@@ -484,7 +484,7 @@ describe("ServerModsPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
@@ -523,7 +523,7 @@ describe("ServerModsPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: false }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: false }}
           >
             <Routes>
               <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
@@ -750,7 +750,7 @@ describe("ServerModsPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-mc-100/mods"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "dev", setBranch: vi.fn(), gitBacked: true }}
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "dev", setBranch: vi.fn(), gitBacked: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />

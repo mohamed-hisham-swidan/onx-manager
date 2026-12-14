@@ -250,6 +250,8 @@ async def _java_endpoint(host: str, port: int | None) -> tuple[str, int]:
                 f"_minecraft._tcp.{host.rstrip('.')}.", "SRV", lifetime=2.0, search=False
             )
         except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            if host.rstrip(".").lower().endswith((".ply.gg", ".playit.gg", ".playit.plus")):
+                raise
             return host, 25565
         record = min(answer, key=lambda srv: srv.priority)
         target = str(record.target).rstrip(".")
@@ -346,6 +348,11 @@ def _classify_probe_prerequisite(result: dict) -> tuple[str, str, str, str] | No
             "Tunnel is still starting — wait a moment and try again.",
             "The public connection address has not been assigned yet.",
         )
+    if result.get("branch_runtime_status") == "starting":
+        return (
+            "tunnel_starting", "starting", "Server is starting.",
+            "Wait for Minecraft to finish starting before testing reachability.",
+        )
     if _probe_server_running(result) is False:
         return (
             "server_offline",
@@ -420,6 +427,14 @@ async def get_server_exposure(
                     probe_ip = await asyncio.wait_for(
                         asyncio.to_thread(_resolve_public_probe_ip, host), timeout=2
                     )
+                except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+                    observation.update(
+                        state="tunnel_starting", probe_reason="dns_pending",
+                        summary="Waiting for the PlayIt DNS record to propagate.",
+                        detail="Try again after the Minecraft service record is published.",
+                        target_address=handshake_host,
+                    )
+                    return ServerExposureResponse(**{**result, "reachability": observation})
                 except (TimeoutError, dns.exception.Timeout):
                     lookup_error = "DNS lookup timed out. No connection was made."
                 except dns.exception.DNSException:

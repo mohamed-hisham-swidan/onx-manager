@@ -215,7 +215,7 @@ describe("ServerActivityPage", () => {
     render(
       <MemoryRouter initialEntries={["/servers/srv-act-1/activity"]}>
         <ServerBranchContext.Provider
-          value={{
+          value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
             branch: "main",
             setBranch: vi.fn(),
             gitBacked: true,

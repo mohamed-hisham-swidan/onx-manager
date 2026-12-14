@@ -64,6 +64,49 @@ function renderRail(running = true, exposure: typeof route | null = null) {
   );
 }
 
+function renderBranchRail({
+  running = true,
+  starting = false,
+  branchUptimeSeconds = 125,
+  branchGamePort = 25600,
+}: {
+  running?: boolean;
+  starting?: boolean;
+  branchUptimeSeconds?: number;
+  branchGamePort?: number | null;
+} = {}) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <ServerVitalsRail
+        server={{ ...server, status: starting ? "starting" : "stopped" }}
+        serverId="srv-1"
+        branch="dev"
+        isBranchView
+        branchGamePort={branchGamePort}
+        isRunning={running}
+        isStarting={starting}
+        branchUptimeSeconds={branchUptimeSeconds}
+        runtime={{ uptime_seconds: 999, owner_conflicts: [] } as unknown as RuntimeDiagnosticsResponse}
+        metrics={[
+          {
+            timestamp: "2026-08-18T19:00:00Z",
+            cpu_percent: 12.5,
+            ram_used_mb: 1024,
+            tps: 19.8,
+            players: 3,
+          },
+        ]}
+        exposure={null}
+        canConsole
+        onOpenRuntimeInfo={vi.fn()}
+      />
+    </QueryClientProvider>,
+  );
+}
+
 describe("ServerVitalsRail", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -142,6 +185,39 @@ describe("ServerVitalsRail", () => {
     expect(screen.getByText("Server TPS")).toBeInTheDocument();
     expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8 TPS");
     expect(screen.queryByText(/tick rate/i)).not.toBeInTheDocument();
+  });
+
+  it("shows live branch uptime, TPS, players and branch port while running", () => {
+    renderBranchRail();
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("2m 5s");
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("3 / 20");
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8 TPS");
+    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("localhost:25600");
+    expect(screen.getByTestId("server-port-widget")).toHaveTextContent("25600");
+    expect(screen.getByTestId("server-port-widget")).not.toHaveTextContent("25565");
+  });
+
+  it("shows branch CPU and RAM while starting without live TPS, players or uptime", () => {
+    renderBranchRail({ running: false, starting: true });
+    expect(screen.getByText("12.5%")).toBeInTheDocument();
+    expect(screen.getByText("1.0 GB (50.0%)")).toBeInTheDocument();
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("— TPS");
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("—");
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("—");
+    expect(screen.getByTestId("server-health-badge")).toHaveTextContent("Starting");
+  });
+
+  it("shows no live branch metrics or port while stopped and unprovisioned", () => {
+    renderBranchRail({ running: false, branchGamePort: null });
+    expect(screen.getByTestId("server-port-widget")).toHaveTextContent("Unallocated");
+    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("—");
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("— TPS");
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("—");
+  });
+
+  it("falls back to runtime uptime when branch uptime_seconds is 0", () => {
+    renderBranchRail({ running: true, branchUptimeSeconds: 0 });
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("16m 39s");
   });
 
   it("ticks uptime each second without remounting the surrounding cards", async () => {

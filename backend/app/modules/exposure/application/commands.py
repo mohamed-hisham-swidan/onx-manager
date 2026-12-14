@@ -473,6 +473,30 @@ async def _execute_post_commit(actions, *, route=None, persist_failure=None) -> 
     )
 
 
+def _allocated_target_port(ctx: dict, target: ServerExposureTarget) -> int | None:
+    if target.service_type == ServiceType.JAVA:
+        return ctx["game_port"]
+    if not ctx["is_branch"]:
+        return target.local_port
+    ports = ctx.get("allocated_port_set") or {}
+    return ports.get("plugin_ports", {}).get(target.service_type.value)
+
+
+def _bind_branch_targets(exposure: ServerExposure, ctx: dict) -> None:
+    for target in exposure.targets:
+        port = _allocated_target_port(ctx, target)
+        if port is None:
+            raise UnregisteredPortError("Service has no allocated branch port")
+        exposure.validate_target_port(
+            local_port=port,
+            server_port=ctx["game_port"],
+            service_type=target.service_type,
+            registered_port=port if target.service_type != ServiceType.JAVA else None,
+        )
+        if target.local_port != port:
+            target.set_local_port(port)
+
+
 def _ensure_java_target(exposure: ServerExposure, server_port: int) -> None:
     if any(t.service_type == ServiceType.JAVA for t in exposure.targets):
         return
@@ -784,12 +808,7 @@ async def resolve_server_branch_exposure_context(
     if isinstance(port_set_dict, dict) and port_set_dict.get("game_port") is not None:
         game_port = int(port_set_dict["game_port"])
 
-    if rt_row is not None and rt_row.status in ("starting", "running"):
-        rt_status = "running"
-    elif rt_row is not None and rt_row.status == "stopped":
-        rt_status = "stopped"
-    else:
-        rt_status = "unprovisioned"
+    rt_status = rt_row.status if rt_row is not None else "unprovisioned"
 
     return {
         "branch_name": eff,
@@ -799,6 +818,7 @@ async def resolve_server_branch_exposure_context(
         "allocated_port_set": port_set_dict,
         "container_id": rt_row.container_id if rt_row is not None else None,
         "runtime_id": rt_row.id if rt_row is not None else None,
+        "allow_public_test_join": bool(getattr(rt_row, "allow_public_test_join", False)),
     }
 
 
@@ -917,9 +937,9 @@ async def _detach_panel_provider(uow: UnitOfWork, panel: PanelExposure) -> bool:
 
 
 async def _disable_server_route(
-    server_id: str, branch_name: str, *, event_bus: EventBus | None
+    server_id: str, branch_name: str, *, event_bus: EventBus | None, defer: bool = False
 ) -> ServerExposure | None:
-    """Persist desired Off before touching the provider, retaining the retry identity."""
+    """Retain provider retry identity until removal is confirmed."""
     async with UnitOfWork(event_bus) as uow:
         repo = SQLServerExposureRepository(uow.session)
         exposure = await repo.get(server_id, branch_name=branch_name)
@@ -938,7 +958,9 @@ async def _disable_server_route(
                 for target in targets:
                     target.set_error(TEARDOWN_PENDING, "Managed tunnel stop is not confirmed.")
         else:
-            exposure.disable()
+            _invalidate_route(exposure)
+            if not defer:
+                exposure.disable()
             targets = exposure.targets
             for target in targets:
                 target.set_error(TEARDOWN_PENDING, "Managed route removal is not yet confirmed.")
@@ -971,6 +993,8 @@ async def _disable_server_route(
             target.mark_disabled()
             if exposure.method == ExposureMethod.CLOUDFLARE_TCP and address:
                 target.set_public_address(address)
+            if defer and exposure.desired_state == DesiredState.ENABLED:
+                target.mark_pending_start(_pending_start_message(branch_name))
         else:
             logger.warning(
                 "Exposure teardown pending for %s:%s target %s", server_id, branch_name, target.id
@@ -1045,7 +1069,10 @@ async def teardown_branch_exposure(server_id: str, branch_name: str) -> None:
     branch = (branch_name or "main").strip() or "main"
     if branch != "main":
         async with _server_route_lock(server_id):
-            _require_routes_detached(await _disable_server_route(server_id, branch, event_bus=None))
+            route = await _disable_server_route(
+                server_id, branch, event_bus=None, defer=True
+            )
+            _require_routes_detached(route)
 
 
 async def _sync_server_playit_targets(
@@ -1363,7 +1390,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             previous.method != method
             or any(
                 t.error_code == TEARDOWN_PENDING
-                or (t.service_type == ServiceType.JAVA and t.local_port != ctx_info["game_port"])
+                or t.local_port != _allocated_target_port(ctx_info, t)
                 for t in previous.targets
             )
             or (
@@ -1382,7 +1409,8 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
         ):
             _require_routes_detached(
                 await _disable_server_route(
-                    command.server_id, ctx_info["branch_name"], event_bus=self._event_bus
+                    command.server_id, ctx_info["branch_name"], event_bus=self._event_bus,
+                    defer=ctx_info["is_branch"] and previous.method == method,
                 )
             )
 
@@ -1452,6 +1480,11 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                                     command.server_id, t.service_type.value
                                 )
                                 reg_port = reg_model.port if reg_model else None
+                                if ctx_info["is_branch"]:
+                                    allocated = ctx_info.get("allocated_port_set") or {}
+                                    reg_port = allocated.get("plugin_ports", {}).get(
+                                        t.service_type.value
+                                    )
                             exposure.validate_target_port(
                                 local_port=t.local_port,
                                 server_port=target_game_port,
@@ -1493,21 +1526,13 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                     )
                 assert target_game_port is not None
 
-                # Update branch target ports if branch runtime port changed cleanly
-                if ctx_info["is_branch"]:
-                    stale_targets = [
-                        t
-                        for t in exposure.targets
-                        if t.service_type == ServiceType.JAVA and t.local_port != target_game_port
-                    ]
-                    for st in stale_targets:
-                        exposure.remove_target(st.id or "")
-
                 _ensure_java_target(exposure, target_game_port)
+                if ctx_info["is_branch"]:
+                    _bind_branch_targets(exposure, ctx_info)
                 if not exposure.targets:
                     raise NoTargetsError()
                 ports_repo = SQLServerRegisteredPortRepository(uow.session)
-                for target in exposure.targets:
+                for target in exposure.targets if not ctx_info["is_branch"] else ():
                     reg_port = None
                     if target.service_type != ServiceType.JAVA:
                         reg_model = await ports_repo.get_by_service_type(
@@ -1913,6 +1938,8 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                 return CommandResult(success=True, data=payload_e)
             exposure.set_desired_state(DesiredState.ENABLED)
             _ensure_java_target(exposure, game_port)
+            if ctx["is_branch"]:
+                _bind_branch_targets(exposure, ctx)
 
             agent = await agent_repo.get()
 
@@ -1984,6 +2011,7 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                 handler = SetServerExposureHandler(self._event_bus)
                 set_cmd = SetServerExposureCommand(
                     server_id=command.server_id,
+                    branch_name=ctx["branch_name"],
                     method=ExposureMethod.CLOUDFLARE_TCP.value,
                     desired_state="ENABLED",
                     cloudflare_token=command.cloudflare_token,
@@ -2014,7 +2042,7 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
             persist_failure=_make_server_post_commit_failure_handler(exposure),
         )
 
-        payload = _exposure_payload(exposure)
+        payload = _exposure_payload(exposure, branch_context=ctx)
         payload["target"] = payload["targets"][-1] if payload["targets"] else None
         return CommandResult(success=True, data=payload)
 
@@ -2039,7 +2067,15 @@ class DisableServerExposureHandler(CommandHandler[DisableServerExposureCommand])
         )
         if exposure is None:
             raise NotFoundError(f"Exposure not found for server {command.server_id}")
-        return CommandResult(success=True, data=_exposure_payload(exposure))
+        ctx = None
+        if command.branch_name != "main":
+            async with UnitOfWork() as uow:
+                server = await SQLServerRepository(uow.session).get(ServerId(command.server_id))
+                if server:
+                    ctx = await resolve_server_branch_exposure_context(
+                        uow.session, server, command.branch_name
+                    )
+        return CommandResult(success=True, data=_exposure_payload(exposure, branch_context=ctx))
 
 
 class RemoveServerExposureCommand(Command):
@@ -2098,6 +2134,10 @@ class CreateExposureTargetHandler(CommandHandler[CreateExposureTargetCommand]):
             server = await server_repo.get(ServerId(command.server_id))
             if server is None:
                 raise NotFoundError(f"Server {command.server_id} not found")
+            ctx = await resolve_server_branch_exposure_context(
+                uow.session, server, command.branch_name
+            )
+            game_port = ctx["game_port"]
 
             exposure = await repo.get(command.server_id, branch_name=command.branch_name)
             if exposure is None:
@@ -2118,7 +2158,12 @@ class CreateExposureTargetHandler(CommandHandler[CreateExposureTargetCommand]):
                         value=command.protocol,
                         reason="Java target requires TCP protocol",
                     )
-                port = server.properties.port.value
+                if game_port is None:
+                    raise ValidationError(
+                        "Start the branch container before creating a Java exposure target",
+                        field="local_port",
+                    )
+                port = game_port
                 if command.local_port is not None and command.local_port != port:
                     raise InvalidValueError(
                         field="local_port",
@@ -2134,7 +2179,12 @@ class CreateExposureTargetHandler(CommandHandler[CreateExposureTargetCommand]):
                         f"for server {command.server_id}"
                     )
                 registered_port = registered.port
-                port = command.local_port if command.local_port is not None else registered.port
+                if ctx["is_branch"]:
+                    allocated = ctx.get("allocated_port_set") or {}
+                    registered_port = allocated.get("plugin_ports", {}).get(st.value)
+                    if registered_port is None:
+                        raise UnregisteredPortError("Service has no allocated branch port")
+                port = command.local_port if command.local_port is not None else registered_port
                 proto = (
                     _coerce_protocol(command.protocol)
                     if command.protocol
@@ -2147,7 +2197,7 @@ class CreateExposureTargetHandler(CommandHandler[CreateExposureTargetCommand]):
 
             target = exposure.create_target(
                 local_port=port,
-                server_port=server.properties.port.value,
+                server_port=game_port,
                 target_id=str(uuid.uuid4().hex),
                 service_type=st,
                 protocol=proto,
@@ -4479,6 +4529,25 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
             exposures = await repo.list()
             for exposure in exposures:
+                is_branch_enabled = exposure.branch_name != "main" and (
+                    exposure.desired_state == DesiredState.ENABLED
+                )
+                if is_branch_enabled:
+                    server_repo = SQLServerRepository(uow.session)
+                    server = await server_repo.get(ServerId(exposure.server_id))
+                    if not server:
+                        continue
+                    try:
+                        ctx = await resolve_server_branch_exposure_context(
+                            uow.session, server, exposure.branch_name
+                        )
+                    except NotFoundError:
+                        continue
+                    if not _is_runtime_up(ctx) or any(
+                        t.local_port != _allocated_target_port(ctx, t)
+                        for t in exposure.targets
+                    ):
+                        continue
                 if (
                     exposure.desired_state == DesiredState.ENABLED
                     and exposure.method == ExposureMethod.PORT_FORWARD
@@ -4794,9 +4863,18 @@ async def _activate_pending_locked(server_id, branch_name, event_bus):
         )
         if exposure is None or exposure.desired_state != DesiredState.ENABLED:
             return False
-        if not _is_pending_start(exposure):
-            return False
         method = exposure.method
+        drift = False
+        if eff_branch != "main":
+            server = await SQLServerRepository(uow.session).get(ServerId(server_id))
+            if not server:
+                return False
+            ctx = await resolve_server_branch_exposure_context(uow.session, server, eff_branch)
+            if not _is_runtime_up(ctx) or not ctx["game_port"]:
+                return False
+            drift = any(t.local_port != _allocated_target_port(ctx, t) for t in exposure.targets)
+        if not drift and not _is_pending_start(exposure):
+            return False
         cf_mode = exposure.cloudflare_mode
         cf_token = ""
         if exposure.cloudflare_token_ciphertext:
@@ -4835,6 +4913,24 @@ async def _activate_pending_locked(server_id, branch_name, event_bus):
             acknowledged_warning=True,
             actor_id="container-start",
         )
+    if drift and method == ExposureMethod.CLOUDFLARE_TCP and exposure.cloudflare_tunnel_id:
+        # A connector credential cannot change remotely managed ingress.
+        route = await _disable_server_route(server_id, eff_branch, event_bus=event_bus, defer=True)
+        _require_routes_detached(route)
+        if route is None:
+            return False
+        route.clear_cloudflare_credentials()
+        for target in route.targets:
+            if target.service_type == ServiceType.JAVA:
+                target.set_local_port(ctx["game_port"])
+            target.mark_error(
+                "INGRESS_CHANGED", "Branch port changed. Reconfigure Cloudflare ingress."
+            )
+        _fold_aggregate(route)
+        async with UnitOfWork(event_bus) as uow:
+            await SQLServerExposureRepository(uow.session).save(route)
+            await uow.commit()
+        return False
     try:
         result = await SetServerExposureHandler(event_bus or EventBus())._handle_locked(cmd)
         if not result.success:
@@ -4983,7 +5079,12 @@ def _target_payload(
         "protocol": target.protocol.value,
         "service_type": target.service_type.value,
         "local_port": target.local_port,
-        "public_address": target.public_address,
+        "public_address": (
+            None
+            if target.error_code == TEARDOWN_PENDING
+            or (target.error_code == PENDING_START_CODE and method != ExposureMethod.PORT_FORWARD)
+            else target.public_address
+        ),
         "dashboard_url": dashboard_url,
         "setup_instructions": setup_instructions,
         "status": target.status.value,

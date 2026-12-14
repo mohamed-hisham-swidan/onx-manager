@@ -651,7 +651,7 @@ class RuntimeAdmissionScheduler:
                                 rt_tbl.c.id == rt_id,
                                 rt_tbl.c.server_id == server_id,
                                 rt_tbl.c.branch_name == branch_name,
-                                rt_tbl.c.status == "stopped",
+                                rt_tbl.c.status.in_(("stopped", "crashed")),
                             )
                             .values(**values, stopped_at=None)
                         )

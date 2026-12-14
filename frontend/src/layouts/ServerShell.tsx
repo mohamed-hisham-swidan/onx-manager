@@ -56,7 +56,7 @@ import { ConflictResolutionModal } from "@/server_manager/components/versioning/
 import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
-import { useWSStore } from "@/stores/wsStore";
+import { useBranchRuntimeQuery } from "@/server_manager/hooks/useVersioning";
 
 function useSafeServersList() {
   const queryClient = useContext(QueryClientContext);
@@ -326,17 +326,14 @@ export function ServerShell() {
   const isNonMainBranch = gitBacked && selectedBranch !== "main";
 
   const queryClient = useQueryClient();
-  const isWsConnected = useWSStore((s) => s.connected);
-  const branchRuntimeQuery = useQuery({
-    queryKey: queryKeys.versioning.branchRuntime(serverId ?? "", selectedBranch),
-    queryFn: () =>
-      typeof api.getBranchRuntime === "function"
-        ? api.getBranchRuntime(serverId!, selectedBranch)
-        : Promise.resolve(null),
-    enabled: !!serverId && isNonMainBranch,
-    refetchInterval: isWsConnected ? 60_000 : 5000,
-  });
-  const branchRuntime = branchRuntimeQuery.data ?? null;
+  const { data: branchRuntime } = useBranchRuntimeQuery(serverId ?? "", selectedBranch, isNonMainBranch);
+  const templateScope = JSON.stringify([serverId, selectedBranch]);
+  const [selectionScope, setSelectionScope] = useState(templateScope);
+  const [selectedDataTemplateId, setSelectedDataTemplateId] = useState("");
+  if (selectionScope !== templateScope) {
+    setSelectionScope(templateScope);
+    setSelectedDataTemplateId("");
+  }
 
   const mainBranchRecord = branches.find((b) => b.name === "main") ?? null;
   const mainIsProtected = mainBranchRecord?.is_protected === true;
@@ -449,16 +446,20 @@ export function ServerShell() {
   // Single shared poller keeps hydrated active lifecycle ops fresh even when the details modal is closed.
   useOperationPoller(activeLifecycleOp?.id, Boolean(activeLifecycleOp));
 
+  const invalidateBranchLifecycle = (_: unknown, _error: unknown, target: { id: string; branch: string }) => {
+    const { id, branch } = target;
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(id, branch) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(id) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(id, branch) });
+    queryClient.invalidateQueries({ queryKey: [...queryKeys.servers.detail(id), "runtime", branch] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.console.history(id, branch) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.monitoring.metrics(id, branch) });
+  };
+  const branchTarget = { id: serverId!, branch: selectedBranch };
   const branchStartMutation = useMutation({
-    mutationFn: () => api.startBranchRun(serverId!, selectedBranch),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    mutationFn: ({ id, branch, template }: typeof branchTarget & { template?: string }) =>
+      template ? api.startBranchRun(id, branch, { data_template_id: template }) : api.startBranchRun(id, branch),
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -469,15 +470,8 @@ export function ServerShell() {
   });
 
   const branchStopMutation = useMutation({
-    mutationFn: () => api.stopBranchRun(serverId!, selectedBranch),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    mutationFn: ({ id, branch }: typeof branchTarget) => api.stopBranchRun(id, branch),
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -488,18 +482,11 @@ export function ServerShell() {
   });
 
   const branchRestartMutation = useMutation({
-    mutationFn: async () => {
-      await api.stopBranchRun(serverId!, selectedBranch);
-      return api.startBranchRun(serverId!, selectedBranch);
+    mutationFn: async ({ id, branch }: typeof branchTarget) => {
+      await api.stopBranchRun(id, branch);
+      return api.startBranchRun(id, branch);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branchRuntime(serverId!, selectedBranch),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-    },
+    onSettled: invalidateBranchLifecycle,
     onError: (err) => {
       toast(
         "error",
@@ -540,11 +527,13 @@ export function ServerShell() {
     () => ({
       branch: selectedBranch,
       setBranch: selectBranch,
+      selectedDataTemplateId,
+      setSelectedDataTemplateId,
       gitBacked,
       serverMode,
       isMainProtected: mainIsProtected,
     }),
-    [selectedBranch, selectBranch, gitBacked, serverMode, mainIsProtected],
+    [selectedBranch, selectedDataTemplateId, selectBranch, gitBacked, serverMode, mainIsProtected],
   );
 
   const startMutation = useStartServer();
@@ -606,21 +595,27 @@ export function ServerShell() {
 
   // Canonical playable join address (filters Docker 172.16-31.x.x & 0.0.0.0; honors public_address)
   const branchGamePort = branchRuntime?.port_set?.game_port;
-  const resolvedHeaderAccess = server
-    ? resolveAccessAddress(server, exposure ?? null)
-    : { address: null, kind: null };
-  const fallbackHeaderJoin = server ? resolveJoinAddress(server) : { address: "", isPublic: false };
-  const serverAddress = server
-    ? isNonMainBranch
-      ? exposure?.targets?.[0]?.public_address ||
-        (branchGamePort ? `localhost:${branchGamePort}` : "")
-      : resolvedHeaderAccess.address ?? fallbackHeaderJoin.address
-    : "";
-  const isHeaderAddressPublic = isNonMainBranch
-    ? Boolean(exposure?.targets?.[0]?.public_address)
-    : resolvedHeaderAccess.kind === "playit" ||
-      resolvedHeaderAccess.kind === "cloudflare" ||
-      fallbackHeaderJoin.isPublic;
+  const branchOnline = branchRuntime?.container_provisioned &&
+    ["running", "starting"].includes(branchRuntime.runtime_status);
+  const publicAddress = exposure?.desired_state === "ENABLED" &&
+    exposure.aggregate_status === "ACTIVE" && (!isNonMainBranch || branchOnline)
+    ? exposure.targets.find((target) => target.service_type === "java" && target.status === "ACTIVE")?.public_address
+    : null;
+  const mainFallbackServer = server
+    ? (exposure !== undefined ? { ...server, public_address: null } : server)
+    : null;
+  const resolvedMainAccess = mainFallbackServer ? resolveAccessAddress(mainFallbackServer) : null;
+  const fallbackMainJoin = mainFallbackServer ? resolveJoinAddress(mainFallbackServer) : null;
+  const serverAddress = publicAddress || (isNonMainBranch
+    ? (branchOnline && branchGamePort ? `localhost:${branchGamePort}` : "")
+    : resolvedMainAccess?.address ?? fallbackMainJoin?.address ?? "");
+  const isHeaderAddressPublic = Boolean(
+    publicAddress ||
+      (!isNonMainBranch &&
+        (resolvedMainAccess?.kind === "playit" ||
+          resolvedMainAccess?.kind === "cloudflare" ||
+          fallbackMainJoin?.isPublic)),
+  );
 
   const handleCopyAddress = () => {
     if (!serverAddress) return;
@@ -802,8 +797,12 @@ export function ServerShell() {
 
   function runPower(kind: "start" | "restart", lastCommit = false) {
     if (isNonMainBranch) {
-      if (kind === "start") branchStartMutation.mutate();
-      else branchRestartMutation.mutate();
+      if (kind === "start") {
+        branchStartMutation.mutate({
+          ...branchTarget,
+          template: branchRuntime?.container_provisioned ? undefined : selectedDataTemplateId,
+        });
+      } else branchRestartMutation.mutate(branchTarget);
     } else if (kind === "start") doStartMain(lastCommit);
     else doRestartMain(lastCommit);
   }
@@ -1181,7 +1180,7 @@ export function ServerShell() {
                           }
                           onConfirm={() => {
                             if (isNonMainBranch) {
-                              branchStopMutation.mutate();
+                              branchStopMutation.mutate(branchTarget);
                             } else {
                               stopMutation.mutate(serverId!);
                             }

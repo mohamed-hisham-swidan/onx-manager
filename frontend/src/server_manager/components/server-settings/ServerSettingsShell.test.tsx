@@ -153,7 +153,7 @@ const baseServer: ServerDetailResponse = {
 
 function renderPage(options?: {
   server?: ServerDetailResponse;
-  branchCtx?: { branch: string; setBranch: (b: string) => void; gitBacked: boolean; isMainProtected?: boolean } | null;
+  branchCtx?: { branch: string; setBranch: (b: string) => void; selectedDataTemplateId: string; setSelectedDataTemplateId: (id: string) => void; gitBacked: boolean; isMainProtected?: boolean } | null;
 }) {
   const srv = options?.server ?? baseServer;
   mockUseServerDetail.mockReturnValue({
@@ -561,7 +561,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
 
     renderPage({
       server: { ...baseServer, mode: "advanced" },
-      branchCtx: { branch: "feat-x", setBranch: vi.fn(), gitBacked: true },
+      branchCtx: { branch: "feat-x", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true },
     });
 
     expect(await screen.findByTestId("worktree-locked-banner")).toBeInTheDocument();
@@ -575,7 +575,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
   it("uses concise 'Queue for Restart' label on Advanced main branch", () => {
     renderPage({
       server: { ...baseServer, mode: "advanced" },
-      branchCtx: { branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true },
+      branchCtx: { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: true, isMainProtected: true },
     });
 
     fireEvent.change(screen.getByLabelText("MOTD"), { target: { value: "Changed MOTD" } });

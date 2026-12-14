@@ -285,6 +285,8 @@ class ServerExposureTarget(AggregateRoot):
     def mark_starting(self) -> None:
         if self._status != ExposureStatus.STARTING:
             self._transition_to(ExposureStatus.STARTING)
+        if self._error_code == "PENDING_START":
+            self.set_error(None)
 
     def mark_active(self, public_address: str | None = None) -> None:
         effective = public_address

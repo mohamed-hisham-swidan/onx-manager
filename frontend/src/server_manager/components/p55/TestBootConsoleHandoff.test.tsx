@@ -220,7 +220,7 @@ describe("SafeUpgradeWizardModal — Test Boot auto-navigation without auto-open
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/servers/srv-hg/settings?tab=lifecycle&branch=upgrade-1.21.4"]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: "upgrade-1.21.4",
               setBranch,
               gitBacked: true,
@@ -299,7 +299,7 @@ describe("SafeUpgradeWizardModal — Test Boot auto-navigation without auto-open
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/servers/srv-hg/settings?tab=lifecycle&branch=test"]}>
           <ServerBranchContext.Provider
-            value={{
+            value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
               branch: "test",
               setBranch,
               gitBacked: true,

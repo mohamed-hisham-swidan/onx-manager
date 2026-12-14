@@ -1381,6 +1381,14 @@ class TestResumeAdmission:
         svc = await self._resume_service(tmp_path, sid, _docker)
         runtime = await _fetch(ServerRuntimeModel, "runtime-stopped-ok")
         assert runtime is not None
+        old_started_at = datetime(2020, 1, 1, tzinfo=UTC)
+        runtime.started_at = old_started_at
+        assert database._session_factory is not None
+        async with database.session_factory() as session:
+            row = await session.get(ServerRuntimeModel, "runtime-stopped-ok")
+            assert row is not None
+            row.started_at = old_started_at
+            await session.commit()
         export_root = tmp_path / "export-ok"
         export_root.mkdir()
         request = BranchStartRequest(
@@ -1408,8 +1416,168 @@ class TestResumeAdmission:
         svc.branch_service.lock_worktree.assert_called_once()
         after = await _fetch(ServerRuntimeModel, "runtime-stopped-ok")
         assert after is not None and after.status == "starting" and after.stopped_at is None
+        assert after.started_at is not None
+        assert after.started_at.replace(tzinfo=UTC) > old_started_at
         branch = await _fetch(ServerBranchModel, "branch-feat")
         assert branch is not None and branch.runtime_status == "starting"
+
+    async def test_resume_with_new_commit_refreshes_configs_and_preserves_world(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            BranchStartRequest,
+        )
+
+        sid = "srv-resume-commit-change"
+        await _seed_admission_server(sid, tmp_path / sid, cap=1)
+        port_set = HostPortSet(game_port=25610, rcon_port=25611)
+        await _seed_runtime_row(
+            sid,
+            runtime_id="runtime-stopped-commit",
+            branch_name="feat",
+            status="stopped",
+            port_set=port_set,
+            container_id="cid-old",
+        )
+        docker_calls: list[list[str]] = []
+
+        async def _docker(args: list[str]) -> tuple[int, str]:
+            docker_calls.append(list(args))
+            if args and args[0] == "inspect":
+                return (1, "no such container")
+            if args and args[0] == "start":
+                return (0, "")
+            return (0, "cid-old")
+
+        svc = await self._resume_service(tmp_path, sid, _docker)
+        refresh = MagicMock()
+        svc.clean_export_service = MagicMock(refresh_branch=refresh)
+        runtime = await _fetch(ServerRuntimeModel, "runtime-stopped-commit")
+        assert runtime is not None
+        old_started_at = datetime(2020, 1, 1, tzinfo=UTC)
+        runtime.started_at = old_started_at
+        assert database._session_factory is not None
+        async with database.session_factory() as session:
+            row = await session.get(ServerRuntimeModel, "runtime-stopped-commit")
+            assert row is not None
+            row.started_at = old_started_at
+            await session.commit()
+        export_root = tmp_path / "export-commit-change"
+        export_root.mkdir()
+        world_marker = export_root / "world" / "level.dat"
+        world_marker.parent.mkdir()
+        world_marker.write_bytes(b"world-bytes")
+        request = BranchStartRequest(
+            server_id=sid,
+            server_root=tmp_path / sid,
+            branch_name="feat",
+            server_type="paper",
+            minecraft_version="1.20.4",
+            port_set=port_set,
+            check_os_ports=False,
+            max_concurrent_branch_runs=1,
+        )
+        lockfile = SimpleNamespace(loader=SimpleNamespace(id="paper"), mc="1.20.4", files=())
+        with _big_headroom():
+            result = await svc._resume_stopped_runtime(
+                request=request,
+                runtime=runtime,
+                commit_sha="commit-new-2",
+                export_root=export_root,
+                lockfile=lockfile,
+                secrets={},
+            )
+
+        assert result.runtime_id == "runtime-stopped-commit"
+        refresh.assert_called_once()
+        refresh_request, previous_commit = refresh.call_args.args
+        assert refresh_request.commit_sha == "commit-new-2"
+        assert refresh_request.destination == export_root
+        assert previous_commit == "commit-admission-1"
+        assert world_marker.read_bytes() == b"world-bytes"
+        assert any(call and call[0] == "start" for call in docker_calls)
+        after = await _fetch(ServerRuntimeModel, "runtime-stopped-commit")
+        assert after is not None and after.status == "starting"
+        assert after.commit_id == "commit-new-2"
+        assert after.started_at is not None
+        assert after.started_at.replace(tzinfo=UTC) > old_started_at
+
+    async def test_resume_crashed_runtime_preserves_world_and_updates_started_at(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            BranchStartRequest,
+        )
+
+        sid = "srv-resume-crashed-ok"
+        await _seed_admission_server(sid, tmp_path / sid, cap=1)
+        port_set = HostPortSet(game_port=25620, rcon_port=25621)
+        export_root = tmp_path / "export-crashed"
+        export_root.mkdir()
+        world_marker = export_root / "world" / "level.dat"
+        world_marker.parent.mkdir()
+        world_marker.write_bytes(b"crashed-world-bytes")
+        await _seed_runtime_row(
+            sid,
+            runtime_id="runtime-crashed-ok",
+            branch_name="feat",
+            status="crashed",
+            port_set=port_set,
+            container_id="cid-crashed",
+        )
+        old_started_at = datetime(2020, 1, 1, tzinfo=UTC)
+        assert database._session_factory is not None
+        async with database.session_factory() as session:
+            row = await session.get(ServerRuntimeModel, "runtime-crashed-ok")
+            assert row is not None
+            row.started_at = old_started_at
+            row.export_path = str(export_root)
+            await session.commit()
+
+        docker_calls: list[list[str]] = []
+
+        async def _docker(args: list[str]) -> tuple[int, str]:
+            docker_calls.append(list(args))
+            if args and args[0] == "inspect":
+                return (1, "no such container")
+            if args and args[0] == "start":
+                return (0, "")
+            return (0, "cid-crashed")
+
+        svc = await self._resume_service(tmp_path, sid, _docker)
+        refresh = MagicMock()
+        svc.clean_export_service = MagicMock(
+            refresh_branch=refresh, assert_no_unresolved_secrets=MagicMock()
+        )
+        svc.branch_service.get_branch.return_value = SimpleNamespace(
+            name="feat", sha="commit-crashed-fix", worktree_path=tmp_path / sid
+        )
+        request = BranchStartRequest(
+            server_id=sid,
+            server_root=tmp_path / sid,
+            branch_name="feat",
+            server_type="paper",
+            minecraft_version="1.20.4",
+            port_set=port_set,
+            check_os_ports=False,
+            max_concurrent_branch_runs=1,
+            allow_public_test_join=True,
+            lockfile=SimpleNamespace(loader=SimpleNamespace(id="paper"), mc="1.20.4", files=()),
+            secrets={},
+        )
+        with _big_headroom():
+            result = await svc.start_branch_runtime(request)
+
+        assert result.runtime_id == "runtime-crashed-ok"
+        assert result.allow_public_test_join is True
+        refresh.assert_called_once()
+        assert world_marker.read_bytes() == b"crashed-world-bytes"
+        assert any(call and call[0] == "start" for call in docker_calls)
+        after = await _fetch(ServerRuntimeModel, "runtime-crashed-ok")
+        assert after is not None and after.status == "starting" and after.stopped_at is None
+        assert after.commit_id == "commit-crashed-fix"
+        assert after.started_at is not None
+        assert after.started_at.replace(tzinfo=UTC) > old_started_at
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ServerRuntimeInfoPanel } from "./ServerRuntimeInfoPanel";
-import type { ServerDetailResponse } from "@/server_manager/types";
+import type { RuntimeDiagnosticsResponse, ServerDetailResponse } from "@/server_manager/types";
 
 const ROOT_PATH = "/srv/onx/servers/production-smp";
 
@@ -81,5 +81,56 @@ describe("ServerRuntimeInfoPanel root path privacy", () => {
     renderPanel();
     expect(screen.getByText(ROOT_PATH)).toBeInTheDocument();
     expect(screen.queryByText("Hidden")).not.toBeInTheDocument();
+  });
+});
+
+describe("ServerRuntimeInfoPanel branch view", () => {
+  const branchServer = {
+    ...server,
+    deployment_pid: 4242,
+    deployment_host: "172.17.0.1",
+    uptime_seconds: 9999,
+  } as unknown as ServerDetailResponse;
+
+  it("never falls back to main pid, port, uptime, host or root path", () => {
+    render(
+      <ServerRuntimeInfoPanel server={branchServer} isRunning isBranchView />,
+    );
+
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel.textContent).not.toContain("4242");
+    expect(panel.textContent).not.toContain("25565");
+    expect(panel.textContent).not.toContain("172.17.0.1");
+    expect(panel.textContent).not.toContain("2h 46m");
+    expect(panel.textContent).toContain("Game —");
+    expect(screen.queryByText(ROOT_PATH)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hide path" })).not.toBeInTheDocument();
+  });
+
+  it("shows branch runtime pid, ports and uptime when provided", () => {
+    const runtime = {
+      pid: 777,
+      port: 25600,
+      rcon_port: 25601,
+      uptime_seconds: 125,
+      container_id: null,
+      container_name: null,
+      runtime_handle: null,
+      internal_ip: "172.20.0.5",
+      java_version: "21",
+      restart_count: 0,
+      owner_conflicts: [],
+    } as unknown as RuntimeDiagnosticsResponse;
+    render(
+      <ServerRuntimeInfoPanel server={branchServer} runtime={runtime} isRunning isBranchView />,
+    );
+
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel.textContent).toContain("777");
+    expect(panel.textContent).toContain("Game 25600 · RCON 25601");
+    expect(panel.textContent).toContain("2m 5s");
+    expect(panel.textContent).toContain("172.20.0.5");
+    expect(panel.textContent).not.toContain("4242");
+    expect(screen.queryByText(ROOT_PATH)).not.toBeInTheDocument();
   });
 });

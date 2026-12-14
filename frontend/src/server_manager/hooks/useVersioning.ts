@@ -33,6 +33,7 @@ export async function invalidateVersioningScope(
   ];
   if (branchName) {
     tasks.push(
+      qc.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branchName) }),
       qc.invalidateQueries({
         queryKey: queryKeys.versioning.branchRuntime(serverId, branchName),
       }),
@@ -157,6 +158,8 @@ export function useBranchRuntimeQuery(
         ? api.getBranchRuntime(serverId, branchName)
         : Promise.resolve(null),
     enabled: Boolean(serverId && branchName && branchName !== "main") && enabled,
+    refetchInterval: ({ state }) =>
+      ["starting", "running"].includes(state.data?.runtime_status ?? "") ? 2500 : 10_000,
   });
 }
 

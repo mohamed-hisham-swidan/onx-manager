@@ -1103,6 +1103,66 @@ class TestIsolateServerRoutes:
         assert await routes_detached(SERVER_ID) is True
 
 
+class TestBranchTeardownDefer:
+    @pytest.mark.asyncio
+    async def test_branch_teardown_defers_and_preserves_desired_enabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await _seed_server_row(tmp_path, SERVER_ID)
+        for branch, tunnel in [("main", "tun-main"), ("dev", "tun-dev")]:
+            exposure_id = f"exp-{SERVER_ID}-{branch}"
+            async with UnitOfWork() as uow:
+                await SQLServerExposureRepository(uow.session).save(
+                    ServerExposure(
+                        server_id=SERVER_ID,
+                        method=ExposureMethod.PLAYIT,
+                        id=exposure_id,
+                        branch_name=branch,
+                        desired_state=DesiredState.ENABLED,
+                        targets=[
+                            ServerExposureTarget(
+                                id=f"tgt-{SERVER_ID}-{branch}",
+                                exposure_id=exposure_id,
+                                local_port=25565,
+                                protocol=TargetProtocol.TCP,
+                                service_type=ServiceType.JAVA,
+                                status=ExposureStatus.ACTIVE,
+                                public_address="mc.example.com:25565",
+                                playit_tunnel_id=tunnel,
+                            )
+                        ],
+                    )
+                )
+                await uow.commit()
+
+        deleted: list[Any] = []
+
+        async def _fake_delete(_agent: Any, **kwargs: Any) -> bool:
+            deleted.append(kwargs.get("tunnel_id"))
+            return True
+
+        monkeypatch.setattr(exposure_commands, "_delete_owned_playit_route", _fake_delete)
+
+        await exposure_commands.teardown_branch_exposure(SERVER_ID, "main")
+        assert deleted == []
+
+        await exposure_commands.teardown_branch_exposure(SERVER_ID, "dev")
+
+        assert deleted == ["tun-dev"]
+        dev = await _get_exposure(SERVER_ID, "dev")
+        assert dev.desired_state == DesiredState.ENABLED
+        assert dev.targets[0].status == ExposureStatus.PENDING_START
+        assert dev.targets[0].error_code == "PENDING_START"
+        assert dev.targets[0].public_address is None
+        assert dev.targets[0].playit_tunnel_id is None
+
+        main = await _get_exposure(SERVER_ID, "main")
+        assert main.desired_state == DesiredState.ENABLED
+        assert main.targets[0].status == ExposureStatus.ACTIVE
+        assert main.targets[0].public_address == "mc.example.com:25565"
+        assert main.targets[0].playit_tunnel_id == "tun-main"
+
+
 class TestRoutesDetachedCloudflare:
     @pytest.mark.asyncio
     async def test_running_supervisor_blocks_detached_per_branch_key(

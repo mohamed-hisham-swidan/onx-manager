@@ -552,7 +552,7 @@ describe("PluginListPage", () => {
         <QueryClientProvider client={qc}>
           <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
             <ServerBranchContext.Provider
-              value={{ branch: "dev", setBranch: vi.fn(), gitBacked: true }}
+              value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "dev", setBranch: vi.fn(), gitBacked: true }}
             >
               <Routes>
                 <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
@@ -683,7 +683,7 @@ describe("PluginListPage", () => {
       const { unmount } = render(
         <QueryClientProvider client={qc}>
           <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
-            <ServerBranchContext.Provider value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true }}>
+            <ServerBranchContext.Provider value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true }}>
               <Routes>
                 <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
               </Routes>
@@ -705,7 +705,7 @@ describe("PluginListPage", () => {
       render(
         <QueryClientProvider client={qc}>
           <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
-            <ServerBranchContext.Provider value={{ branch: "dev", setBranch: vi.fn(), gitBacked: true }}>
+            <ServerBranchContext.Provider value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "dev", setBranch: vi.fn(), gitBacked: true }}>
               <Routes>
                 <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
               </Routes>
@@ -737,7 +737,7 @@ describe("PluginListPage", () => {
       render(
         <QueryClientProvider client={qc}>
           <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
-            <ServerBranchContext.Provider value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: false }}>
+            <ServerBranchContext.Provider value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: false }}>
               <Routes>
                 <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
               </Routes>

@@ -12,7 +12,6 @@ import { useServerBranchContext } from "@/server_manager/context/ServerBranchCon
 import { subscribeChannels, unsubscribeChannels } from "@/hooks/useWebSocket";
 import { Skeleton } from "@/components/Skeleton";
 import { ErrorState } from "@/components/ui/States";
-import { StatusBadge } from "@/components/ui/StatusBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Icon } from "@/components/ui/Icon";
 import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
@@ -28,7 +27,7 @@ import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
-import { useWSStore } from "@/stores/wsStore";
+import { useBranchRuntimeQuery } from "@/server_manager/hooks/useVersioning";
 import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgradeWizardModal";
@@ -100,7 +99,6 @@ export function ServerDetailPage() {
     activeBranch,
   );
   const { data: runtime } = useServerRuntime(effectiveServerId, isBranchView ? activeBranch : undefined);
-  const { data: metrics } = useServerMetrics(isBranchView ? "" : effectiveServerId);
   const { exposure } = useServerExposure(effectiveServerId, activeBranch, {
     includeAgentAndPorts: false,
     enabled: canViewExposure,
@@ -142,14 +140,13 @@ export function ServerDetailPage() {
     });
   }, [operations, isBranchView, activeBranch, effectiveServerId]);
 
-  const isWsConnected = useWSStore((s) => s.connected);
-  const branchRuntimeQuery = useQuery({
-    queryKey: queryKeys.versioning.branchRuntime(effectiveServerId, branchCtx?.branch ?? "main"),
-    queryFn: () => api.getBranchRuntime(serverId!, branchCtx!.branch),
-    enabled: Boolean(serverId && isBranchView),
-    refetchInterval: hasActiveBranchUpgradeBoot ? 1500 : isWsConnected ? 60_000 : 5000,
-  });
-  const branchRuntime = branchRuntimeQuery.data ?? null;
+  const branchRuntimeQuery = useBranchRuntimeQuery(effectiveServerId, activeBranch ?? "main", isBranchView);
+  const branchRuntime = branchRuntimeQuery.data;
+  const branchStatus = hasActiveBranchUpgradeBoot && (!branchRuntime || branchRuntime.runtime_status === "stopped")
+    ? "starting"
+    : branchRuntime?.runtime_status ?? "stopped";
+  const { data: metrics } = useServerMetrics(effectiveServerId, activeBranch,
+    branchStatus === "starting" || branchStatus === "running");
 
   const templatesQuery = useQuery({
     queryKey: queryKeys.versioning.dataTemplates(effectiveServerId),
@@ -157,14 +154,12 @@ export function ServerDetailPage() {
     enabled: Boolean(serverId && isBranchView),
   });
 
-  const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
   const scopeKey = JSON.stringify([serverId, activeBranch]);
   const activeScopeRef = useActiveScopeRef(scopeKey);
   const [templateScope, setTemplateScope] = useState(scopeKey);
   if (templateScope !== scopeKey) {
     setTemplateScope(scopeKey);
-    setSelectedTemplateId("");
     setShowDestroyConfirm(false);
   }
   const [showRuntimeInfo, setShowRuntimeInfo] = useState(false);
@@ -252,23 +247,11 @@ export function ServerDetailPage() {
   const invalidateBranchQueries = ({ serverId, branch }: BranchTarget) => {
     queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(serverId, branch) });
     queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
+    queryClient.invalidateQueries({ queryKey: [...queryKeys.servers.detail(serverId), "runtime", branch] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.monitoring.metrics(serverId, branch) });
     queryClient.invalidateQueries({ queryKey: queryKeys.console.history(serverId, branch) });
   };
-
-  const branchStartMutation = useMutation({
-    mutationKey: ["branch-start", scopeKey],
-    mutationFn: ({ serverId, branch, template }: BranchTarget & { template: string }) =>
-      api.startBranchRun(serverId, branch, template ? { data_template_id: template } : undefined),
-    onSuccess: (_, target) => {
-      invalidateBranchQueries(target);
-      if (activeScopeRef.current !== target.scopeKey) return;
-      toast("success", "Branch container started", `Branch "${target.branch}" is starting.`);
-    },
-    onError: (err, target) => {
-      if (activeScopeRef.current !== target.scopeKey) return;
-      toast("error", "Start failed", err instanceof Error ? err.message : "Failed to start branch container.");
-    },
-  });
 
   const branchDestroyMutation = useMutation({
     mutationKey: ["branch-destroy", scopeKey],
@@ -370,23 +353,28 @@ export function ServerDetailPage() {
   }
 
   const isBranchProvisioned = Boolean(branchRuntime?.container_provisioned);
-  const rawBranchStatus = branchRuntime?.runtime_status ?? "stopped";
-  const branchStatus =
-    hasActiveBranchUpgradeBoot && rawBranchStatus === "stopped"
-      ? "starting"
-      : rawBranchStatus;
-  const isRunning = isBranchView
-    ? branchStatus === "running" || branchStatus === "starting"
-    : server.status === "running";
+  const status = isBranchView ? branchStatus : server.status;
+  const isRunning = status === "running";
+  const isStarting = status === "starting";
+  const branchUptime =
+    branchRuntime?.uptime_seconds && branchRuntime.uptime_seconds > 0
+      ? branchRuntime.uptime_seconds
+      : branchRuntime?.started_at
+        ? Math.max(0, branchRuntimeQuery.dataUpdatedAt / 1000 - branchRuntime.started_at)
+        : runtime?.uptime_seconds;
 
   const currentMetric =
-    !showVitalsDeck && !isBranchView && isRunning && metrics?.length
+    !showVitalsDeck && (isRunning || isStarting) && metrics?.length
       ? metrics.reduce((latest, m) => (m.timestamp > latest.timestamp ? m : latest))
       : undefined;
 
   const branchGamePort = branchRuntime?.port_set?.game_port;
   const supportsModpacks = isModpackSupportedLoader(server.server_type);
-  const isBranchBusy = branchStartMutation.isPending || branchDestroyMutation.isPending;
+  const destroyDisabled = branchDestroyMutation.isPending || isServerLocked ||
+    !["stopped", "crashed"].includes(branchStatus);
+  const templateName = branchRuntime?.data_template_id
+    ? templatesQuery.data?.find((template) => template.id === branchRuntime.data_template_id)?.name ?? "Saved template"
+    : "Fresh World";
   const canRetryProvisioning = server.provisioning_retryable !== false;
 
   return (
@@ -487,78 +475,56 @@ export function ServerDetailPage() {
           </div>
         )}
 
-        {isBranchView && (
-          <div
-            data-testid="branch-console-lifecycle-card"
-            className="rounded-xl border border-border-subtle bg-surface-card px-3.5 py-2.5 shadow-2xs flex flex-wrap items-center justify-between gap-3"
-          >
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
-              <span className="inline-flex items-center gap-1 rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 font-mono font-semibold text-accent-primary">
-                Branch: {branchCtx!.branch}
-              </span>
-              <StatusBadge
-                status={
-                  isBranchProvisioned || hasActiveBranchUpgradeBoot
-                    ? branchStatus
-                    : "stopped"
-                }
-              />
-              <span className="font-medium text-text-secondary">
-                {hasActiveBranchUpgradeBoot && !isBranchProvisioned
-                    ? "Booting Upgraded Branch Container..."
-                    : !isBranchProvisioned
-                      ? "Unprovisioned"
-                      : branchStatus === "running"
-                        ? "Isolated Container Running"
-                        : branchStatus === "starting"
-                          ? "Isolated Container Starting..."
-                          : branchStatus === "crashed"
-                            ? "Isolated Container Crashed"
-                            : "Isolated Container Stopped (Data Preserved)"}
-              </span>
-              {branchRuntime?.port_set && (
-                <span
-                  data-testid="branch-console-ports"
-                  className="font-mono text-[11px] text-text-muted"
-                >
-                  Ports: Game {branchRuntime.port_set.game_port}
-                  {branchRuntime.port_set.rcon_port != null
-                    ? ` · RCON ${branchRuntime.port_set.rcon_port}`
-                    : ""}
-                  {branchRuntime.port_set.query_port != null
-                    ? ` · Query ${branchRuntime.port_set.query_port}`
-                    : ""}
-                </span>
-              )}
-            </div>
-
-            {isBranchProvisioned && canWrite && (
-              <button
-                type="button"
-                data-testid="branch-console-destroy-btn"
-                disabled={isBranchBusy || isServerLocked || branchStatus === "running" || branchStatus === "starting"}
-                title={
-                  branchStatus === "running" || branchStatus === "starting"
-                    ? "Stop the branch container before destroying it"
-                    : isServerLocked && activeLockLabel
-                      ? `Locked while ${activeLockLabel.toLowerCase()}`
-                      : "Remove container, export directory, and release ports"
-                }
-                onClick={() => setShowDestroyConfirm(true)}
-                className="inline-flex items-center gap-1 rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-xs font-medium text-status-danger hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              >
-                <Icon name="trash" size={12} />
-                Destroy Container
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Compact Live Facts & Quick Actions Strip */}
         <div
           data-testid="console-live-facts-strip"
           className="flex flex-wrap items-center justify-between gap-2 text-xs"
         >
+          {isBranchView && branchRuntime && (
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+              {!isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (
+                <label className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover focus-within:ring-2 focus-within:ring-border-focus">
+                  <span className="shrink-0">Data Template</span>
+                  <select
+                    aria-label="Data Template"
+                    data-testid="branch-console-template-select"
+                    disabled={!canPower || isServerLocked}
+                    value={branchCtx!.selectedDataTemplateId}
+                    onChange={(event) => branchCtx!.setSelectedDataTemplateId(event.target.value)}
+                    className="min-w-0 max-w-44 truncate bg-surface-muted text-text-primary focus:outline-none"
+                  >
+                    <option value="">Fresh World</option>
+                    {templatesQuery.data?.map((template) => (
+                      <option key={template.id} value={template.id}>{template.name}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <>
+                  <span className="max-w-56 truncate rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-1 font-medium text-text-primary" title={templateName}>
+                    {templateName}
+                  </span>
+                  {branchGamePort && branchStatus !== "stopped" && (
+                    <span data-testid="branch-console-ports" className="px-1 text-text-secondary tabular-nums">
+                      Game {branchGamePort}
+                    </span>
+                  )}
+                  {canWrite && isBranchProvisioned && (
+                    <button
+                      type="button"
+                      data-testid="branch-console-destroy-btn"
+                      disabled={destroyDisabled}
+                      title={isRunning || isStarting ? "Stop the branch container before destroying it" : activeLockLabel ?? "Remove the container and its world data"}
+                      onClick={() => setShowDestroyConfirm(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors enabled:hover:border-status-danger-border enabled:hover:bg-status-danger-bg enabled:hover:text-status-danger disabled:cursor-not-allowed disabled:text-text-secondary"
+                    >
+                      <Icon name="trash" size={12} />
+                      Destroy Container
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           {!isBranchView && server.status === "starting" && (
             <StartingMonitorBanner inline targetName={server.name} startedAt={server.updated_at}
               timeoutSeconds={server.effective_startup_timeout_seconds ?? server.startup_timeout_seconds ?? 600}
@@ -568,11 +534,11 @@ export function ServerDetailPage() {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
               <span className="inline-flex items-center gap-1.5" title="Players">
                 <Icon name="users" size={13} className="text-text-muted shrink-0" />
-                <span>{currentMetric?.players ?? 0} / {server.max_players}</span>
+                <span>{isRunning ? currentMetric?.players ?? 0 : "—"} / {server.max_players}</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <Icon name="activity" size={13} className="text-text-muted shrink-0" />
-                <span>{currentMetric?.tps != null ? `${currentMetric.tps.toFixed(1)} TPS` : "— TPS"}</span>
+                <span>{isRunning && currentMetric?.tps != null ? `${currentMetric.tps.toFixed(1)} TPS` : "— TPS"}</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <Icon name="cpu" size={13} className="text-text-muted shrink-0" />
@@ -633,9 +599,9 @@ export function ServerDetailPage() {
               <button
                 type="button"
                 data-testid="detail-open-safe-upgrade-wizard-btn"
-                disabled={isServerLocked || (isBranchView && isRunning)}
+                disabled={isServerLocked || (isBranchView && (isRunning || isStarting))}
                 title={
-                  isBranchView && isRunning
+                  isBranchView && (isRunning || isStarting)
                     ? "Stop the running branch container before changing versions."
                     : isServerLocked && activeLockLabel
                     ? `Locked while ${activeLockLabel.toLowerCase()}`
@@ -668,6 +634,7 @@ export function ServerDetailPage() {
             server={server}
             runtime={runtime}
             isRunning={isRunning}
+            isBranchView={isBranchView}
             gamePort={isBranchView ? branchGamePort : undefined}
             rconPort={isBranchView ? branchRuntime?.port_set?.rcon_port : undefined}
           />
@@ -678,70 +645,17 @@ export function ServerDetailPage() {
             showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px]" : ""
           }`}
         >
-          {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (
-            <div
-              data-testid="branch-container-unprovisioned-state"
-              className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-border-default bg-surface-card p-8 text-center min-h-[360px]"
-            >
-              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-accent-primary/10 text-accent-primary">
-                <Icon name="server" size={24} />
-              </div>
-              <h3 className="text-base font-semibold text-text-primary">
-                No container created for branch &ldquo;{branchCtx!.branch}&rdquo; yet
-              </h3>
-              <p className="mt-1.5 max-w-md text-xs text-text-muted">
-                Branch containers run in full isolation from main using this branch&apos;s own
-                worktree configuration and plugins. Choose optional world data and provision a
-                container when ready to test.
-              </p>
-
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-                <label className="flex items-center gap-2 text-xs text-text-secondary">
-                  <span>Data Template</span>
-                  <select
-                    aria-label="Data template"
-                    data-testid="branch-console-template-select"
-                    value={selectedTemplateId}
-                    onChange={(e) => setSelectedTemplateId(e.target.value)}
-                    className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-                  >
-                    <option value="">Fresh World</option>
-                    {(templatesQuery.data ?? []).map((tpl) => (
-                      <option key={tpl.id} value={tpl.id}>
-                        {tpl.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                {canPower && (
-                  <button
-                    type="button"
-                    data-testid="branch-console-create-start-btn"
-                    disabled={isBranchBusy || isServerLocked}
-                    onClick={() => branchTarget && branchStartMutation.mutate({ ...branchTarget, template: selectedTemplateId })}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shadow-xs"
-                  >
-                    <Icon name="play" size={14} />
-                    {branchStartMutation.isPending
-                      ? "Creating & Starting..."
-                      : "Create & Start Branch Container"}
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : (
-            <ServerConsole
-              serverId={serverId}
-              serverName={server.name}
-              branch={activeBranch}
-              serverStatus={isBranchView ? branchStatus : server.status}
-              compactHeader
-              canConsole={canConsole}
-              uptimeSeconds={runtime?.uptime_seconds ?? server.uptime_seconds}
-              updatedAt={server.updated_at}
-            />
-          )}
+          <ServerConsole
+            serverId={serverId}
+            serverName={server.name}
+            branch={activeBranch}
+            serverStatus={status}
+            unprovisioned={isBranchView && !isBranchProvisioned && !isStarting}
+            compactHeader
+            canConsole={canConsole}
+            uptimeSeconds={isBranchView ? branchUptime : runtime?.uptime_seconds ?? server.uptime_seconds}
+            updatedAt={isBranchView ? undefined : server.updated_at}
+          />
 
           {showVitalsDeck && (
             <section id="server-vitals-panel" aria-label="Server vitals and players" className="@container min-w-0">
@@ -752,6 +666,8 @@ export function ServerDetailPage() {
                 isBranchView={isBranchView}
                 branchGamePort={branchGamePort}
                 isRunning={isRunning}
+                isStarting={isStarting}
+                branchUptimeSeconds={branchUptime}
                 runtime={runtime}
                 metrics={metrics}
                 exposure={canViewExposure ? exposure : null}
@@ -787,7 +703,7 @@ export function ServerDetailPage() {
         description="This permanently removes the branch container, its exported server files, and its allocated port set. Git commits and branches are not affected."
         confirmLabel="Destroy Container"
         variant="danger"
-        onConfirm={() => branchTarget && branchDestroyMutation.mutate(branchTarget)}
+        onConfirm={() => branchTarget && !destroyDisabled && branchDestroyMutation.mutate(branchTarget)}
         onCancel={() => setShowDestroyConfirm(false)}
       />
     </div>

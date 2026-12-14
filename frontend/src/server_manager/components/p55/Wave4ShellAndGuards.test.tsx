@@ -510,7 +510,7 @@ describe("Wave 4 — RBAC, Operation Hydration, Server Lock, Full-Area Drop & Co
       expect(screen.queryByTestId("incomplete-install-banner")).not.toBeInTheDocument();
     });
 
-    it("renders starting and crashed branch states without dangling Query separator when query_port is null", async () => {
+    it("renders the console for a crashed branch with strip ports and an enabled destroy action", async () => {
       mockApi.getBranchRuntime.mockResolvedValue({
         container_provisioned: true,
         runtime_status: "crashed",
@@ -525,7 +525,7 @@ describe("Wave 4 — RBAC, Operation Hydration, Server Lock, Full-Area Drop & Co
         <QueryClientProvider client={makeClient()}>
           <MemoryRouter initialEntries={["/servers/srv-wave4/console?branch=exp-1"]}>
             <ServerBranchContext.Provider
-              value={{
+              value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
                 branch: "exp-1",
                 setBranch: vi.fn(),
                 gitBacked: true,
@@ -540,11 +540,15 @@ describe("Wave 4 — RBAC, Operation Hydration, Server Lock, Full-Area Drop & Co
         </QueryClientProvider>,
       );
 
-      const card = await screen.findByTestId("branch-console-lifecycle-card");
-      expect(card).toHaveTextContent("Isolated Container Crashed");
-      const ports = screen.getByTestId("branch-console-ports");
-      expect(ports).toHaveTextContent("Ports: Game 25600 · RCON 25601");
+      expect(await screen.findByTestId("mock-server-console")).toBeInTheDocument();
+      expect(screen.queryByTestId("branch-console-lifecycle-card")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("branch-container-unprovisioned-state")).not.toBeInTheDocument();
+      const strip = screen.getByTestId("console-live-facts-strip");
+      expect(strip).toHaveTextContent("Fresh World");
+      const ports = await screen.findByTestId("branch-console-ports");
+      expect(ports).toHaveTextContent("Game 25600");
       expect(ports.textContent).not.toContain("Query");
+      expect(screen.getByTestId("branch-console-destroy-btn")).toBeEnabled();
     });
   });
 });

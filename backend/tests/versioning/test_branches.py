@@ -3995,13 +3995,17 @@ class TestTrackBBranchIsolation:
             )
         ).json()["method"] == "none"
 
-        # Stop tears down branch exposure
+        # Stop defers branch exposure: saved ENABLED intent is preserved for
+        # automatic re-activation on the next start, with no stale address.
         await api.client.post(f"{api.versioning}/branches/feat-a/stop", json={}, headers=api.header)
-        assert (
+        stopped_exp = (
             await api.client.get(
                 f"/api/v1/servers/{api.server_id}/exposure?branch=feat-a", headers=api.header
             )
-        ).json()["desired_state"] == "DISABLED"
+        ).json()
+        assert stopped_exp["desired_state"] == "ENABLED"
+        assert stopped_exp["targets"][0]["status"] == "PENDING_START"
+        assert stopped_exp["targets"][0]["public_address"] is None
 
         # CGNAT detection with SRV hint
         await api.client.post(
@@ -5077,7 +5081,7 @@ class TestBranchRuntimeEngineAndLifecycle:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
-    async def test_stopped_branch_runtime_reexports_when_commit_changes(
+    async def test_stopped_branch_runtime_resumes_same_runtime_when_commit_changes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from app.modules.versioning.infrastructure.git_branches import GitBranchService
@@ -5109,6 +5113,9 @@ class TestBranchRuntimeEngineAndLifecycle:
                 "dev",
                 runtime_id=first.runtime_id,
             )
+            world_marker = Path(first.export_path) / "world" / "level.dat"
+            world_marker.parent.mkdir(parents=True, exist_ok=True)
+            world_marker.write_bytes(b"world-bytes")
 
             # Commit a new modpack config override onto 'dev' while container is stopped
             br_info = GitBranchService(layout).get_branch("srv-1", server_root, "dev")
@@ -5121,7 +5128,14 @@ class TestBranchRuntimeEngineAndLifecycle:
             )
             assert save_res.commit_id != first.commit_sha
 
-            # Starting 'dev' again must re-export from the new commit instead of resuming stale
+            # Starting 'dev' again resumes the same runtime: configs refresh
+            # from the new commit while the existing world is preserved.
+            async with database.session_factory() as session:
+                row = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert row is not None
+                row.started_at = datetime.now(UTC) - timedelta(days=1)
+                await session.commit()
+            before_resume = datetime.now(UTC)
             second = await svc.start_branch_runtime(
                 BranchStartRequest(
                     server_id="srv-1",
@@ -5133,11 +5147,18 @@ class TestBranchRuntimeEngineAndLifecycle:
                     max_concurrent_branch_runs=3,
                 )
             )
-            assert second.runtime_id != first.runtime_id
+            assert second.runtime_id == first.runtime_id
             assert second.commit_sha == save_res.commit_id
+            assert second.export_path == first.export_path
             exported_cfg = Path(second.export_path) / "config" / "modpack-added.toml"
             assert exported_cfg.is_file()
             assert exported_cfg.read_text(encoding="utf-8") == "enabled = true\n"
+            assert world_marker.read_bytes() == b"world-bytes"
+            async with database.session_factory() as session:
+                resumed = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert resumed is not None
+                assert resumed.started_at.replace(tzinfo=UTC) >= before_resume
+                assert resumed.commit_id == save_res.commit_id
 
     @POSIX_ONLY
     @pytest.mark.asyncio

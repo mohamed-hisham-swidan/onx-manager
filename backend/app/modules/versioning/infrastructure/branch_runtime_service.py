@@ -82,6 +82,8 @@ except Exception:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _ACTIVE_BRANCH_RECONCILE_STATUSES = ("starting", "running", "stopping")
+_PROVISIONED_BRANCH_STATUSES = ("starting", "running", "stopped", "crashed")
+_RESUMABLE_BRANCH_STATUSES = ("stopped", "crashed")
 _DOCKER_INSPECT_TIMEOUT_SECONDS = 2.5
 _DOCKER_INSPECT_FORMAT = "{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}"
 
@@ -317,6 +319,12 @@ async def reconcile_stale_branch_runtimes(
             dead_rows.append((row, new_status, exit_code, oom_killed))
         elif str(row.get("status") or "") == "starting":
             live_starting_rows.append((row, target))
+
+    # Detach before flushing runtime updates: provider cleanup uses its own transaction.
+    for row, *_ in dead_rows:
+        branch = str(row.get("branch_name") or "").strip()
+        if branch and branch != "main":
+            await _teardown_branch_exposure_best_effort(str(row["server_id"]), branch)
 
     healed_rows: list[dict[str, Any]] = []
     healed_ids: list[str] = []
@@ -1067,18 +1075,12 @@ def _ephemeral_class_c_overlay(
 
 
 def _needs_fresh_export_for_stopped_runtime(
-    runtime: ServerRuntimeModel,
     export_root: Path | None,
     *,
-    commit_sha: str | None,
     lockfile: Any,
 ) -> bool:
     """Return True when a stopped branch container's export is stale and must be re-exported."""
     if export_root is None or not export_root.is_dir():
-        return True
-    prev_commit = str(getattr(runtime, "commit_id", None) or "").strip()
-    target_commit = str(commit_sha or "").strip()
-    if prev_commit and target_commit and prev_commit != target_commit:
         return True
     if lockfile is not None:
         export_lockfile_path = export_root / "onx-jars.lock.json"
@@ -1207,6 +1209,25 @@ class BranchDestroyResult:
     branch_name: str
     container_name: str
     released_ports: bool = True
+
+
+def read_branch_rcon_password(runtime: ServerRuntimeModel) -> str:
+    from app.core.allowlist import open_safe_path_fd
+
+    if not runtime.export_path:
+        return ""
+    try:
+        fd = open_safe_path_fd(
+            str(runtime.export_path), "server.properties", flags=os.O_RDONLY | os.O_NONBLOCK
+        )
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(1024 * 1024)
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            if line.strip().startswith("rcon.password="):
+                return line.split("=", 1)[1].strip()
+    except (OSError, ValueError):
+        return ""
+    return ""
 
 
 async def _teardown_branch_exposure_best_effort(server_id: str, branch_name: str) -> None:
@@ -1796,7 +1817,7 @@ class BranchRuntimeService:
                 br_row = br_res.scalars().first()
                 if br_row is not None and br_row.active_runtime_id:
                     cand_rt = await session.get(ServerRuntimeModel, br_row.active_runtime_id)
-                    if cand_rt is not None and cand_rt.status == "stopped":
+                    if cand_rt is not None and cand_rt.status in _RESUMABLE_BRANCH_STATUSES:
                         existing_stopped_rt = cand_rt
                 if existing_stopped_rt is None:
                     rt_res = await session.execute(
@@ -1804,7 +1825,7 @@ class BranchRuntimeService:
                         .where(
                             ServerRuntimeModel.server_id == request.server_id,
                             ServerRuntimeModel.branch_name == request.branch_name,
-                            ServerRuntimeModel.status == "stopped",
+                            ServerRuntimeModel.status.in_(_RESUMABLE_BRANCH_STATUSES),
                         )
                         .order_by(ServerRuntimeModel.started_at.desc())
                     )
@@ -1814,13 +1835,10 @@ class BranchRuntimeService:
             raw_export = str(getattr(existing_stopped_rt, "export_path", None) or "").strip()
             existing_export = Path(raw_export) if raw_export else None
             stale_export = _needs_fresh_export_for_stopped_runtime(
-                existing_stopped_rt,
-                existing_export,
-                commit_sha=commit_sha,
-                lockfile=lockfile,
+                existing_export, lockfile=lockfile
             )
             if (
-                request.data_template_id is None
+                request.data_template_id in (None, existing_stopped_rt.data_template_id)
                 and existing_export is not None
                 and existing_export.is_dir()
                 and not stale_export
@@ -1834,7 +1852,7 @@ class BranchRuntimeService:
                     secrets=secrets,
                     rt_overrides=rt_overrides,
                 )
-            # New data_template_id, missing export dir, or changed commit/LEC/MC ->
+            # New data_template_id, missing export dir, or changed loader/LEC/MC ->
             # destroy stale stopped container and perform a fresh Clean Export.
             with contextlib.suppress(Exception):
                 await self.destroy_branch_runtime(
@@ -2164,7 +2182,7 @@ class BranchRuntimeService:
         commit_sha: str,
         export_root: Path,
         lockfile: Any,
-        secrets: Mapping[str, str],  # noqa: ARG002
+        secrets: Mapping[str, str],
         rt_overrides: dict[str, Any] | None = None,
     ) -> BranchStartResult:
         """Start an existing stopped branch container, syncing worktree Class-A/B updates."""
@@ -2308,12 +2326,38 @@ class BranchRuntimeService:
                 and existing_jvm_digest != desired_jvm_digest
             )
 
-            needs_recreate = bool(
-                port_conflict
-                or jvm_args_changed
-                or bool(request.allow_public_test_join)
-                != bool(getattr(runtime, "allow_public_test_join", False))
-            )
+            previous_commit = str(getattr(runtime, "commit_id", None) or "")
+            if (previous_commit != commit_sha or bool(request.allow_public_test_join)
+                    != bool(getattr(runtime, "allow_public_test_join", False))):
+                dynamic = frozenset()
+                if self.session_factory is not None:
+                    async with self.session_factory() as session:
+                        dynamic = frozenset(await session.scalars(
+                            select(ServerDynamicClassCModel.relpath).where(
+                                ServerDynamicClassCModel.server_id == request.server_id
+                            )
+                        ))
+                refresh = CleanExportRequest(
+                    server_id=request.server_id,
+                    server_root=request.server_root,
+                    commit_sha=commit_sha,
+                    destination=export_root,
+                    lockfile=lockfile,
+                    panel_properties=port_set.to_panel_properties(rcon_password),
+                    jvm_args=eff_jvm_str or "",
+                    memory_min_mb=memory_min_mb,
+                    memory_max_mb=memory_max_mb,
+                    cpu_cores=cpu_cores,
+                    secrets=secrets,
+                    dynamic_class_c=dynamic,
+                    joinable_test_container=not request.allow_public_test_join,
+                    export_id=runtime_id,
+                )
+                await asyncio.to_thread(
+                    self.clean_export_service.refresh_branch, refresh, previous_commit
+                )
+
+            needs_recreate = port_conflict or jvm_args_changed
             if not needs_recreate:
                 with contextlib.suppress(Exception):
                     rc_ins, out_ins = await self.docker_runner(
@@ -2461,6 +2505,7 @@ class BranchRuntimeService:
                     if rt is not None:
                         rt.status = "starting"
                         rt.commit_id = commit_sha
+                        rt.started_at = _dt.datetime.now(_dt.UTC)
                         rt.port = port_set.game_port
                         rt.port_set_json = port_set.to_dict()
                         rt.allow_public_test_join = bool(request.allow_public_test_join)
@@ -2507,7 +2552,7 @@ class BranchRuntimeService:
                 port_set=port_set,
                 export_path=str(export_root),
                 data_template_id=getattr(runtime, "data_template_id", None),
-                allow_public_test_join=bool(getattr(runtime, "allow_public_test_join", False)),
+                allow_public_test_join=bool(request.allow_public_test_join),
                 memory_max_mb=memory_max_mb,
                 cpu_cores=cpu_cores,
                 uncommitted_changes_warning=uncommitted_changes_warning,
@@ -2529,7 +2574,15 @@ class BranchRuntimeService:
                     async with self.session_factory() as session:
                         rt = await session.get(ServerRuntimeModel, runtime_id)
                         if rt is not None and rt.status == "starting":
-                            rt.status = "stopped"
+                            prior_status = (
+                                runtime.status
+                                if runtime.status in _RESUMABLE_BRANCH_STATUSES
+                                else "stopped"
+                            )
+                            rt.status = prior_status
+                            rt.commit_id = runtime.commit_id
+                            rt.started_at = runtime.started_at
+                            rt.allow_public_test_join = runtime.allow_public_test_join
                             rt.stopped_at = runtime.stopped_at
                             await session.execute(
                                 update(ServerBranchModel)
@@ -2537,7 +2590,7 @@ class BranchRuntimeService:
                                     ServerBranchModel.server_id == request.server_id,
                                     ServerBranchModel.active_runtime_id == runtime_id,
                                 )
-                                .values(runtime_status="stopped")
+                                .values(runtime_status=prior_status)
                             )
                             await session.commit()
                 except Exception:
@@ -2742,7 +2795,7 @@ class BranchRuntimeService:
                         .where(
                             ServerRuntimeModel.server_id == server_id,
                             ServerRuntimeModel.branch_name == branch_name,
-                            ServerRuntimeModel.status.in_(("starting", "running", "stopped")),
+                            ServerRuntimeModel.status.in_(_PROVISIONED_BRANCH_STATUSES),
                         )
                         .order_by(ServerRuntimeModel.started_at.desc())
                     )
@@ -3032,7 +3085,7 @@ class BranchRuntimeService:
                     .where(
                         ServerRuntimeModel.server_id == server_id,
                         ServerRuntimeModel.branch_name == branch_name,
-                        ServerRuntimeModel.status.in_(("starting", "running")),
+                        ServerRuntimeModel.status.in_(_PROVISIONED_BRANCH_STATUSES),
                         (ServerRuntimeModel.container_id.is_(None))
                         | (~ServerRuntimeModel.container_id.like("onx-test-%")),
                     )
@@ -3185,7 +3238,7 @@ class BranchRuntimeService:
 
         container_provisioned = bool(
             runtime is not None
-            and getattr(runtime, "status", None) in ("starting", "running", "stopped")
+            and getattr(runtime, "status", None) in _PROVISIONED_BRANCH_STATUSES
         )
         container_name = (
             build_branch_container_name(server_id, branch_name, runtime.id)
@@ -3253,7 +3306,7 @@ class BranchRuntimeService:
                     .where(
                         ServerRuntimeModel.server_id == server_id,
                         ServerRuntimeModel.branch_name == branch_name,
-                        ServerRuntimeModel.status.in_(("starting", "running", "stopped")),
+                        ServerRuntimeModel.status.in_(_PROVISIONED_BRANCH_STATUSES),
                         (ServerRuntimeModel.container_id.is_(None))
                         | (~ServerRuntimeModel.container_id.like("onx-test-%")),
                     )
@@ -3366,26 +3419,4 @@ class BranchRuntimeService:
             creds = self._rcon_credentials.get(rid)
             if creds is not None:
                 return creds[2]
-        export_path = Path(getattr(runtime, "export_path", None) or "")
-        rcon_password = None
-        props_path = export_path / "server.properties" if export_path else None
-        if props_path is not None and props_path.is_file():
-            try:
-                from app.core.allowlist import open_safe_path_fd
-
-                fd = open_safe_path_fd(
-                    str(export_path), "server.properties", flags=os.O_RDONLY
-                )
-                try:
-                    data = os.read(fd, 1024 * 1024)
-                finally:
-                    os.close(fd)
-                for line in data.decode("utf-8", errors="replace").splitlines():
-                    if line.strip().startswith("rcon.password="):
-                        rcon_password = line.split("=", 1)[1].strip()
-                        break
-            except Exception:
-                rcon_password = ""
-        if rcon_password is None:
-            rcon_password = ""
-        return rcon_password
+        return read_branch_rcon_password(runtime)

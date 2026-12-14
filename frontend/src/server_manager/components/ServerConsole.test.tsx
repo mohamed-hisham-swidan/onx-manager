@@ -54,6 +54,7 @@ function renderConsole(
     compactHeader?: boolean;
     canConsole?: boolean;
     branch?: string;
+    unprovisioned?: boolean;
     uptimeSeconds?: number | null;
   } = {},
 ) {
@@ -77,6 +78,7 @@ function renderConsole(
         compactHeader={props.compactHeader}
         canConsole={props.canConsole}
         branch={props.branch}
+        unprovisioned={props.unprovisioned}
         uptimeSeconds={props.uptimeSeconds}
       />
     </QueryClientProvider>,
@@ -787,7 +789,7 @@ describe("ServerConsole Component", () => {
     }
   });
 
-  it("uses a slow safety cadence instead of fast polling for a branch console when connected", async () => {
+  it("polls a running branch console responsively even when WS is connected", async () => {
     vi.useFakeTimers();
     try {
       useWSStore.setState({
@@ -796,15 +798,40 @@ describe("ServerConsole Component", () => {
         channelStates: {},
         unattributedRejection: false,
       });
-      renderConsole({ serverId: "srv-branch-clean", branch: "dev" });
+      renderConsole({ serverId: "srv-branch-clean", branch: "dev", serverStatus: "running" });
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3100);
+        await vi.advanceTimersByTimeAsync(2600);
       });
-      expect(mockGetServerConsole).toHaveBeenCalledTimes(1);
+      expect(mockGetServerConsole).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not poll or fetch history for an unprovisioned branch and shows ready messaging", async () => {
+    renderConsole({
+      serverId: "srv-branch-unprovisioned",
+      branch: "dev",
+      serverStatus: "stopped",
+      unprovisioned: true,
+    });
+
+    expect(await screen.findByText(/Ready to start\. Choose a data template/)).toBeInTheDocument();
+    expect(mockGetServerConsole).not.toHaveBeenCalled();
+  });
+
+  it("shows stopped messaging for a provisioned branch with no lines", async () => {
+    mockGetServerConsole.mockResolvedValue({ lines: [] });
+    renderConsole({
+      serverId: "srv-branch-stopped",
+      branch: "dev",
+      serverStatus: "stopped",
+    });
+
+    expect(
+      await screen.findByText("Container stopped. Start to resume this world."),
+    ).toBeInTheDocument();
   });
 
   it("preserves Clear Console across tab visibility switch and WS reconnect while showing only post-clear lines", async () => {

@@ -327,7 +327,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
 
       const { queryClient } = renderWithProviders(
         <ServerBranchContext.Provider
-          value={{
+          value={{ selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(),
             branch: "modpack-test",
             setBranch: vi.fn(),
             gitBacked: true,
