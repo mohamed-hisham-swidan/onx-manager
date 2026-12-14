@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -34,8 +35,10 @@ from app.modules.shared.value_objects import ServerId
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
 
 pytestmark = pytest.mark.usefixtures("init_test_db")
+_POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="Advanced mode requires native Git")
 
 
+@_POSIX_ONLY
 @pytest.mark.parametrize("action", ["boot", "early-exit", "stop-during-boot"])
 async def test_advanced_paper_1_21_4_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,

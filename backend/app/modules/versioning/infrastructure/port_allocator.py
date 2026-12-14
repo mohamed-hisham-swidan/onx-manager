@@ -65,6 +65,9 @@ def _observe_docker_published_bindings(
             timeout=2.0,
             check=False,
         )
+    except FileNotFoundError:
+        logger.debug("Docker CLI unavailable; no published ports observed")
+        return set()
     except (OSError, subprocess.SubprocessError):
         return set()
     if proc.returncode != 0 or not proc.stdout:

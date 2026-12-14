@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from app.core.fs_utils import assert_inside_root
+from app.core.safe_paths import check_windows_path
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +243,8 @@ class LocalFileSystem(FileSystem):
     def write_binary_atomic(self, path: str, content: bytes) -> None:
         dest = Path(path)
         parent = dest.parent
+        if os.name == "nt":
+            check_windows_path(dest)
         self.ensure_dir(str(parent))
         orig_mode: int | None = None
         if dest.exists():

@@ -39,6 +39,18 @@ from app.core.authorization import authorize_server_action, is_admin_or_owner_co
 from app.core.config import AppSettings
 from app.core.exceptions import MCSError
 from app.core.query_bus import QueryBus
+from app.core.safe_paths import (
+    check_windows_path,
+)
+from app.core.safe_paths import (
+    is_reparse_or_symlink as _is_reparse_or_symlink,
+)
+from app.core.safe_paths import (
+    open_windows_file as _open_safe_path_fd_win,
+)
+from app.core.safe_paths import (
+    resolve_windows_path as _resolve_safe_disk_path_win,
+)
 from app.modules.server.application.queries.get_server import GetServerQuery
 from app.modules.server.infrastructure.fs import local_fs
 from app.modules.versioning.application import GetBranchFilesRootQuery
@@ -314,20 +326,6 @@ def _open_dir_nofollow(parent_fd: int | None, target: str) -> int | None:
         return None
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if path is a symlink or a Windows reparse point/junction."""
-    if os.path.islink(path):
-        return True
-    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not reparse_attr:
-        return False
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
-
-
 def _assert_win_within_root(root_real: str, candidate_real: str, rel_path: str) -> None:
     root_norm = os.path.normcase(root_real)
     cand_norm = os.path.normcase(candidate_real)
@@ -337,59 +335,6 @@ def _assert_win_within_root(root_real: str, candidate_real: str, rel_path: str) 
         raise SymlinkEscapeError(f"Path escapes root after resolution: {rel_path!r}") from exc
     if cand_norm == root_norm or common != root_norm:
         raise SymlinkEscapeError(f"Path escapes root after resolution: {rel_path!r}")
-
-
-def _resolve_safe_disk_path_win(
-    root_dir: str, rel_path: str, *, allow_create_parents: bool = False
-) -> str:
-    """Windows-safe path containment resolution without POSIX directory O_RDONLY fds."""
-    rel_path = validate_canonical_relpath(rel_path)
-    if _is_reparse_or_symlink(Path(root_dir)):
-        raise SymlinkEscapeError(f"Root itself is a symlink: {root_dir!r}")
-    root_real = os.path.realpath(root_dir)
-    if not os.path.isdir(root_real):
-        raise ValueError(f"Root is not an existing directory: {root_dir!r}")
-    if _is_reparse_or_symlink(Path(root_real)):
-        raise SymlinkEscapeError(f"Root itself is a symlink: {root_dir!r}")
-
-    segments = rel_path.split("/")
-    cur = Path(root_real)
-    for seg in segments[:-1]:
-        cur = cur / seg
-        if os.path.lexists(cur):
-            if _is_reparse_or_symlink(cur) or not cur.is_dir():
-                raise SymlinkEscapeError(
-                    f"Symlink or non-directory component rejected: {seg!r}"
-                )
-        elif allow_create_parents:
-            cur.mkdir(parents=False, exist_ok=True)
-            if _is_reparse_or_symlink(cur):
-                raise SymlinkEscapeError(
-                    f"Symlink or non-directory component rejected: {seg!r}"
-                )
-        else:
-            break
-
-    target = os.path.join(root_real, *segments)
-    target_real = os.path.realpath(target)
-    _assert_win_within_root(root_real, target_real, rel_path)
-    return target_real
-
-
-def _open_safe_path_fd_win(
-    root_dir: str, rel_path: str, *, flags: int = os.O_RDONLY
-) -> int:
-    """Windows-safe file open after containment and symlink/reparse validation."""
-    target_real = _resolve_safe_disk_path_win(
-        root_dir, rel_path, allow_create_parents=False
-    )
-    root_real = os.path.realpath(root_dir)
-    target_unfollowed = Path(os.path.join(root_real, *rel_path.split("/")))
-    if os.path.lexists(target_unfollowed) and _is_reparse_or_symlink(target_unfollowed):
-        raise SymlinkEscapeError(f"Final symlink rejected: {rel_path!r}")
-    if os.path.isdir(target_real):
-        raise IsADirectoryError(f"Target path is a directory: {rel_path!r}")
-    return os.open(target_real, flags | getattr(os, "O_BINARY", 0))
 
 
 def _is_posix() -> bool:
@@ -949,6 +894,18 @@ async def _resolve_server_file_path(
     clean_rel = relative_path.lstrip("/") if relative_path else ""
     if not _is_posix() and (":" in clean_rel or clean_rel.startswith("\\")):
         raise HTTPException(status_code=403, detail="Path escapes server root directory")  # noqa: B904
+    if not _is_posix():
+        try:
+            check_windows_path(scope.root_path)
+            stripped_rel = clean_rel.rstrip("/")
+            if stripped_rel and stripped_rel != ".":
+                _resolve_safe_disk_path_win(
+                    str(resolved_root),
+                    stripped_rel,
+                    allow_final_symlink=not follow_symlink,
+                )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail="Unsafe server path") from exc
     if follow_symlink:
         target_path = (resolved_root / clean_rel).resolve()
     else:

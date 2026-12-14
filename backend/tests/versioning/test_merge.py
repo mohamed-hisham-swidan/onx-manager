@@ -2750,6 +2750,7 @@ def _unrecorded_baseline_preview(
     return layout, root, init.main_sha, init.repo_path
 
 
+@POSIX_ONLY
 def test_preview_without_recorded_deployment_skips_identical_and_applies_new_plugin(
     tmp_path: Path,
 ) -> None:
@@ -2783,6 +2784,7 @@ def test_preview_without_recorded_deployment_skips_identical_and_applies_new_plu
     assert by_path["banned-ips.json"].action == "carry"
 
 
+@POSIX_ONLY
 def test_preview_without_recorded_deployment_carries_server_generated_drift(
     tmp_path: Path,
 ) -> None:
@@ -2809,6 +2811,7 @@ def test_preview_without_recorded_deployment_carries_server_generated_drift(
     assert not any(row.action == "conflict" for row in preview.entries)
 
 
+@POSIX_ONLY
 def test_preview_without_recorded_deployment_keeps_genuine_conflict(tmp_path: Path) -> None:
     from app.modules.versioning.application.edit_preview import build_edit_preview
 

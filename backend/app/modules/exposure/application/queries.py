@@ -97,7 +97,7 @@ async def _observe_network(server, ctx: dict, routes: list[dict]) -> dict:
 
 def _game_security_warnings(server, ctx: dict) -> list[str]:
     if ctx["is_branch"]:
-        from app.core.allowlist import open_safe_path_fd
+        from app.core.safe_paths import open_safe_path_fd
         from app.modules.server.application.branch_settings import _parse_properties_text
 
         unknown = [
@@ -110,7 +110,7 @@ def _game_security_warnings(server, ctx: dict) -> list[str]:
         try:
             fd = open_safe_path_fd(
                 str(root), f".onx/worktrees/{ctx['branch_name']}/server.properties",
-                flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0),
             )
             with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):

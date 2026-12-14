@@ -43,7 +43,6 @@ from app.core.allowlist import (
     CLASS_D_PANEL_KEYS,
     SymlinkEscapeError,
     classify,
-    open_safe_path_fd,
     validate_canonical_relpath,
 )
 from app.core.exceptions import (
@@ -54,6 +53,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
+from app.core.safe_paths import open_safe_path_fd
 from app.modules.versioning.domain.lockfile import (
     LecKeyParts,
     LockfileFile,
@@ -190,6 +190,8 @@ def _hash_fd(fd: int) -> str:
 
 
 def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
@@ -391,6 +393,8 @@ class CleanExportService:
 
     def refresh_branch(self, request: CleanExportRequest, previous_commit: str) -> None:
         """Stage committed settings before replacing files in a stopped export."""
+        if os.name != "posix":
+            raise ServerModeVersioningDisabledError()
         root = Path(request.destination)
         if root.resolve() != root or not root.is_dir():
             raise ValidationError("Invalid branch export directory")
@@ -430,7 +434,7 @@ class CleanExportService:
                 ):
                     continue
                 parent, _, name = rel.rpartition("/")
-                flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
                 if parent:
                     # Create missing parents through the descriptor-relative safe walker.
                     if rel in files:

@@ -66,7 +66,6 @@ async function connect(client: WSClient) {
 describe("WSClient", () => {
   beforeEach(() => {
     activeClients.length = 0;
-    mockWs = createMockWebSocket();
     const wsMock = vi.fn(() => mockWs);
     // The stubbed global WebSocket must carry the standard readyState
     // constants; WSClient compares mockWs.readyState against WebSocket.OPEN /
@@ -78,6 +77,7 @@ describe("WSClient", () => {
       CLOSED: 3,
     });
     vi.stubGlobal("WebSocket", wsMock);
+    mockWs = createMockWebSocket();
   });
 
   afterEach(() => {

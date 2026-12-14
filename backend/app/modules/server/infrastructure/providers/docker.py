@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
+from app.core.allowlist import validate_canonical_relpath
 from app.core.config import AppSettings
 from app.core.container_hardening import (
     CAP_DROP_ALL_VALUE,
@@ -36,6 +36,7 @@ from app.core.container_hardening import (
 from app.core.exceptions import InfrastructureError, InvalidValueError, ProviderError
 from app.core.fs_utils import assert_inside_root
 from app.core.identity import IDENTITY
+from app.core.safe_paths import check_windows_path, open_safe_path_fd, resolve_windows_path
 from app.modules.monitoring.infrastructure.rcon_client import (
     AuthenticationError,
     PersistentRCONClient,
@@ -920,6 +921,8 @@ def _persist_rcon_port(
     from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 
     meta = _rcon_meta_dir(server_id)
+    if os.name == "nt":
+        check_windows_path(meta)
     meta.mkdir(parents=True, exist_ok=True, mode=0o700)
     if meta.is_symlink():
         raise ProviderError("docker", "start", "Unsafe server metadata directory")
@@ -940,10 +943,17 @@ def _remove_persisted_rcon_port(server_id: str, server_dir: str | None = None) -
                 removed = True
             finally:
                 os.close(fd)
+    elif server_dir and os.name == "nt":
+        with contextlib.suppress(OSError, ValueError):
+            Path(resolve_windows_path(server_dir, _RCON_RUNTIME_RELPATH)).unlink()
+            removed = True
     meta = _rcon_meta_dir(server_id)
     if not meta.is_symlink():
-        with contextlib.suppress(OSError):
-            (meta / "rcon-runtime.json").unlink()
+        with contextlib.suppress(OSError, ValueError):
+            path = meta / "rcon-runtime.json"
+            if os.name == "nt":
+                check_windows_path(path)
+            path.unlink()
             removed = True
     return removed
 
@@ -2683,6 +2693,8 @@ class DockerProvider(ServerProvider):
                 lines.append(flag)
 
         try:
+            if os.name == "nt":
+                check_windows_path(target_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(FileNotFoundError):
                 os.close(_open_regular(target_path.parent, target_path.name))

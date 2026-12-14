@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 from app.core.allowlist import SymlinkEscapeError
+from app.core.safe_paths import check_windows_path
 
 
 def atomic_write_file(dst: str | Path, content: str | bytes) -> int:
@@ -15,6 +16,8 @@ def atomic_write_file(dst: str | Path, content: str | bytes) -> int:
     """
     dst_path = Path(dst)
     parent = dst_path.parent
+    if os.name == "nt":
+        check_windows_path(dst_path)
     parent.mkdir(parents=True, exist_ok=True)
 
     tmp_path = parent / f".{dst_path.name}.{uuid.uuid4().hex}.tmp"
@@ -39,6 +42,8 @@ def atomic_replace_file(src: str | Path, dst: str | Path) -> None:
     src_path = Path(src)
     dst_path = Path(dst)
     parent = dst_path.parent
+    if os.name == "nt":
+        check_windows_path(dst_path)
     parent.mkdir(parents=True, exist_ok=True)
 
     tmp_path = parent / f".{dst_path.name}.{uuid.uuid4().hex}.tmp"
@@ -61,6 +66,8 @@ def atomic_replace_dir(src: str | Path, dst: str | Path) -> None:
     src_str = str(src)
     dst_str = str(dst)
     parent = os.path.dirname(os.path.abspath(dst_str))
+    if os.name == "nt":
+        check_windows_path(Path(dst))
     os.makedirs(parent, exist_ok=True)
 
     base = os.path.basename(dst_str)
@@ -101,6 +108,8 @@ def atomic_write_private(
     dst_path = dst if isinstance(dst, Path) else Path(dst)
     parent = dst_path.parent
 
+    if os.name == "nt":
+        check_windows_path(dst_path)
     if os.name == "posix":
         if dst_path.is_symlink():
             raise SymlinkEscapeError(f"Destination is a symlink: {dst_path}")

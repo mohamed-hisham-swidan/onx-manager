@@ -16,8 +16,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.core.allowlist import CLASS_D_PANEL_KEYS, classify, open_safe_path_fd
+from app.core.allowlist import CLASS_D_PANEL_KEYS, classify
 from app.core.exceptions import ConflictError
+from app.core.safe_paths import open_safe_path_fd
 from app.modules.versioning.domain.lockfile import LockfileV21, parse_lockfile
 from app.modules.versioning.infrastructure.clean_export import _parse_properties, _render_properties
 
@@ -179,7 +180,7 @@ def _properties_digest(raw: bytes) -> str:
 
 
 def _open_regular(root: Path, path: str):
-    fd = open_safe_path_fd(str(root), path, flags=os.O_RDONLY | os.O_NONBLOCK)
+    fd = open_safe_path_fd(str(root), path, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise ConflictError(f"Live source is not a regular file: {path}")

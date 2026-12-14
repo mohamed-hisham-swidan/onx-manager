@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from collections.abc import MutableMapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from app.api.v1.middleware.spa_static import SpaStaticMiddleware
+from app.api.v1.middleware.spa_static import SpaStaticMiddleware, build_content_security_policy
 
 INLINE_SCRIPT = (
     "\n      (function() {\n"
@@ -26,12 +28,12 @@ def _expected_hash(html: str) -> str:
 
 
 async def _call_middleware(mw: SpaStaticMiddleware, path: str) -> tuple[int, dict[str, str], bytes]:
-    sent: list[dict] = []
+    sent: list[MutableMapping[str, Any]] = []
 
-    async def _send(message: dict) -> None:
+    async def _send(message: MutableMapping[str, Any]) -> None:
         sent.append(message)
 
-    async def _receive() -> dict:
+    async def _receive() -> MutableMapping[str, Any]:
         return {"type": "http.request", "body": b"", "more_body": False}
 
     scope = {
@@ -121,6 +123,17 @@ async def test_spa_csp_is_not_added_to_reserved_backend_paths(dist_dir: Path) ->
     assert status == 200
     assert body == b"docs"
     assert "content-security-policy" not in headers
+
+
+def test_csp_equivalent_for_lf_crlf_and_cr_inline_scripts() -> None:
+    lf_html = "<html><head><script>line1\nline2\nline3</script></head></html>"
+    crlf_html = lf_html.replace("\n", "\r\n")
+    cr_html = lf_html.replace("\n", "\r")
+
+    lf_csp = build_content_security_policy(lf_html.encode("utf-8"))
+    assert build_content_security_policy(crlf_html.encode("utf-8")) == lf_csp
+    assert build_content_security_policy(cr_html.encode("utf-8")) == lf_csp
+    assert _expected_hash(lf_html) in lf_csp
 
 
 async def test_missing_bundle_html_also_has_security_headers(tmp_path: Path) -> None:

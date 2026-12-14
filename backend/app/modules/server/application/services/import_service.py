@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
+from app.core.allowlist import validate_canonical_relpath
 from app.core.exceptions import MCSError, ModpackFormatError
+from app.core.safe_paths import check_windows_path, open_safe_path_fd, resolve_windows_path
 from app.modules.server.domain.value_objects import ServerType
 from app.modules.server.infrastructure.fs import FileSystem, local_fs
 from app.modules.versioning.infrastructure.modpack_parser import (
@@ -530,6 +531,8 @@ def _is_symlink_or_device(member: zipfile.ZipInfo) -> bool:
 
 def _safe_extract_zip(zip_path: str | Path, target_dir: str | Path) -> None:
     """Safely extract zip archive preventing Zip Slip, symlinks/devices, and zip bombs."""
+    if os.name == "nt":
+        check_windows_path(Path(target_dir))
     resolved_target = Path(target_dir).resolve()
     with zipfile.ZipFile(str(zip_path), "r") as zf:
         members = zf.infolist()
@@ -594,7 +597,10 @@ def _safe_extract_zip(zip_path: str | Path, target_dir: str | Path) -> None:
         for member in members:
             name = member.orig_filename.removesuffix("/")
             if member.is_dir():
-                (resolved_target / name).mkdir(parents=True, exist_ok=True)
+                if os.name == "nt":
+                    resolve_windows_path(str(resolved_target), name, create_directory=True)
+                else:
+                    (resolved_target / name).mkdir(parents=True, exist_ok=True)
                 continue
             with zf.open(member) as source:
                 fd = open_safe_path_fd(

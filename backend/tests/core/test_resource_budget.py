@@ -42,6 +42,7 @@ from app.modules.server.application.commands.start_server import (
 )
 from app.modules.server.domain.value_objects import LocationType, ServerDeployment
 from app.modules.server.infrastructure.models import ServerModel
+from app.modules.server.infrastructure.providers.base import ServerRuntimeStatus
 from app.modules.server.infrastructure.providers.docker import DockerProvider
 from app.modules.versioning.application.scheduling.admission import admit_branch_runtime
 from app.modules.versioning.infrastructure.branch_runtime_service import (
@@ -242,8 +243,16 @@ class TestHostBudgetAdmissionAndApi:
     @pytest.mark.usefixtures("host_10gb_local")
     async def test_create_start_and_branch_admission_enforce_budget(
         self,
-        tmp_path: Path,  # noqa: ARG002
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.port_allocator._observe_docker_published_bindings",
+            lambda *_args: set(),
+        )
+        monkeypatch.setattr(
+            DockerProvider, "status", AsyncMock(return_value=ServerRuntimeStatus.STOPPED)
+        )
         bus = EventBus()
         with pytest.raises(InsufficientHostResourcesError) as exc_info:
             await CreateServerHandler(bus).handle(

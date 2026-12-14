@@ -63,7 +63,9 @@ _INLINE_SCRIPT_RE = re.compile(
 def _script_hashes(html_bytes: bytes) -> list[str]:
     hashes: list[str] = []
     for match in _INLINE_SCRIPT_RE.finditer(html_bytes):
-        digest = hashlib.sha256(match.group(1)).digest()
+        # HTML parsing normalizes line endings before the browser checks CSP.
+        script = match.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        digest = hashlib.sha256(script).digest()
         hashes.append(f"'sha256-{base64.b64encode(digest).decode('ascii')}'")
     return hashes
 

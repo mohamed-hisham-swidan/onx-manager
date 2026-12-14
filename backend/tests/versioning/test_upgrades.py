@@ -10173,6 +10173,7 @@ def _make_runtime_layout(tmp_path: Path) -> HostStateLayout:
 
 
 @pytest.mark.asyncio
+@_POSIX_ONLY
 async def test_mp21_curseforge_modrinth_outage_resilience_and_override_filter(
     tmp_path: Path,
 ) -> None:

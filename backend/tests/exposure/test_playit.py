@@ -2179,23 +2179,24 @@ async def test_playit_monitor_starting_times_out_with_actionable_error(tmp_path:
         run_dir=tmp_path / "ready-timeout", health_interval=0.01, ready_timeout=0.05
     )
     sup._process = _mock_subprocess(pid=515151)
-    sup._set_status(ExposureStatus.STARTING)
     assert sup.is_running is True
 
-    task = asyncio.create_task(sup._monitor_loop())
-    try:
-        with patch(
-            "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
-            new_callable=AsyncMock,
-            return_value=False,
-        ):
+    clock = SimpleNamespace(monotonic=MagicMock(return_value=10.0))
+    with (
+        patch.object(playit_agent_module, "time", clock),
+        patch.object(playit_agent_module, "_probe_unix_socket", AsyncMock(return_value=False)),
+    ):
+        sup._set_status(ExposureStatus.STARTING)
+        clock.monotonic.return_value += 0.06
+        task = asyncio.create_task(sup._monitor_loop())
+        try:
             await asyncio.wait_for(_wait_for_status(sup, ExposureStatus.ERROR), timeout=2.0)
-        assert "did not become ready" in (sup.error_message or "")
-        assert "socket" in (sup.error_message or "").lower()
-    finally:
-        sup._stop_event.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        finally:
+            sup._stop_event.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert "did not become ready" in (sup.error_message or "")
+    assert "socket" in (sup.error_message or "").lower()
 
 
 class TestPlayitRecoveryClaimAndOrphans:

@@ -141,6 +141,13 @@ def _fake_upgrade_service(row: Any) -> Any:
     )
 
 
+@pytest.fixture
+def manual_upload_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests exercise status validation with a fake CAS, not host capabilities.
+    monkeypatch.setattr("app.api.v1.routers.modpacks_upgrades._require_posix", lambda _msg: None)
+
+
+@pytest.mark.usefixtures("manual_upload_host")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status",
@@ -162,6 +169,7 @@ async def test_manual_upload_rejects_non_uploadable_statuses(status: str) -> Non
     assert upload.read_calls == 0
 
 
+@pytest.mark.usefixtures("manual_upload_host")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["awaiting_manual_uploads", "blocked", "planned"])
 async def test_manual_upload_accepts_uploadable_statuses(status: str) -> None:

@@ -140,6 +140,7 @@ from app.registration import register_handlers
 from tests.helpers import seed_admin_header, seed_principal_api_key, seed_server
 
 pytestmark = pytest.mark.usefixtures("init_test_db")
+_POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="ArtifactCas requires POSIX")
 
 
 async def _auth_header(perms: list[str], roles: list[str] | None = None) -> dict[str, str]:
@@ -657,6 +658,7 @@ class TestLifecycleLocksAndHandlers:
             ).success is True
         assert task.cancelled() or task.done()
 
+    @_POSIX_ONLY
     async def test_delete_server_cascades_host_state_and_frees_dead_cache(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

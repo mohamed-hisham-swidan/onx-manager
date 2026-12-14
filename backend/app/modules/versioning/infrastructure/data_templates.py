@@ -134,6 +134,8 @@ def _iter_class_e_files(source_root: Path) -> list[str]:
 
 
 def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:

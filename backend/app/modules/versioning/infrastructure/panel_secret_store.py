@@ -38,6 +38,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, resolve_host_state_layout
+from app.core.safe_paths import check_windows_path
 from app.modules.versioning.infrastructure.models import PanelIntegrationSecretModel
 from app.modules.versioning.infrastructure.vault_crypto import MasterKek, load_master_kek
 
@@ -212,6 +213,8 @@ def _read_local_key(path: Path) -> bytes:
 
 
 def _load_or_create_local_key(path: Path) -> bytes:
+    if os.name == "nt":
+        check_windows_path(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         return _read_local_key(path)

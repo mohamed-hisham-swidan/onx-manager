@@ -5141,6 +5141,7 @@ class TestCarryingRecoveryWithSwapJournals:
             carried_entries=list(carried),
         )
 
+    @_POSIX_ONLY
     def test_carrying_with_rolled_back_swap_restores_worlds_then_fail_clean(
         self, refresh_env: RefreshTestEnv
     ) -> None:
@@ -5171,6 +5172,7 @@ class TestCarryingRecoveryWithSwapJournals:
         assert (live / "world" / "level.dat").is_file()
         assert not repeat.errors
 
+    @_POSIX_ONLY
     def test_swapping_with_carried_entries_and_rolled_back_swap_restores_worlds(
         self, refresh_env: RefreshTestEnv
     ) -> None:
@@ -5192,6 +5194,7 @@ class TestCarryingRecoveryWithSwapJournals:
         assert (live / "world" / "level.dat").read_text() == "swapping-world"
         assert not summary.errors
 
+    @_POSIX_ONLY
     def test_carrying_with_prepared_unchanged_swap_restores_and_marks_rolled_back(
         self, refresh_env: RefreshTestEnv
     ) -> None:
@@ -5221,6 +5224,7 @@ class TestCarryingRecoveryWithSwapJournals:
         assert (live / "world" / "level.dat").is_file()
         assert not repeat.errors
 
+    @_POSIX_ONLY
     def test_swap_rolled_back_phase_restores_worlds_before_fail_clean(
         self, refresh_env: RefreshTestEnv
     ) -> None:

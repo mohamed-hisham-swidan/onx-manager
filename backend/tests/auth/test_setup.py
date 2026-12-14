@@ -310,8 +310,17 @@ class TestLocalZeroLoginAndVpsLockdown:
                 json={"method": "playit", "desired_state": "ENABLED"},
             )
             assert srv_exp.status_code == 200
-            claim = await loopback.post("/api/v1/exposure/agent/claim")
+            with (
+                patch(
+                    "app.modules.exposure.application.commands.generate_playit_claim_code",
+                    return_value=("abc123def4", "https://playit.gg/claim/abc123def4"),
+                ),
+                patch("app.modules.exposure.application.commands.get_playit_supervisor") as get_sup,
+            ):
+                get_sup.return_value.start = AsyncMock()
+                claim = await loopback.post("/api/v1/exposure/agent/claim")
             assert claim.status_code == 201
+            get_sup.return_value.start.assert_awaited_once()
             assert get_live_settings().panel_bind_host == "127.0.0.1"
 
             # Configuring credentials permanently disables zero-login and requires explicit login

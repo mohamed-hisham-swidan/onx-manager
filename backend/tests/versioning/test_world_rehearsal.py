@@ -543,6 +543,7 @@ async def test_force_upgrade_preflight_disk_error_never_invokes_docker(
 
 
 @pytest.mark.asyncio
+@_POSIX_ONLY
 async def test_branch_readiness_ignores_pre_started_at_done_line(tmp_path: Path) -> None:
     layout = ensure_host_state_layout(AppSettings(host_state_dir=str(tmp_path / "hs")))
     t_old = datetime(2026, 12, 7, 10, 0, 0, tzinfo=UTC)

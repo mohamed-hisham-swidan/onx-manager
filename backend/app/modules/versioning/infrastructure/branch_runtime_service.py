@@ -1214,13 +1214,14 @@ class BranchDestroyResult:
 
 
 def read_branch_rcon_password(runtime: ServerRuntimeModel) -> str:
-    from app.core.allowlist import open_safe_path_fd
+    from app.core.safe_paths import open_safe_path_fd
 
     if not runtime.export_path:
         return ""
     try:
         fd = open_safe_path_fd(
-            str(runtime.export_path), "server.properties", flags=os.O_RDONLY | os.O_NONBLOCK
+            str(runtime.export_path), "server.properties",
+            flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0),
         )
         with os.fdopen(fd, "rb") as stream:
             data = stream.read(1024 * 1024)
@@ -2993,7 +2994,7 @@ class BranchRuntimeService:
             props_path = export_path / "server.properties"
             if props_path.is_file():
                 try:
-                    from app.core.allowlist import open_safe_path_fd
+                    from app.core.safe_paths import open_safe_path_fd
 
                     fd = open_safe_path_fd(str(export_path), "server.properties", flags=os.O_RDONLY)
                     try:

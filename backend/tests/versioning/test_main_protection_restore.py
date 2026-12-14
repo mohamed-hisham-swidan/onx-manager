@@ -829,6 +829,7 @@ async def test_forward_restore_boot_failure_rewinds_to_prior_main_head(
     assert resets[-1] == ("srv-refresh", prior_main_head)
 
 
+@POSIX_ONLY
 def test_lec_gc_retains_history_referenced_keys(tmp_path: Path) -> None:
     layout = _make_layout(tmp_path)
     root = tmp_path / "servers" / "srv-lec-history"

@@ -607,6 +607,7 @@ class _FakeModrinth:
 
 
 class TestModpackUpgradeBytecodeWarnings:
+    @POSIX_ONLY
     async def test_plan_upgrade_warns_for_kept_and_unchanged_base_classes_only(
         self, tmp_path: Path
     ) -> None:

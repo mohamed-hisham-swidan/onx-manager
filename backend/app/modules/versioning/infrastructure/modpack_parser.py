@@ -27,7 +27,6 @@ from app.core.allowlist import (
     CLASS_A_JAR_REGEX,
     SymlinkEscapeError,
     classify,
-    open_safe_path_fd,
     validate_canonical_relpath,
 )
 from app.core.exceptions import (
@@ -39,6 +38,7 @@ from app.core.exceptions import (
     OversizedGitTrackedFileError,
     UnsupportedForgeVersionError,
 )
+from app.core.safe_paths import open_safe_path_fd
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.shared.value_objects import MinecraftVersion
 from app.modules.versioning.domain.lockfile import EnvServer, Origin

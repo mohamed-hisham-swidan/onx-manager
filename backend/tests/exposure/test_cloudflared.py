@@ -1035,6 +1035,8 @@ class TestCloudflareSwitchAwayAndPendingReconcile:
         assert sup.is_running is False
 
         # Switching back with an API token provisions a fresh tunnel.
+        delete_mapping = AsyncMock(return_value=True)
+        monkeypatch.setattr(exposure_commands.AsyncUPnPService, "delete_mapping", delete_mapping)
         reenabled = await SetServerExposureHandler(bus).handle(
             SetServerExposureCommand(
                 server_id="srv-switch",
@@ -1045,6 +1047,7 @@ class TestCloudflareSwitchAwayAndPendingReconcile:
                 acknowledged_warning=True,
             )
         )
+        delete_mapping.assert_awaited_once()
         assert reenabled.data["has_cloudflare_credentials"] is True
         assert reenabled.data["cloudflare_tunnel_id"] == "tun-srv-abc"
         assert client.create_attempts == 2
@@ -1119,17 +1122,21 @@ class TestCloudflaredTokenFileAndRespawn:
             return fd, path
 
         class _FailingStream:
+            def __init__(self, fd: int, _mode: str) -> None:
+                self.fd = fd
+
             def __enter__(self) -> _FailingStream:
                 return self
 
             def __exit__(self, *exc: object) -> bool:
+                os.close(self.fd)
                 return False
 
             def write(self, _data: bytes) -> int:
                 raise OSError("simulated write failure")
 
         monkeypatch.setattr(cloudflared_module.tempfile, "mkstemp", _tracking_mkstemp)
-        monkeypatch.setattr(os, "fdopen", lambda _fd, _mode="wb": _FailingStream())
+        monkeypatch.setattr(os, "fdopen", _FailingStream)
         with pytest.raises(OSError, match="simulated write failure"):
             supervisor._write_token_file(b"token-write-fail")
         assert created and all(not path.exists() for path in created)
@@ -1156,8 +1163,10 @@ class TestCloudflaredTokenFileAndRespawn:
         "interrupt", ["stop-event", "generation"], ids=["stop-event", "generation"]
     )
     async def test_stop_during_respawn_prevents_spawn_after_backoff(
-        self, interrupt: str
+        self, interrupt: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Windows exits immediately; exercise the respawn policy on every runner.
+        monkeypatch.setattr(cloudflared_module, "is_windows", lambda: False)
         supervisor = CloudflaredSupervisor(backoff_base=0.05)
         supervisor._mode = "token_file"
         supervisor._token_secret = b"respawn-token"
