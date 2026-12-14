@@ -111,12 +111,18 @@ Server state is cached in TanStack Query. Shared query keys are defined in `fron
 
 ```typescript
 queryKeys = {
-  servers: { all: ["servers"], list: () => ["servers", "list"], detail: (id) => ["servers", "detail", id] },
-  backups: { all: ["backups"], list: (serverId?) => ["backups", "list", serverId] },
-  plugins: { all: ["plugins"], list: (serverId) => ["plugins", "list", serverId] },
+  servers: {
+    all: ["servers"],
+    list: () => ["servers", "list"],
+    detail: (id, branch?) => branch && branch !== "main" ? ["servers", "detail", id, branch] : ["servers", "detail", id],
+  },
+  backups: { all: ["backups"], list: (serverId?, tier?) => ["backups", "list", serverId, tier] },
+  plugins: { all: ["plugins"], list: (serverId, branch?) => ["plugins", "list", serverId, branch ?? "main"] },
   auth:    { me: ["auth", "me"], apiKeys: ["auth", "api-keys"] },
   users:   { all: ["users"], list: () => ["users", "list"], detail: (id) => ["users", "detail", id] },
-  monitoring: { metrics: (serverId?) => ["monitoring", "metrics", serverId] },
+  monitoring: { metrics: (serverId?, branch?) => branch && branch !== "main"
+    ? ["monitoring", "metrics", serverId, branch]
+    : ["monitoring", "metrics", serverId] },
   console: { history: (serverId) => ["console", "history", serverId] },
   settings: { all: ["settings"] },
 }
@@ -167,7 +173,7 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/backups` | `AppShell` → `BackupListPage` | Backup table, create/restore/schedule |
 | `/plugins` | `AppShell` → `PluginListPage` | Global plugin view, install/enable/disable |
 | `/plugins/marketplace` | `AppShell` → `PluginMarketplacePage` | Modrinth catalog: Plugins, Mods, and Modpacks |
-| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Project details and JAR installation; the Modpack detail handoff is incomplete |
+| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Project details, JAR installation, and Create Server handoff for Modpacks (`ModpackVersionModal`) |
 | `/marketplace` | `AppShell` → `PluginMarketplacePage` | Alias for `/plugins/marketplace` |
 | `/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Alias for `/plugins/marketplace/:projectId` |
 | `/servers/:serverId/{mods,plugins}/marketplace` | `ServerShell` → `PluginMarketplacePage` | Type-locked scoped catalog; requires add-on management |
@@ -210,7 +216,9 @@ For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#
 
 Live and branch targets share `ServerConsole`. **Clear** advances the visible-log boundary without deleting history; **Show All Logs** restores it. **Copy** and **Download** use the active filters on the current stream.
 
-The shipped Console has a wide-screen vitals rail; the operation drawer reserves desktop width and may collapse the left nav. The [D08 terminal-first target](../design/TEMPLATES.md#2-server-console--live-overview-template) reverses that priority: full available terminal width by default at 1366px, dockable vitals, pinned identity/branch/power/readiness and a non-reflowing Inbox. Navigation-only search and profiling precede virtualization.
+The [Console layout](../design/TEMPLATES.md#2-server-console--live-overview-template) stays available for unprovisioned, stopped, starting, running and crashed branches. Before provisioning, the left toolbar’s **Data Template** selector shares state with the header’s **Start** action. Choose **Fresh World** or a saved template. A provisioned branch resumes its existing data.
+
+Branch polling scopes **Runtime Info**, status and chart samples to the selected branch. CPU and RAM can appear during startup; TPS and online players depend on RCON after readiness. Uptime comes from the branch runtime, not the metrics series. Reconnect and backfill merge overlapping log lines. Auto-scroll follows the bottom only while the reader is following the stream; reading earlier output should not jump on every update.
 
 ## WebSocket Integration
 

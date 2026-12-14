@@ -19,4 +19,4 @@ Native installations should not depend on users picking a Python version with co
 - The installed panel does not depend on a system-wide Python version change.
 - First-time setup may download runtimes. If automatic `cloudflared` provisioning fails, install it before using Cloudflare tunnels.
 
-Use the documented, qualified platform and upgrade paths; portable dependencies do not imply arbitrary host or Electron support. Remote profiles follow the scheduled trust policy in [ADR-0018](0018-electron-desktop-shell-and-supervision.md).
+Use the documented, qualified platform and upgrade paths; portable dependencies do not imply arbitrary host or Electron support. Remote profiles follow the trust policy in [ADR-0018](0018-electron-desktop-shell-and-supervision.md).

@@ -19,4 +19,4 @@ Many operators do not need Git. Operators who manage versioned configuration and
 - Native Windows can run Simple servers or connect remotely to a POSIX panel for Advanced Mode.
 - Operators who want versioning on an imported server must convert it after import.
 
-Saved revisions and live edits are distinct when changing modes; the scheduled preview and conflict contract is in [ADR-0014](0014-modpack-cas-and-clean-replacement.md).
+Saved revisions and live edits are distinct when changing modes; the preview and conflict contract is in [ADR-0014](0014-modpack-cas-and-clean-replacement.md).

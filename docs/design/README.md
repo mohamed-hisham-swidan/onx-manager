@@ -28,7 +28,7 @@ frontend/
 │   │   ├── layout/              # Shared navigation (TopBar, Sidebar)
 │   │   └── ui/                  # Shared design primitives (Modal, Button, etc.)
 │   ├── layouts/                 # Application shells (AppShell, ServerShell)
-│   ├── operations/              # Global long-running background task drawer & stepper
+│   ├── operations/              # Global long-running operation modal & stepper
 │   ├── server_manager/
 │   │   ├── components/          # Domain-specific components
 │   │   │   ├── versioning/      # Decomposed Git-like versioning sub-components
@@ -51,7 +51,7 @@ docs/design/
 ├── TEMPLATES.md                 # 7 Standard page templates & layout guidelines
 ├── PRIMITIVES.md                # Shared UI primitives API & accessibility
 ├── BRAND.md                     # Logo lockup, typography, voxel art, legal disclaimers
-└── MINECRAFT-FLAVOR-GUARDRAILS.md# IP boundaries & abstract voxel guidelines
+└── MINECRAFT-FLAVOR-GUARDRAILS.md # IP boundaries & abstract voxel guidelines
 ```
 
 ---

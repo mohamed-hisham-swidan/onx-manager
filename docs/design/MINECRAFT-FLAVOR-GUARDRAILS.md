@@ -59,5 +59,5 @@ Every public surface of ONX Manager must present the standard legal disclaimer:
 
 ### Placement Requirements:
 1. **Sidebar Navigation**: Rendered at the bottom of the navigation drawer in `frontend/src/components/layout/Sidebar.tsx`.
-2. **Authentication Screens**: Place the disclaimer in a muted footer; Login and Register do not yet render it.
+2. **Authentication Screens**: Place the disclaimer in a muted footer on Login and Register.
 3. **Documentation & README**: Clearly stated in the project introductory documentation.

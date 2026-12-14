@@ -4,7 +4,7 @@
 2. **[Docker Compose with DooD](#option-2-docker-compose-with-dood)**: run the panel in containers with opt-in access to host Docker.
 3. **[Desktop App](#option-3-desktop-app)**: launch an installed Local Panel or connect to a Remote VPS.
 
-Linux with Docker Engine and Windows with Docker Desktop (WSL 2, Linux containers, Simple Mode) are the native deployment paths. Advanced Mode is not supported on native Windows; a Windows client can manage a supported remote Linux panel. DooD is opt-in, with Linux host Docker as the reference; Docker Desktop bind/network behavior, rootless Docker and SELinux configurations are not established equivalents. macOS has source/install paths and limited CI smoke coverage, not verified deployment parity or a signed desktop release. The base Compose stack without DooD is panel-only, and SQLite is the supported deployment database.
+Simple Mode runs on Linux, Windows and macOS with Docker. Advanced Mode requires a POSIX backend for Git, CAS and isolated branches. A native Windows backend supports Simple Mode only; Windows clients can manage a remote Linux panel. Use Docker Engine on Linux or Docker Desktop with Linux containers on Windows or macOS. Linux is the reference for opt-in DooD. Docker Desktop bind/network behavior, rootless Docker and SELinux configurations are not established equivalents. macOS source support does not imply signed desktop releases or full deployment testing. SQLite is the supported database.
 
 ## Access and First-Run Matrix
 
@@ -27,21 +27,19 @@ The token is single-use and expires after 30 minutes by default. Get it from `on
 
 ## Option 1: Native Installer
 
-From a release checkout on Linux (`install.sh` also has a macOS path; see platform scope above):
+From the root of the `0.1.1` source checkout on Linux (`install.sh` also has a macOS path):
 
 ```bash
-git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
-cd onx-manager
 ./install.sh --mode=vps --yes
 ```
 
 With no flags, `./install.sh` prompts for a deployment profile (default: `vps`). With `--yes` or no usable terminal, it selects `vps` unless you supply `--mode`. When creating a new `.env`, `--mode=vps` writes `0.0.0.0` and `--mode=local` writes `127.0.0.1`; the installer leaves an existing bind setting unchanged.
 
-On Windows, extract the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip) and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.0`; see [Windows Docker Desktop setup](getting-started.md#windows-docker-desktop). Fetching the [tagged `install.sh`](https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/v0.1.0/install.sh) alone does not pin an install: the script fetches `master` by default when there is no local source checkout.
+On Windows, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from the same checkout or extracted source archive. See [Windows Docker Desktop setup](getting-started.md#windows-docker-desktop). Use the complete source tree: downloading a single installer does not pin the application version.
 
 The native installers provision Python 3.12 via `uv`, build the SPA for FastAPI to serve, and run `alembic upgrade head`. `install.sh --mode=vps` can install `onx-manager.service` on Linux with systemd. It sets `WorkingDirectory=${INSTALL_DIR}/backend` and, when creating `.env`, writes the absolute SQLite URL `ONX_DATABASE_URL=sqlite+aiosqlite:///${BACKEND_DIR}/data/onx.db`.
 
-The current checkout's native installers accept system Node major 20 or newer with npm, or provision portable Node 22. The `v0.1.0` tag accepted major 18 or newer; neither check guarantees compatibility with the locked dependencies. Use Node 22.13+ within 22.x, or see the [exact frontend test floor](DEVELOPMENT.md#prerequisites). Interactive installs on the current checkout update progress on one line. To stream full output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
+The current checkout's native installers accept system Node major 20 or newer with npm, or provision portable Node 22. A major-version check does not guarantee compatibility with the locked dependencies. Use Node 22.13+ within 22.x, or see the [exact frontend test floor](DEVELOPMENT.md#prerequisites). Interactive installs on the current checkout update progress on one line. To stream full output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
 
 The native CLI supports `onx start`, `stop`, `restart`, `status`, `logs`, `open` and `update`. The shell shim also exposes `onx version` as an alias for `onx update status`.
 
@@ -52,9 +50,9 @@ The native CLI supports `onx start`, `stop`, `restart`, `status`, `logs`, `open`
 
 ## Option 2: Docker Compose with DooD
 
-Use Docker with Compose v2.24+ (the base file uses long `env_file` syntax). The panel builds from source; no prebuilt panel image is published for `v0.1.0`. The base `docker-compose.yml` alone runs the UI/API without host Docker access and cannot start Minecraft servers.
+Use Docker with Compose v2.24+ (the base file uses long `env_file` syntax). The panel builds from source. The base `docker-compose.yml` alone runs the UI/API without host Docker access and cannot start Minecraft servers.
 
-Start from the tagged clone above or the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip) extracted to `onx-manager-0.1.0`. Copy `.env.example` to `.env` if it does not already exist. Add `ONX_HOST_DATA_DIR` to `.env` with the **absolute host path** to the servers directory, e.g. `ONX_HOST_DATA_DIR=/opt/onx-manager/backend/data/servers`. In PowerShell with Docker Desktop, use forward slashes, e.g. `C:/onx-manager/backend/data/servers`. See the [copy/paste setup](getting-started.md#option-2-docker-compose-with-dood). Keeping the value in `.env` makes the override work from new terminals.
+Start from the same `0.1.1` source tree. Copy `.env.example` to `.env` if it does not already exist. Add `ONX_HOST_DATA_DIR` to `.env` with the **absolute host path** to the servers directory, e.g. `ONX_HOST_DATA_DIR=/opt/onx-manager/backend/data/servers`. In PowerShell with Docker Desktop, use forward slashes, e.g. `C:/onx-manager/backend/data/servers`. See the [copy/paste setup](getting-started.md#option-2-docker-compose-with-dood). Keeping the value in `.env` makes the override work from new terminals.
 
 > [!CAUTION]
 > DooD mounts `/var/run/docker.sock`: the backend container has root-equivalent access to the host. Keep the panel off untrusted networks unless protected by TLS, authentication, and network controls. Keep **`--workers 1`** if customizing startup.
@@ -113,7 +111,7 @@ Set `ONX_PANEL_ORIGIN=https://panel.example.com` on the backend to pin that orig
 - **Native Linux:** Bind the backend to `127.0.0.1` with the `vps` profile; serve the built SPA from that backend. Terminate TLS at host Nginx and proxy `/` (including API and WebSocket paths) to the backend's loopback port.
 - **Compose:** Proxy to the frontend Nginx, not directly to `backend:8000`. For host Nginx, bind the frontend publish to loopback in deployment configuration; for a containerized edge, remove the frontend host publish and expose only the edge. The backend remains private on the Compose service network.
 
-The edge must replace client forwarding headers with canonical `Host`, scheme and client metadata. The bundled frontend preserves the supplied `X-Forwarded-Proto`, falling back to its own scheme when absent. Restrict direct access to the frontend behind TLS, and configure backend trust only for the intended proxy hops. Forward WebSocket upgrades over HTTP/1.1. Check limits at **every** proxy (bundled body limit `1024m`; modpack inspection read timeout `660s`). Verify setup, login, API, WSS reconnect and uploads through the canonical origin.
+The edge must replace client forwarding headers with canonical `Host`, scheme and client metadata. Because the bundled Compose Nginx listener runs on plain HTTP and sets `X-Forwarded-Proto $scheme`, an outer TLS proxy must set `X-Forwarded-Proto https` and proxy directly to the backend (or terminate TLS on the edge container itself) rather than routing through the plaintext HTTP listener. Restrict direct access to the panel behind TLS, and configure backend trust only for the intended proxy hops. Forward WebSocket upgrades over HTTP/1.1. Check limits at **every** proxy (bundled body limit `1024m`; modpack inspection read timeout `1860s`; modpack install read timeout `7260s`). Verify setup, login, API, WSS reconnect and uploads through the canonical origin.
 
 For a host Nginx edge, put the following in the `http` context. The upstream shown is native; for host Nginx in front of Compose, use the **loopback-published frontend** port instead. Install a certificate for the canonical hostname before enabling the listener.
 
@@ -158,7 +156,7 @@ Private ingress is not an offline deployment. Installation/builds fetch dependen
 
 ## Option 3: Desktop App
 
-The [desktop app](../desktop/README.md) connects to a **Remote VPS** without a local installation, or opens a native install as the **Local Panel**. The Desktop App does not replace the native installer. On Windows, **ONX Manager (Web)** opens the panel in a browser.
+The [desktop app](../desktop/README.md) connects to a **Remote VPS** without a local installation, or opens a native install as the **Local Panel**. Closing the window or switching to a Remote VPS leaves the Local Panel running in the background; use **Stop Panel** in the launcher or **Stop Local Panel and Quit** in the system tray for an explicit shutdown. The Desktop App does not replace the native installer. On Windows, **ONX Manager (Web)** opens the panel in a browser.
 
 ## Upgrading
 
@@ -174,6 +172,11 @@ Compose does not participate in native update. Linux/Windows update and rollback
 
 **Panel Exposure** or a non-loopback panel bind requires Owner credentials. **Server Exposure** can be managed by an authorized operator even on a passwordless Local Panel; the UI warns about disabled online mode or whitelist. **Off** disables the managed provider route, not Docker's published bind: direct, LAN or router access may still work. Provider state does not prove external TCP, UDP or HTTP reachability.
 
+- **Playit.gg:** An unexpected crash of `main` keeps its owned tunnel allocation and hostname for restart. An allocated route is not a running server. The Java test resolves Minecraft TCP SRV records; if DNS is still propagating, wait and retry before replacing a tunnel.
+- **Branches:** Stopping a branch defers enabled exposure to `PENDING_START`. On resume, ONX reconciles Playit against the current allocated port. If the game port changes for managed **Cloudflare TCP** ingress, the route fails closed with `INGRESS_CHANGED`. Reconfigure ingress. The connector credential cannot rewrite the remote ingress and ONX does not keep a privileged Cloudflare API token for this purpose.
+- **Port forwarding:** UPnP uses `miniupnpc`. Router mappings, Docker publication and an application actually listening are separate checks.
+- **Access policy:** The export respects the branch’s `white-list` and `enforce-whitelist` values. Exposure warnings read the branch worktree’s `server.properties`, including `white-list`. Pending changes may not yet describe the running container. Restart with the intended commit before opening access.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -181,6 +184,7 @@ Compose does not participate in native update. Linux/Windows update and rollback
 | `ONX_DEPLOYMENT_PROFILE` | `vps` | Panel UI profile (`vps` or `local`) |
 | `ONX_PANEL_PORT` | `80` | Frontend host port in base Compose; there is no base API host mapping. |
 | `ONX_PANEL_BIND_HOST` / `ONX_PANEL_BIND_PORT` | `127.0.0.1` / `8000` | Uvicorn bind address and port. A new installer `.env` uses `0.0.0.0` for `vps` and `127.0.0.1` for `local`; `docker-compose.yml` sets `0.0.0.0` inside the container. |
+| `ONX_PANEL_ORIGIN` | *(unset)* | Canonical HTTPS panel origin (e.g. `https://panel.example.com`, no path/trailing slash) for browser sessions and invite links |
 | `ONX_STATIC_DIR` | Auto-detects `frontend/dist` when available | Path to built SPA; `off` disables backend static serving |
 | `ONX_DATABASE_URL` | `sqlite+aiosqlite:///data/onx.db` (`sqlite+aiosqlite:////app/data/onx.db` in Compose) | SQLite deployment URL. PostgreSQL URLs are recognized, but the release migration chain is SQLite-specific; see [Database Architecture](architecture/DATABASE.md). |
 | `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` | Auto-generated file if not configured | RSA signing key; generated files use mode `0600` on POSIX |
@@ -244,7 +248,7 @@ docker compose -f docker-compose.yml -f docker-compose.dood.yml build && docker 
 
 ## Database Migrations & Compatibility Floor
 
-**This `0.1.0` development checkout requires Alembic revision `b1e2100000039`**, enforced fail-closed at app startup. The historical tag has a different floor.
+**This `0.1.1` development checkout requires Alembic revision `b1e2100000039`**, enforced fail-closed at app startup. The historical tag has a different floor.
 
 - The Docker startup command and both native installers run `alembic upgrade head` before the app starts. For local backend startup, `launcher.py` and Electron run `app.core.persistence.reconciler`. Backend app startup itself checks the revision; it does not migrate it.
 - For manual upgrades, stop the app and use the backend virtual environment:

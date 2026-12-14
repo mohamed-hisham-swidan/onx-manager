@@ -13,7 +13,7 @@ The shipped ONX Manager mark is authoritative: two diagonal strokes and a centra
 2. **Mark Only (`variant="mark"`)**: X-and-ring without text.
 3. **Wordmark Only (`variant="wordmark"`)**: Pure typographical wordmark for dense inline text contexts.
 
-**D09 target, not shipped:** use one visual identity across Login, Register, Setup, Invite and the Electron launcher. Lead with the mark, keep optional original voxel art subordinate, and keep the launcher’s connection and startup states legible in the shared visual language. Today the launcher uses its own fixed-dark palette; public Login/Register do not yet render the required disclaimer.
+Use one visual identity across Login, Register, Setup, Invite and the Electron launcher. Lead with the mark, keep optional original voxel art subordinate, and make connection and startup states legible.
 
 ---
 

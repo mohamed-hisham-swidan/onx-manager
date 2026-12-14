@@ -7,24 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-14
+
 ### Added
 
-- **Modpacks** tab in the global Marketplace. Install a Modrinth pack into a new server, or use the shared picker to browse Modrinth and drop in a local `.mrpack` or CurseForge `.zip`.
+- One branch **Console** covers **Unprovisioned**, **Stopped**, **Starting**, **Running** and **Crashed**. Choose **Fresh World** or a saved **Data Template** inline before using **Start** in the header. Live metrics include CPU, RAM, TPS, players and uptime.
+- Edit **Settings**, **Files → Configs** and **Plugins/Mods** on a running non-main branch. `RepoLeaseManager` serializes worktree edits. The restart notice (`LiveSyncBanner`) flags pending changes; restarting syncs the selected commit and preserves branch worlds.
+- **Modpack Install** runs as a tracked background operation. Browse Modrinth in the Marketplace’s **Modpacks** tab or select a local `.mrpack` or CurseForge `.zip`.
 - **Change Version** runs in the background by default in the panel, with six progress stages for live upgrades, including **Back up the server and merge changes** (`BACKUP_AND_MERGE`). Resolve merge conflicts in the wizard.
 - **World rehearsal** for forward Minecraft upgrades in Advanced Mode test sandboxes. The opt-in `--forceUpgrade` pre-pass checks chunk conversion on an isolated copy; chunk and region errors also fail the startup-log health check.
 - Live CPU and RAM metrics while Minecraft is still starting.
-- Electron **Local Panel** controls: a one-time install command with **Copy Command**, a **Stop** button to cancel startup or stop the running panel before switching to **Remote VPS**, and a saved **Start Local Panel automatically** toggle.
+- The desktop launcher can copy the install command and remember **Start Local Panel automatically**. Closing the window or switching to **Remote VPS** leaves the Local Panel running. Use **Stop Panel** to cancel startup or stop it, or **Quit & Stop Local Panel** in the tray to exit both.
+- Six semantic skins share 63 `@theme inline` color aliases (61 base palette tokens plus the 2-token solid danger pair). Open operation details on demand in a centered dialog (`OperationDetailsModal`).
 
 ### Changed
+
+- `main` is unprotected by default. Enable protection explicitly. Restores create new commits instead of rewinding history.
+- UPnP port forwarding now uses `miniupnpc`.
+- Electron 45.6.1 isolates the in-memory launcher from persistent Local Panel and per-profile Remote VPS partitions.
+- SQLite uses WAL with foreign keys enforced at schema revision `b1e2100000039`. The route contract covers 226/226 routes (225 HTTP + 1 WebSocket).
 
 - **Create Server** has a dedicated **Modpack** path that requires selecting and installing a pack. The installer opens automatically after asynchronous Forge or NeoForge provisioning. Forge creation now offers Minecraft 1.17.1–1.20.1 only.
 - New modpack servers default to 4–6 GB of RAM when the host has room. The pack name fills the editable MOTD without changing the server name, and a valid pack icon becomes the server icon.
 - Routine Stop, add-on Uninstall, and backup schedule deletion use a two-click **Sure?** confirmation instead of a blocking dialog.
 - The unified console retains its filters and display state when navigating away. **Clear** hides logs without bringing back older lines on repeat clicks; **Show All Logs** restores hidden history.
-- Native installers show updating single-line progress by default; use `--verbose` or `-VerboseOutput` for full command output. The minimum is Node.js 20, and the Windows browser shortcut is named **ONX Manager (Web)**.
+- Native installers show updating single-line progress by default; use `--verbose` or `-VerboseOutput` for full command output. The minimum is Node.js 20.19+ (20.x) or 22.13+ (22.x), and the Windows browser shortcut is named **ONX Manager (Web)**.
 
 ### Fixed
 
+- `RuntimeSupervisor` reattaches to running containers at panel startup. `MetricsCollector` continuously detects unexpected exits on `main` and branches without racing lifecycle leases.
+- The Console stops replaying logs from dead containers, removes duplicate lines and avoids repeated scroll jumps.
+- Branch exports respect `white-list` and `enforce-whitelist` in `server.properties`. **Runtime Info** and add-on **Config** resolve against the selected branch instead of `main`.
+- Playit preserves the `main` hostname after a crash and allows time for SRV records to propagate. Stopped branches defer exposure (`PENDING_START`) and sync the game port on start.
+- Archive timeouts scale with size. Change Version verifies recovery data before changing the live server and automatically rolls back if the five-check Health Gate fails.
 - Live and branch servers use Docker’s `.State.StartedAt` and `docker logs --since` for readiness, so a previous boot’s logs no longer mark a starting server **Online**.
 - The Health Gate checks the reported Minecraft version against `target_mc`. Cross-version or cross-loader upgrades no longer reuse the old loader build and hit stale-build 404s. NeoForge `1.20.1-*` builds and automatic Fabric loader cache creation resolve correctly.
 - Forge and NeoForge mods with `displayTest = "NONE"` are no longer misclassified as client-only. Compatibility matrices omit `#optional:` rows for uninstalled dependencies.
@@ -32,6 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Modpack downloads time out and retry across available mirrors instead of getting stuck. The Marketplace only lists Modrinth modpacks that support servers.
 - Console parsing recognizes `[INFO]` correctly. **Copy** and **Download** use the current filtered output, including live lines.
 - Windows installation retries moving portable Node.js files held by Defender and falls back to copying them.
+
+### Security
+
+- Browser sessions use `HttpOnly; SameSite=Lax; Secure` cookies and CSRF protection. Refresh tokens rotate atomically; reuse revokes the session. Single-use WebSocket tickets expire after 30 seconds.
+- `onx_` API keys grant only the intersection of the user's permissions and the key's scope. VPS setup hands off to `/login` after bootstrap token use. Compose keeps backend ingress private.
+- Redact `rcon.password` in `server.properties`. Downloads use a 20-host allowlist with redirect and DNS validation to prevent SSRF.
+- File operations guard against symlink and path-swap races with `O_NOFOLLOW` and `dir_fd` on POSIX and `safe_paths.py` checks for reparse points and junctions on Windows.
+- Cloudflare TCP uses connector-only credentials and fails closed with `INGRESS_CHANGED` when the game port no longer matches the configured ingress.
 
 ## [0.1.0] - 2026-11-26
 

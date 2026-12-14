@@ -10,7 +10,7 @@ Desktop users should be able to run a local backend or connect to a remote panel
 
 ## Decision
 
-- Load the shared web app in Electron. Restrict privileged IPC to the bundled launcher and check the origin of navigation. Supervise the local backend and tear down its process tree on stop, quit, or switch to a remote panel.
+- Load the shared web app in Electron. Restrict privileged IPC to the bundled launcher and check the origin of navigation. Supervise the local backend, keep it running in the background across window close and Remote VPS switches, and tear down its process tree on explicit stop (**Stop Panel**) or full shutdown (**Stop Local Panel and Quit**).
 - Use `uvicorn --loop asyncio` in bundled launch paths. Return to the launcher with logs and a restart action after a nonzero or signalled backend crash. Treat a clean exit with code `0` as stopped.
 - Electron **45.6.1** separates the privileged launcher from the sandboxed panel. The windows and preloads are distinct; the launcher uses an in-memory partition and Local Panel and each saved remote profile use separate persistent partitions.
 
@@ -25,6 +25,6 @@ Desktop users should be able to run a local backend or connect to a remote panel
 
 ## Connection Lifecycle
 
-One current intent coordinates start, stop, connect and switch. Intentional Stop during DB reconciliation ends as stopped. Commit a remote connection only after canonical HTTPS validation and panel load, with normal certificate trust. **Switch Connection** can stop the Local Panel backend without stopping its games. The copied Linux Local install command includes `--mode=local`.
+One current intent coordinates start, stop, connect and switch. Intentional Stop during DB reconciliation ends as stopped. Commit a remote connection only after canonical HTTPS validation and panel load, with normal certificate trust. **Switch Connection** leaves the Local Panel running in the background; operators shut it down explicitly via **Stop Panel** or tray **Stop Local Panel and Quit** without stopping running Minecraft servers. The copied Linux Local install command includes `--mode=local`.
 
 See [ADR-0022](0022-cookie-sessions-csrf-and-ws-tickets.md) and [ADR-0023](0023-https-ingress-private-api-and-async-operations.md).

@@ -24,6 +24,18 @@ Container liveness comes from Docker rather than a host PID. While the backend i
 
 Persisted status, Docker liveness and readiness are separate facts. An unavailable daemon does not prove absence. Startup recovery replays durable swap journals or fences the affected server as `RECOVERY_REQUIRED` rather than discarding an ambiguous tree. See [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md).
 
+### Continuous exit detection
+
+Startup reconciliation reattaches `RuntimeSupervisor` in running-watch mode for verified, already-running main containers. `MetricsCollector` also requests a Docker liveness check when an expected container disappears from a successful stats sweep. Missing statistics, a failed Docker call or log EOF alone do not prove a crash.
+
+For `main`, an active lifecycle lease suppresses the competing exit check during **Stop** or **Restart**. A confirmed unexpected exit transitions the server to crashed and emits `ServerCrashedEvent`. Non-main reconciliation checks the individual container, accounts for an intentional stop, records the branch outcome and publishes `BranchRuntimeStoppedEvent` without marking `main` crashed. The Docker log producer exits on confirmed termination instead of repeatedly attaching with `--tail`.
+
+### Non-main branch restarts
+
+While the branch runs, ordinary configuration and add-on edits go to its worktree. A pending-restart notice distinguishes saved changes from the deployed revision. On a normal restart the stopped runtime refreshes tracked files and add-ons from the latest committed revision, retaining the branch’s world and other mutable Class-C data. Commit changes first; a dirty worktree is not the running revision. Destroying the runtime or replacing its data template is different from a normal restart.
+
+Stop the branch before deleting or archiving it, changing its version or installing a modpack. See [exposure on stop, crash and resume](../DEPLOYMENT.md#panel-and-game-exposure).
+
 Ordinary panel shutdown leaves games running. Owner-only **Safe Drain / Stop All** previews main runtimes and rechecks confirmed identities before stopping them. An unknown or failed result is unresolved. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md).
 
 Confirm the discovered world inventory before import or protected capture; add supported custom roots for plugin-managed worlds instead of assuming the default `world` directory. A missing required root is not a new world to initialize. Review explicit backup/template delete-or-archive choices when deleting a server. Investigate unknown liveness, ambiguous ownership and pinned recovery data before orphan cleanup.

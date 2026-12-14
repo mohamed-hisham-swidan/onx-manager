@@ -12,7 +12,7 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `IconButton` | `Button.tsx` | Compact icon-only button. Requires explicit `aria-label` for screen reader accessibility. |
 | `Chip` | `Chip.tsx` | Metadata label with optional click or removal behavior; not a link. |
 | `StatusBadge` | `StatusBadge.tsx` | Server status text with an optional colored dot. |
-| `LoaderBadge` | `LoaderBadge.tsx` | Software / engine pill (Paper, Purpur, Fabric, Forge, NeoForge, Spigot, Vanilla). |
+| `LoaderBadge` | `LoaderBadge.tsx` | Software / engine pill (Paper, Purpur, Folia, Fabric, Forge, NeoForge, Spigot, Quilt, Vanilla). |
 | `PageHeader` | `PageHeader.tsx` | Consistent layout header with title, subtitle, breadcrumbs, and right-aligned actions. |
 | `Pagination` | `Pagination.tsx` | Accessible page switcher with Prev/Next buttons, active page indicators, and ellipses. |
 | `Banner` | `Banner.tsx` | Contextual notification bar with success, warning, danger, and info variants. |
@@ -31,6 +31,8 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `ViewModeToggle` | `ViewModeToggle.tsx` | Grid/list view switch with optional `localStorage` persistence. |
 | `InlineConfirmButton` | `InlineConfirmButton.tsx` | Two-stage inline confirmation for scoped actions. |
 | `FullAreaDropOverlay` | `FullAreaDropOverlay.tsx` | Host-area drop target and feedback for file uploads; not a modal. |
+| `BrandIcon` | `BrandIcon.tsx` | Offline SVG brand-mark registry for integrations and platform badges (Playit, Cloudflare, Modrinth, GitHub, Docker, etc.). |
+| `FilterPopover` | `FilterPopover.tsx` | Accessible popover menu for multi-facet list and catalog filtering. |
 
 `Chip` accepts `label`, `icon`, `variant`, `size` (`xs`, `sm`, `md`), `onRemove`, `onClick`, `selected` and `className`.
 
@@ -95,7 +97,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
   - **Shared Body Scroll Lock (`useBodyScrollLock`)**: `Modal` and the mobile sidebar use a ref-counted body scroll lock; `ConfirmDialog` composes `Modal`, so it shares that lock without acquiring one independently.
   - **ConfirmDialog Focus Safety**: For `variant="danger"`, initial focus is placed on the Cancel button to protect against accidental confirmation via Enter/Space. Non-danger variants (`warning`, `info`) keep initial focus on the Confirm button.
 
-**D09 target, not shipped:** coordinate overlays so only the topmost blocking layer handles Escape and Tab/Shift+Tab, and restore focus to the correct trigger or a safe fallback. The dialogs currently attach independent window listeners. Preserve dirty drafts and bind confirmations to the original scope before polishing overlays; ensure the editor's Tab behavior also provides a keyboard exit.
+Only the topmost blocking overlay should handle Escape and Tab/Shift+Tab. Restore focus to its trigger or a safe fallback. Preserve dirty drafts and bind confirmations to the original server and branch.
 
 #### Pending-Guard Protocol
 When a mutation or asynchronous action is in-flight within a modal:

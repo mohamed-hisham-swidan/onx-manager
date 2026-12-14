@@ -4,9 +4,9 @@
 
 | Layer | Framework | Tracked Test Files | Location | Run Command |
 |---|---|---|---|---|
-| Backend (unit + integration + lifecycle) | `pytest` + `pytest-asyncio` | **62 `test_*.py` files** across 9 suites | `backend/tests/` | `cd backend && pytest` |
-| Frontend (component + unit) | Vitest + `jsdom` | **136 `*.test.ts(x)` files** across 10 directories | `frontend/src/**/*.test.*` | `cd frontend && npm test` |
-| Desktop (Electron wrapper) | `node --test` | **5 `*.test.mjs` files** | `desktop/src/test/*.test.mjs` | `cd desktop && npm test` |
+| Backend (unit + integration + lifecycle) | `pytest` + `pytest-asyncio` | **91 `test_*.py` files** across 12 suites + root regression | `backend/tests/` | `cd backend && pytest` |
+| Frontend (component + unit) | Vitest + `jsdom` | **145 `*.test.ts(x)` files** across `frontend/src/` | `frontend/src/**/*.test.*` | `cd frontend && npm test` |
+| Desktop (Electron wrapper) | `node --test` | **6 `*.test.mjs` files** | `desktop/src/test/*.test.mjs` | `cd desktop && npm test` |
 
 > Backend lint is enforced as a **Ruff baseline regression gate** — new violations fail CI while the pre-existing baseline remains tracked in `backend/ruff-baseline.json` (see `scripts/check-ruff-baseline`).
 
@@ -52,16 +52,20 @@ Shared fixtures and helpers live in `backend/tests/` alongside these suites:
 
 | Suite | Files |
 |---|---:|
-| [`auth/`](../backend/tests/auth/) | 6 |
-| [`backups/`](../backend/tests/backups/) | 3 |
-| [`core/`](../backend/tests/core/) | 7 |
-| [`exposure/`](../backend/tests/exposure/) | 5 |
+| `backend/tests/` (root regression) | 1 |
+| [`api/`](../backend/tests/api/) | 7 |
+| [`auth/`](../backend/tests/auth/) | 8 |
+| [`backups/`](../backend/tests/backups/) | 4 |
+| [`core/`](../backend/tests/core/) | 11 |
+| [`exposure/`](../backend/tests/exposure/) | 7 |
 | [`files/`](../backend/tests/files/) | 4 |
+| [`monitoring/`](../backend/tests/monitoring/) | 1 |
 | [`plugins/`](../backend/tests/plugins/) | 6 |
 | [`realtime/`](../backend/tests/realtime/) | 2 |
-| [`servers/`](../backend/tests/servers/) | 12 |
-| [`versioning/`](../backend/tests/versioning/) | 17 |
-| **Total** | **62** |
+| [`servers/`](../backend/tests/servers/) | 17 |
+| [`versioning/`](../backend/tests/versioning/) | 22 |
+| [`websocket/`](../backend/tests/websocket/) | 1 |
+| **Total** | **91** |
 
 ### How to Write Tests
 
@@ -82,7 +86,7 @@ and isolate server data in a temporary directory. Tests marked `no_isolated_db`
 manage their own engine and database; use a temporary database, never the live
 panel database.
 
-The current suite is not fully hermetic: the normalized MRPack API test can reach the real Modrinth client through the parser even when other paths use `fake_modrinth`. Inject `fake_modrinth` at the parser/provider boundary in new isolated tests and fail on unexpected external HTTP. Keep deliberate provider integration in separate opt-in checks. Wave 3 will close the existing fixture gap and replace real retry sleeps with controlled clocks or event barriers where timing is not the contract.
+Keep parser tests offline by injecting `fake_modrinth` at the provider boundary. Fail on unexpected external HTTP. Keep deliberate provider integration in separate opt-in checks and use controlled clocks or event barriers for retries.
 
 ---
 
@@ -146,13 +150,13 @@ and assert the resulting UI or callback behavior. See the tracked tests under
 - **TanStack Query** — wrapped in `QueryClientProvider` with a fresh `QueryClient` for each test
 - **Zustand stores** — tested directly; stores are reset between tests via `beforeEach`
 
-Disconnect test WebSocket clients before restoring clocks or network stubs so heartbeat intervals are cleared. The current Vitest config applies jsdom and DOM setup globally; Wave 3 will give pure cases a Node environment with **no DOM setup**, leaving browser-behavior cases in jsdom. Timing samples show environment overhead and some slow UI cases, not evidence of a global teardown hang.
+Disconnect test WebSocket clients before restoring clocks or network stubs so heartbeat intervals are cleared. Use jsdom for browser behavior. Distinguish test-environment startup cost from a teardown hang when investigating slow cases.
 
 ---
 
 ## Desktop Testing
 
-Desktop tests use Node's built-in test runner (`node --test`) against the 5 test files in `desktop/src/test/`:
+Desktop tests use Node's built-in test runner (`node --test`) against the 6 test files in `desktop/src/test/`:
 
 ```
 desktop/src/test/
@@ -160,6 +164,7 @@ desktop/src/test/
 ├── connectionsStore.test.mjs
 ├── contextMenu.test.mjs
 ├── ensureElectron.test.mjs
+├── launcherAndIcon.test.mjs
 └── securityAndLifecycle.test.mjs
 ```
 
@@ -171,7 +176,7 @@ cd desktop && npm test
 cd desktop && npm run lint
 ```
 
-Use a cancellable watchdog or clear the timeout in `finally` when waiting for a subprocess event. The current SIGABRT fixture has an uncleared watchdog; the case passed in isolation during the audit, so the watchdog and a historical timeout do not establish a production crash-handler failure.
+Use a cancellable watchdog or clear the timeout in `finally` when waiting for a subprocess event so test timers never outlive a completed assertion.
 
 ---
 
@@ -194,7 +199,7 @@ Use a cancellable watchdog or clear the timeout in `finally` when waiting for a 
 Use the backend environment for `python3 scripts/repo-checks.py` (defaults to `invariants`). The runner checks dependencies against `backend/pyproject.toml` and runs the first seven gates; Compose is separate.
 
 1. **DB Compatibility Floor** (`scripts/check-db-revision`): the sole migration head must equal the startup floor (`b1e2100000039`). No live DB is opened.
-2. **Route/Permission Contract** (`scripts/check-route-contract`): 231 live routes (230 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
+2. **Route/Permission Contract** (`scripts/check-route-contract`): 226/226 routes (225 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
 3. **Ruff Baseline** (`scripts/check-ruff-baseline`): no new violations and no stale allowances.
 4. **Version Propagation** (`scripts/check-version-propagation`): backend project, npm manifests and lockfile roots, and the real settings API version agree.
 5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): tracked PowerShell scripts start with the expected BOM; this is not a Windows parser test.
