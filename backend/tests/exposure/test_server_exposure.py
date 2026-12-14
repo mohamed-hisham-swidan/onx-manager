@@ -3274,13 +3274,15 @@ class TestBranchGameSecurityWarnings:
 
         assert _game_security_warnings(self._server(tmp_path), ctx) == []
 
-    def test_private_branch_export_enforces_whitelist(self, tmp_path: Path) -> None:
+    def test_branch_whitelist_off_warns_even_with_legacy_flag_false(self, tmp_path: Path) -> None:
         from app.modules.exposure.application.queries import _game_security_warnings
 
         self._write_branch_props(tmp_path, "online-mode=true\nwhite-list=false\n")
         ctx = {"is_branch": True, "branch_name": "dev", "allow_public_test_join": False}
 
-        assert _game_security_warnings(self._server(tmp_path), ctx) == []
+        assert _game_security_warnings(self._server(tmp_path), ctx) == [
+            "The Minecraft whitelist is not enabled."
+        ]
 
     def test_branch_missing_props_falls_back_to_unknown_warning(self, tmp_path: Path) -> None:
         from app.modules.exposure.application.queries import _game_security_warnings

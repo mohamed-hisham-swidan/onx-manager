@@ -818,7 +818,6 @@ async def resolve_server_branch_exposure_context(
         "allocated_port_set": port_set_dict,
         "container_id": rt_row.container_id if rt_row is not None else None,
         "runtime_id": rt_row.id if rt_row is not None else None,
-        "allow_public_test_join": bool(getattr(rt_row, "allow_public_test_join", False)),
     }
 
 

@@ -160,7 +160,6 @@ function StartBranchRunBody({
   const { data: hostBudget } = useHostResources();
   const [isPending, setIsPending] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
-  const [allowPublicTestJoin, setAllowPublicTestJoin] = useState(false);
   const [includeQuery, setIncludeQuery] = useState(false);
   const [useCustomPorts, setUseCustomPorts] = useState(false);
   const [gamePort, setGamePort] = useState("");
@@ -179,7 +178,6 @@ function StartBranchRunBody({
     const payload: StartBranchRunRequest = {
       ...(commitSha ? { commit_sha: commitSha } : {}),
       data_template_id: selectedTemplateId || null,
-      allow_public_test_join: allowPublicTestJoin,
       include_query: includeQuery,
     };
 
@@ -309,25 +307,9 @@ function StartBranchRunBody({
         </select>
       </div>
 
-      <div className="rounded-lg border border-border-subtle bg-surface-page p-3 space-y-1.5">
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input
-            type="checkbox"
-            aria-label="Allow Public Test Join"
-            checked={allowPublicTestJoin}
-            onChange={(e) => setAllowPublicTestJoin(e.target.checked)}
-            disabled={isPending}
-            className="rounded border-border-default text-accent-primary focus:ring-accent-primary disabled:opacity-50"
-          />
-          <span className="text-xs font-semibold text-text-primary">
-            Allow Public Test Join
-          </span>
-        </label>
-        <p className="text-[11px] text-text-muted pl-6">
-          Off by default: enforces the whitelist from a temporary copy of live data.
-          Enable only to allow non-whitelisted players to join.
-        </p>
-      </div>
+      <p className="text-xs text-text-secondary">
+        The branch’s server.properties controls whether players need to be whitelisted.
+      </p>
 
       <div className="rounded-lg border border-border-subtle bg-surface-page p-3 space-y-2.5">
         <div className="text-xs font-semibold text-text-primary">Port Set Configuration</div>

@@ -138,7 +138,6 @@ class CleanExportRequest:
     class_c_overlay_dir: str | os.PathLike[str] | None = None
     lec_root: str | os.PathLike[str] | None = None
     dynamic_class_c: frozenset[str] = field(default_factory=frozenset)
-    joinable_test_container: bool = False
     export_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -413,14 +412,23 @@ class CleanExportService:
             stage = Path(tmp) / "settings"
             stage.mkdir()
             archive = Path(tmp) / "export.tar"
-            runner.run(
-                "archive", "--format=tar", "--no-worktree-attributes", f"--output={archive}", commit
-            )
-            self._extract_archive(archive, stage)
-            self._inject_class_d(stage, request)
-            if request.lockfile is not None:
-                self._materialize_class_a(root, request.lockfile, overwrite=True)
-            files = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
+            # Repair stale properties even on the same commit without restaging jars or configs.
+            properties_only = previous_commit == commit
+            paths = ("--", "server.properties") if properties_only else ()
+            if not properties_only or runner.run("ls-tree", commit, *paths).stdout:
+                runner.run(
+                    "archive", "--format=tar", "--no-worktree-attributes",
+                    f"--output={archive}", commit, *paths,
+                )
+                self._extract_archive(archive, stage)
+            if properties_only:
+                self._inject_server_properties(stage, request)
+                files = {"server.properties"}
+            else:
+                self._inject_class_d(stage, request)
+                if request.lockfile is not None:
+                    self._materialize_class_a(root, request.lockfile, overwrite=True)
+                files = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
             for path in sorted(files | deleted):
                 rel = _validate_export_relpath(path)
                 always_refresh = {
@@ -1102,7 +1110,7 @@ class CleanExportService:
     # Step 5: Class-D injection
     # ------------------------------------------------------------------
 
-    def _inject_class_d(self, destination: Path, request: CleanExportRequest) -> None:
+    def _inject_server_properties(self, destination: Path, request: CleanExportRequest) -> None:
         props = self._read_existing_properties(destination)
         for key in list(props):
             if key in CLASS_D_PANEL_KEYS or key.startswith("management-server-"):
@@ -1110,11 +1118,11 @@ class CleanExportService:
         for key, value in request.panel_properties.items():
             clean_key, clean_value = _validate_property_entry(key, value)
             props[clean_key] = clean_value
-        if request.joinable_test_container:
-            props["white-list"] = "true"
-            props["enforce-whitelist"] = "true"
         props = {key: _substitute_secrets(value, request.secrets) for key, value in props.items()}
         self._write_export_file(destination, "server.properties", _render_properties(props))
+
+    def _inject_class_d(self, destination: Path, request: CleanExportRequest) -> None:
+        self._inject_server_properties(destination, request)
         self._write_export_file(destination, "eula.txt", b"eula=true\n")
         jvm_parts: list[str] = []
         raw_jvm = (request.jvm_args or "").strip()

@@ -4527,6 +4527,8 @@ class TestCleanExport:
             "server-port=25565\r\n"
             "rcon.password=repo-secret\r\n"
             "max-players=42\r\n"
+            "white-list=true\r\n"
+            "enforce-whitelist=false\r\n"
             "online-mode=true\r\n",
         )
         _write_file(root, "config/app.yml", "feature: true\n")
@@ -4562,7 +4564,6 @@ class TestCleanExport:
                 "RCON_PASSWORD": "rcon-secret",
                 "PLUGIN_TOKEN": "plugin-secret",
             },
-            "joinable_test_container": True,
         }
         values.update(overrides)
         return CleanExportRequest(**values)  # type: ignore[arg-type]
@@ -4744,7 +4745,7 @@ class TestCleanExport:
         assert "rcon.password=rcon-secret" in properties
         assert "max-players=42" in properties
         assert "white-list=true" in properties
-        assert "enforce-whitelist=true" in properties
+        assert "enforce-whitelist=false" in properties
         assert "repo-secret" not in properties
         assert "server-port=25565" not in properties
         assert (destination / "eula.txt").read_text() == "eula=true\n"
