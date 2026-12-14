@@ -9,7 +9,7 @@
 Run Minecraft servers in containers, manage plugins, mods, and modpacks, and test server-version changes with compatibility checks and rollback tooling.
 
 <p align="center">
-  <a href="https://github.com/mohamed-hisham-swidan/onx-manager/releases"><img src="https://img.shields.io/badge/v0.1.0-0ea5e9?style=flat&logo=git&logoColor=white" alt="v0.1.0" /></a>&nbsp;&nbsp;<a href="https://github.com/mohamed-hisham-swidan/onx-manager/actions/workflows/ci-linux.yml"><img src="https://img.shields.io/github/actions/workflow/status/mohamed-hisham-swidan/onx-manager/ci-linux.yml?style=flat&logo=githubactions&logoColor=white&label=Tests" alt="Tests" /></a>&nbsp;&nbsp;<a href="#quick-start"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker" /></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/AGPL--3.0-663399?style=flat&logo=gnu&logoColor=white" alt="AGPL-3.0" /></a>&nbsp;&nbsp;<a href="https://discord.gg/8AfQMv4CH"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://github.com/mohamed-hisham-swidan/onx-manager/releases"><img src="https://img.shields.io/badge/v0.1.1-0ea5e9?style=flat&logo=git&logoColor=white" alt="v0.1.1" /></a>&nbsp;&nbsp;<a href="https://github.com/mohamed-hisham-swidan/onx-manager/actions/workflows/ci-linux.yml"><img src="https://img.shields.io/github/actions/workflow/status/mohamed-hisham-swidan/onx-manager/ci-linux.yml?style=flat&logo=githubactions&logoColor=white&label=Tests" alt="Tests" /></a>&nbsp;&nbsp;<a href="#quick-start"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker" /></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/AGPL--3.0-663399?style=flat&logo=gnu&logoColor=white" alt="AGPL-3.0" /></a>&nbsp;&nbsp;<a href="https://discord.gg/8AfQMv4CH"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
 ![ONX Manager Dashboard](docs/assets/media/hero-dashboard.png)
@@ -20,13 +20,14 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and tes
 
 ## What It Does
 
-These features describe the current development branch. The quick start below installs the latest tagged release; see the [changelog](CHANGELOG.md#unreleased) for unreleased changes.
+See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
-- **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux to test config and plugin changes on isolated Git branches before going live.
-- **Change Version**: Checks compatibility and requires a verified recovery artifact before changing the live server. Keep an independent backup. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for supported loaders.
-- **Plugins, Mods & Modpacks**: Browse add-ons and create a server from a Modrinth pack or a local archive. Installing into an existing server is a separate action; selecting a pack for inspection does not install it.
-- **Network Exposure**: Panel access and Minecraft exposure are separate. The panel needs credentials before external exposure; turning off managed game exposure does not unpublish Docker ports.
-- **Backups & Desktop**: Schedule backups, use local or S3 archive storage, and start a Local Panel or connect to a Remote VPS with the isolated [Electron app](desktop/README.md).
+- **Simple Mode**: Run Minecraft in hardened Docker containers on Linux, Windows or macOS. ONX continuously watches for unexpected exits, including crashes outside the panel.
+- **Advanced Mode**: Test changes on isolated Git branches. Choose a **Data Template** in the branch Console, start the server and watch live metrics. Edit the worktree while it runs, then restart to sync committed changes without replacing the world.
+- **Modpacks & Change Version**: Install Modrinth or CurseForge packs. Change Version checks [loader compatibility](docs/architecture/ARCHITECTURE.md#software-support), verifies a recovery artifact and rolls back automatically if the five-check Health Gate fails. Keep an independent backup.
+- **Panel Access**: Use Local Zero-Login on loopback. Remote sign-in requires HTTPS. Browser sessions use cookies, CSRF protection and single-use WebSocket tickets.
+- **Game Exposure**: Manage Playit, Cloudflare TCP or UPnP (`miniupnpc`) separately from panel access. Turning off managed exposure does not unpublish Docker ports.
+- **Backups & Desktop**: Schedule local or S3 backups. Start a Local Panel or connect to a Remote VPS with the [Electron app](desktop/README.md).
 
 > **Security:** Role and credential controls do not protect host ports published directly. See [remote ingress](docs/DEPLOYMENT.md#remote-panel-ingress), the [DooD socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood), and the [Security Policy](.github/SECURITY.md).
 
@@ -55,12 +56,12 @@ These features describe the current development branch. The quick start below in
 1. **Native installer (recommended).** Install and start Docker, then use the tagged release:
 
    ```bash
-   git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
+   git clone --branch v0.1.1 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
    cd onx-manager
    ./install.sh
    ```
 
-   On Windows, see [Docker Desktop setup](docs/getting-started.md#windows-docker-desktop), extract the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip), and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.0`.
+   On Windows, see [Docker Desktop setup](docs/getting-started.md#windows-docker-desktop), extract the [`v0.1.1` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.1.zip), and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.1`.
 
 2. **Docker Compose with DooD.** Follow the [Compose setup and socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood). The Compose service name for logs is `backend` (`docker compose logs backend`; use both Compose files for DooD).
 
@@ -72,9 +73,13 @@ See [Getting Started](docs/getting-started.md) for prerequisites and [Access and
 
 ## Platform Support & Roadmap
 
-- **Linux:** Native Docker Engine; Simple Mode and Advanced Mode (Git & Versioning).
+Advanced Mode, Change Version and modpack installation require a POSIX backend (Linux or macOS). Minecraft runs only in Docker.
+
+- **Linux:** Native Docker Engine. [Docker Compose with DooD](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood) is opt-in.
 - **Native Windows:** Docker Desktop with WSL 2 and Linux containers; Simple Mode. A Windows desktop client can manage a remote Linux panel in Advanced Mode.
-- **Compose / macOS:** DooD is opt-in. See [Deployment](docs/DEPLOYMENT.md) for the Linux reference topology and platform validation limits. A macOS source path is not a verified or signed release.
+- **macOS:** Source builds are not signed releases. See [Deployment](docs/DEPLOYMENT.md) for platform validation limits.
+
+See [v0.1.1 limitations](docs/roadmap/v0.1.1.md) and the [v0.1.2 roadmap](docs/roadmap/v0.1.2.md) for planned Bedrock and Voice Chat support.
 
 ---
 
