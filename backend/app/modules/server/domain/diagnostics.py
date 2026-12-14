@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class FailureCode(str, Enum):
+class FailureCode(StrEnum):
     STARTUP_TIMEOUT = "STARTUP_TIMEOUT"
     READINESS_PROBE_FAILED = "READINESS_PROBE_FAILED"
     RUNTIME_HANDLE_MISSING = "RUNTIME_HANDLE_MISSING"
@@ -51,6 +51,8 @@ class RuntimeDiagnostics:
     last_log_lines: list[str] | None = None
     failure_code: FailureCode | None = None
     failure_reason: str = ""
+    oom_killed: bool = False
+    finished_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

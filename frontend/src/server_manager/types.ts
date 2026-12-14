@@ -400,7 +400,7 @@ export interface RuntimeDiagnosticsResponse {
   alive: boolean;
   pid: number | null;
   provider: string | null;
-  uptime_seconds: number;
+  uptime_seconds: number | null;
   heartbeat_age_seconds: number | null;
   startup_duration_seconds: number | null;
   restart_count: number;

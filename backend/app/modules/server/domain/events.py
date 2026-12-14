@@ -67,6 +67,8 @@ class ServerStoppedEvent(DomainEvent):
 
 class ServerCrashedEvent(DomainEvent):
     server_id: str
+    oom_killed: bool = False
+    finished_at: str | None = None
     exit_code: int
     last_log_lines: list[str]
 

@@ -667,6 +667,7 @@ export function ServerDetailPage() {
                 branchGamePort={branchGamePort}
                 isRunning={isRunning}
                 isStarting={isStarting}
+                isCrashed={status === "crashed"}
                 branchUptimeSeconds={branchUptime}
                 runtime={runtime}
                 metrics={metrics}

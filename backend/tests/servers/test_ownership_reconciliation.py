@@ -294,6 +294,37 @@ class TestDockerOwnershipAndDiagnostics:
         assert conflicts[0]["reason"] == ConflictReason.DUPLICATE_PID.value
         assert target_sid in conflicts[0]["detail"]
 
+    async def test_exited_docker_container_has_no_uptime(self) -> None:
+        server = _make_server("exited", ServerStatus.RUNNING, provider="docker")
+        server.runtime.start_time = 100
+        provider = _mock_provider(False, None)
+        provider.status = AsyncMock(return_value=ServerRuntimeStatus.EXITED_ERROR)
+        provider.get_container_runtime_info = AsyncMock(
+            return_value={"running": False, "state": "exited"}
+        )
+        with (
+            patch.object(SQLServerRepository, "get", AsyncMock(return_value=server)),
+            patch(
+                "app.modules.server.application.queries.get_runtime_diagnostics.provider_factory.get",
+                return_value=provider,
+            ),
+            patch(
+                "app.modules.server.application.runtime_ownership._port_is_listening",
+                return_value=False,
+            ),
+            patch("app.modules.server.application.runtime_ownership.RuntimeOwnershipManager"),
+            patch.object(
+                RuntimeSupervisor, "get_for", return_value=MagicMock(is_running=True, uptime=99)
+            ),
+        ):
+            result = await GetServerRuntimeDiagnosticsHandler().handle(
+                GetServerRuntimeDiagnosticsQuery(server_id="exited")
+            )
+        from app.api.v1.schemas.server import RuntimeDiagnosticsResponse
+
+        assert RuntimeDiagnosticsResponse(**result.data).uptime_seconds is None and not result.alive
+        assert result.data["provider_status"] == "exited" and result.data["pid"] is None
+
     async def test_runtime_diagnostics_uptime_sources(self) -> None:
         assert database._session_factory is not None
         s_sup = _make_server("srv-sup", ServerStatus.RUNNING, pid=1001)
@@ -715,7 +746,8 @@ class TestOwnershipVerifierAndManager:
 
 
 class TestReconciliationAndAdoptHeal:
-    async def test_reconcile_servers_state_transitions_and_supervisor_reattach(self) -> None:
+    @patch.object(RuntimeSupervisor, "start_for")
+    async def test_reconcile_servers_state_transitions_and_supervisor_reattach(self, watch) -> None:
         # Stopped / Created -> untouched
         repo = MagicMock(
             list=AsyncMock(
@@ -746,6 +778,7 @@ class TestReconciliationAndAdoptHeal:
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "confirmed"
+        assert watch.call_args.kwargs["watch_running"] is True
 
         with patch(
             "app.modules.server.application.reconciliation.provider_factory.get",
@@ -825,6 +858,8 @@ class TestReconciliationAndAdoptHeal:
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "recovered" and res[0]["new_status"] == "running"
+        assert watch.call_count == 3
+        assert all(call.kwargs["watch_running"] for call in watch.call_args_list)
 
         # STOPPING reverted to RUNNING passes port, startup_timeout, and repo_get
         s_reattach = _make_server("srv-f2", ServerStatus.STOPPING, port=25577)
@@ -1222,8 +1257,12 @@ class TestRuntimeReconciliationAndGraceWindow:
                 "app.modules.server.application.runtime_reconciliation.RuntimeSupervisor.get_for",
                 return_value=None,
             ),
+            patch.object(RuntimeSupervisor, "start_for") as watch,
         ):
             out3 = await reconcile_server_runtime(s3, repo)
+            assert watch.call_args.kwargs["watch_running"] is True
+            repaired = await reconcile_server_runtime(s3, repo)
+            assert repaired.repaired and watch.call_count == 2
         assert out3.repaired is True and s3.status == ServerStatus.RUNNING
 
         # Unknown provider reports error; non-active statuses are no-ops

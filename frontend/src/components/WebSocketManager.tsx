@@ -140,6 +140,23 @@ export function WebSocketManager() {
       }
       addEvent(toActivityEvent(event));
       const eventType = event.event_type as string | undefined;
+      const sid = event.server_id;
+      if (typeof sid === "string" && (
+        eventType === "ServerCrashedEvent" || eventType === "ServerStoppedEvent" ||
+        eventType === "BranchRuntimeStoppedEvent" || eventType === "BranchRuntimeCrashedEvent"
+      )) {
+        const branch = typeof event.branch_name === "string" ? event.branch_name : "main";
+        // The lifecycle handler invalidates the list and the detail prefix (including runtime).
+        for (const queryKey of [
+          queryKeys.exposure.server(sid, branch),
+          queryKeys.console.crashReports(sid),
+          queryKeys.monitoring.metrics(sid, branch),
+          queryKeys.versioning.branches(sid),
+          queryKeys.versioning.branchRuntime(sid, branch),
+        ]) {
+          void queryClient.invalidateQueries({ queryKey, exact: true });
+        }
+      }
       if (
         eventType === "HealthStatusChangedEvent" ||
         eventType === "ServerStartedEvent" ||

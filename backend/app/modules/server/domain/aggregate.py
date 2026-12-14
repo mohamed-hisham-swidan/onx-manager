@@ -488,6 +488,9 @@ class Server(AggregateRoot):
         exit_code: int = -1,
         last_log_lines: list[str] | None = None,
         reason: str | None = None,
+        *,
+        oom_killed: bool = False,
+        finished_at: str | None = None,
     ) -> None:
         self._transition_to(ServerStatus.CRASHED)
         self._has_run = True
@@ -506,6 +509,8 @@ class Server(AggregateRoot):
         self._add_event(
             ServerCrashedEvent(
                 server_id=self._id,
+                oom_killed=oom_killed,
+                finished_at=finished_at,
                 exit_code=exit_code,
                 last_log_lines=log_lines,
             ),

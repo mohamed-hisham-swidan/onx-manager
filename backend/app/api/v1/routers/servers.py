@@ -850,7 +850,7 @@ async def reconcile_runtimes(
 
     async with database.session_factory() as session:
         repo = SQLServerRepository(session)
-        outcomes = await reconcile_all_runtimes(repo)
+        outcomes = await reconcile_all_runtimes(repo, event_bus=_event_bus)
         healed_branch_ids = await reconcile_stale_branch_runtimes(session)
         orphan_actions = await reconcile_orphans(repo, scope=body.scope)  # type: ignore[arg-type]
         await session.commit()

@@ -35,14 +35,14 @@ const route = {
   ],
 } as ServerExposureResponse;
 
-function renderRail(running = true, exposure: typeof route | null = null) {
+function renderRail(running = true, exposure: typeof route | null = null, crashed = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
       <ServerVitalsRail
-        server={running ? server : { ...server, status: "stopped" }}
+        server={crashed ? { ...server, status: "crashed" } : running ? server : { ...server, status: "stopped" }}
         serverId="srv-1"
         isBranchView={false}
         isRunning={running}
@@ -111,6 +111,14 @@ describe("ServerVitalsRail", () => {
   afterEach(() => {
     vi.useRealTimers();
     probe.mockReset();
+  });
+
+  it("ignores stale live metrics and never probes a crashed main route", () => {
+    renderRail(true, route, true);
+    expect(probe).not.toHaveBeenCalled();
+    expect(screen.getByTestId("server-health-badge")).toHaveTextContent("Crashed");
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("—");
+    expect(screen.queryByText(/Connection broken|19.8 TPS|12.5%|1.0 GB/)).not.toBeInTheDocument();
   });
 
   it("does not present stale healthy telemetry for a stopped server", () => {

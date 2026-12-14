@@ -48,7 +48,7 @@ from app.api.v1.routers import (
 )
 from app.core.command_bus import CommandBus
 from app.core.config import ConfigFactory, init_active_panel_bind
-from app.core.event_bus import EventBus
+from app.core.event_bus import EventBus, Priority
 from app.core.http_client import close_http_client, init_http_client
 from app.core.identity import IDENTITY
 from app.core.logging import configure_logging
@@ -126,24 +126,20 @@ async def ensure_cleanup_cron_job(scheduler: Any, session_factory: Any) -> bool:
     return True
 
 
-async def _periodic_branch_runtime_reconciliation(interval_seconds: float = 30.0) -> None:
+async def _periodic_branch_runtime_reconciliation(
+    interval_seconds: float = 30.0, *, event_bus: EventBus | None = None
+) -> None:
     """Periodically converge branch runtime rows against live Docker state."""
     from app.modules.versioning.infrastructure.branch_runtime_service import (
-        reconcile_stale_branch_runtimes,
+        reconcile_branch_exits,
     )
 
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            async with database.session_factory() as session:
-                healed = await reconcile_stale_branch_runtimes(session)
-                if healed:
-                    await session.commit()
-                    logger.info(
-                        "Periodic branch runtime reconciliation converged %d runtime(s): %s",
-                        len(healed),
-                        healed,
-                    )
+            healed = await reconcile_branch_exits(event_bus)
+            if healed:
+                logger.info("Periodic branch reconciliation converged %d runtime(s)", len(healed))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -175,6 +171,9 @@ async def lifespan(_app: FastAPI):
     query_bus = QueryBus()
     event_bus = EventBus()
     register_handlers(command_bus, query_bus, event_bus)
+    from app.modules.exposure.application.commands import DeferCrashedExposure
+
+    event_bus.subscribe("ServerCrashedEvent", DeferCrashedExposure(), priority=Priority.HIGH)
     init_buses(command_bus, query_bus, event_bus)
     init_storage(settings)
     from app.modules.versioning.infrastructure.vault_crypto import ensure_master_kek_file
@@ -300,7 +299,7 @@ async def lifespan(_app: FastAPI):
             logger.warning("Startup staging directory cleanup failed: %s", exc)
 
         try:
-            results = await reconcile_servers(repo)
+            results = await reconcile_servers(repo, event_bus=event_bus)
             if results:
                 logger.info("Startup DB reconciliation results: %s", results)
         except Exception:
@@ -308,7 +307,7 @@ async def lifespan(_app: FastAPI):
             logger.exception("Startup DB reconciliation failed")
 
         try:
-            runtime_results = await reconcile_all_runtimes(repo)
+            runtime_results = await reconcile_all_runtimes(repo, event_bus=event_bus)
             repaired = [r for r in runtime_results if r.repaired]
             if repaired:
                 for r in repaired:
@@ -332,12 +331,11 @@ async def lifespan(_app: FastAPI):
 
         try:
             from app.modules.versioning.infrastructure.branch_runtime_service import (
-                reconcile_stale_branch_runtimes,
+                reconcile_branch_exits,
             )
 
-            healed_branches = await reconcile_stale_branch_runtimes(session)
+            healed_branches = await reconcile_branch_exits(event_bus)
             if healed_branches:
-                await session.commit()
                 logger.info(
                     "Startup branch runtime reconciliation reaped %d stale runtime(s): %s",
                     len(healed_branches),
@@ -656,7 +654,9 @@ async def lifespan(_app: FastAPI):
         for j in jobs:
             logger.info("  cron job: %s (%s)", j.name, j.cron_expression)
 
-    branch_reconcile_task = asyncio.create_task(_periodic_branch_runtime_reconciliation())
+    branch_reconcile_task = asyncio.create_task(
+        _periodic_branch_runtime_reconciliation(event_bus=event_bus)
+    )
     yield
 
     branch_reconcile_task.cancel()

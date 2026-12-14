@@ -61,7 +61,7 @@ async def _run_collection(_params: dict[str, Any]) -> dict[str, Any]:
         async with database.session_factory() as session:
             stmt = select(ServerModel.id).where(
                 or_(
-                    ServerModel.status == "running",
+                    ServerModel.status.in_(("running", "stopping")),
                     and_(
                         ServerModel.status == "starting",
                         ServerModel.external_id.is_not(None),
@@ -103,6 +103,8 @@ async def _run_collection(_params: dict[str, Any]) -> dict[str, Any]:
     prometheus = _prometheus
     if prometheus is not None:
         for server_id, metrics in results.items():
+            if metrics.stats_collection_failed:
+                continue
             if metrics.tps is not None:
                 prometheus.update_tps(server_id, metrics.tps)
             prometheus.update_players(server_id, metrics.players)

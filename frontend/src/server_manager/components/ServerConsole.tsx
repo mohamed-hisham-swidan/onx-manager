@@ -371,17 +371,11 @@ export function ServerConsole({
         .map((line) => stripAnsiAndMcFormatting(line).trimEnd())
         .filter((line) => line.length > 0);
       appendStreamedLines(consoleScopeKey, [`> ${command}`, ...responseLines]);
-      if (followLog && containerRef.current) {
-        containerRef.current.scrollTop = containerRef.current.scrollHeight;
-      }
     },
     onError: (err, { command, scopeKey }) => {
       if (activeScopeRef.current !== scopeKey) return;
       const msg = err instanceof Error ? err.message : "Failed to execute command";
       appendStreamedLines(consoleScopeKey, [`> ${command}`, `[ERROR] ${msg}`]);
-      if (followLog && containerRef.current) {
-        containerRef.current.scrollTop = containerRef.current.scrollHeight;
-      }
     },
   });
 
@@ -444,24 +438,17 @@ export function ServerConsole({
     [filterLinesForQuery, deferredSearchQuery],
   );
 
-  // Auto-scroll when followLog is enabled
+  const previousTail = useRef<{ scope: string; count: number; tail?: string } | null>(null);
   useEffect(() => {
-    if (!followLog) return;
+    const tail = rawLines.at(-1);
+    const previous = previousTail.current;
+    previousTail.current = { scope: consoleScopeKey, count: rawLines.length, tail };
+    if (!followLog || !rawLines.length || !filteredLines.length) return;
+    if (previous?.scope === consoleScopeKey && previous.count >= rawLines.length &&
+      previous.tail === tail) return;
     const container = containerRef.current;
-    if (!container) return;
-    container.scrollTop = container.scrollHeight;
-  }, [filteredLines, followLog]);
-
-  // A width change (e.g. toggling Vitals) can rewrap the same lines.
-  useEffect(() => {
-    const viewport = containerRef.current;
-    if (!followLog || !viewport || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      viewport.scrollTop = viewport.scrollHeight;
-    });
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, [followLog]);
+    if (container) container.scrollTop = container.scrollHeight;
+  }, [consoleScopeKey, rawLines, filteredLines.length, followLog]);
 
   // Firefox can forward wheel input to the page when a gesture starts at a log boundary.
   useEffect(() => {

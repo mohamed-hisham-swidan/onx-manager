@@ -108,6 +108,16 @@ describe("consoleLogParser", () => {
     expect(getLevelTextClass("default")).toContain("text-terminal-text");
   });
 
+  it("ignores four replay frames at the retention limit without rotating history", () => {
+    const history = Array.from({ length: 2000 }, (_, i) => `event ${i}`);
+    let lines = history;
+    for (let i = 1800; i < 2000; i += 50) {
+      lines = mergeDeduplicatedLines(lines, history.slice(i, i + 50));
+      expect(lines).toBe(history);
+    }
+    expect(mergeDeduplicatedLines(lines, ["event 1999", "new"])).toEqual([...history.slice(1), "new"]);
+  });
+
   it("merges overlapping tail buffers without duplicating or wiping existing lines and enforces cap", () => {
     const existing = ["line-1", "line-2", "line-3"];
     const incoming = ["line-2", "line-3", "line-4", "line-5"];

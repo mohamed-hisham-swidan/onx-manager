@@ -142,6 +142,8 @@ export class WSHandler {
       eventType.includes("ServerStopping") ||
       eventType.includes("ServerStopped") ||
       eventType.includes("ServerCrashed") ||
+      eventType.includes("BranchRuntimeStopped") ||
+      eventType.includes("BranchRuntimeCrashed") ||
       eventType.includes("ServerRestarted") ||
       eventType.includes("ServerConfigChanged") ||
       eventType.includes("ServerDiscovered") ||

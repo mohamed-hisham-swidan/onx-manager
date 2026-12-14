@@ -69,6 +69,7 @@ class RuntimeSupervisor:
             else None
         )
         self._initial_running: bool = server.status == ServerStatus.RUNNING
+        self._watch_running = False
         self._startup_verified: bool = self._initial_running
         self._initial_ready_at_wall: float | None = persisted_running_start
         self._ready_at_wall: float | None = persisted_running_start
@@ -181,7 +182,8 @@ class RuntimeSupervisor:
             add_timeline_milestone(
                 None, "Supervisor _run started", self._server_name, self._server_id
             )
-            await self._verify_startup()
+            if not self._watch_running:
+                await self._verify_startup()
             health_checks = 0
             while not self._stop_event.is_set():
                 health_checks += 1
@@ -542,10 +544,15 @@ class RuntimeSupervisor:
                     return
 
                 status = await self._provider.status(self._handle)
+                if self._handle.provider == "docker" and status not in (
+                    ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR,
+                ):
+                    return
                 diag = await self._provider.collect_diagnostics(self._handle)
 
                 is_crash = (
-                    status != ServerRuntimeStatus.STOPPED
+                    self._handle.provider == "docker"
+                    or status != ServerRuntimeStatus.STOPPED
                     or (diag and diag.failure_code is not None)
                     or (diag and diag.exit_code is not None and diag.exit_code != 0)
                 )
@@ -635,6 +642,9 @@ class RuntimeSupervisor:
                 await self._persist_running_transition(ready_reason="health_check_self_heal")
             self._last_heartbeat = time.time()
         except ProviderError as exc:
+            if self._handle.provider == "docker":
+                logger.warning("Docker health check unavailable for %s", self.server_id)
+                return
             # Provider explicitly cannot verify (e.g., tmux missing, job not found)
             # Treat as process lost — fail-safe
             logger.warning(
@@ -663,6 +673,9 @@ class RuntimeSupervisor:
             diag.failure_reason = f"Provider error during health check: {exc} (pid={pid})"
             await self._handle_crash(diag)
         except Exception:
+            if self._handle.provider == "docker":
+                logger.exception("Docker health check failed for %s", self.server_id)
+                return
             # Truly unexpected error — log full trace AND treat as crash (fail-safe)
             logger.exception(
                 "health_check unexpected error — treating as process lost "
@@ -804,8 +817,10 @@ class RuntimeSupervisor:
             failure_reason=diag.failure_reason,
         )
 
-        await self._stop_runtime_on_crash()
-        await self._cleanup_os_resources()
+        if self._handle.provider != "docker" or not self._startup_verified:
+            await self._stop_runtime_on_crash()
+        if self._handle.provider != "docker":
+            await self._cleanup_os_resources()
 
         crash_lines = diag.last_log_lines or []
         if not self._startup_verified:
@@ -813,9 +828,17 @@ class RuntimeSupervisor:
             crash_lines = [f"[ERROR] Server startup failed: {reason}", *crash_lines]
         try:
             server = await self._repo_get(ServerId(self._server_id))
+            if server.status not in (ServerStatus.STARTING, ServerStatus.RUNNING) or (
+                self._handle.provider == "docker" and server.runtime.external_id != handle_ext
+            ):
+                self._stop_event.set()
+                return
             server.crash(
-                exit_code=diag.exit_code or -1,
+                exit_code=diag.exit_code if diag.exit_code is not None else -1,
                 last_log_lines=crash_lines,
+                reason=diag.failure_reason,
+                oom_killed=diag.oom_killed,
+                finished_at=diag.finished_at,
             )
             await self._repo_save(server)
         except Exception:
@@ -857,6 +880,8 @@ class RuntimeSupervisor:
         on_crash: Callable[[str, RuntimeDiagnostics], None] | None = None,
         health_interval: float = 5.0,
         startup_timeout: float = 600.0,
+        *,
+        watch_running: bool = False,
     ) -> RuntimeSupervisor:
         sid = str(server.id)
         existing = cls._instances.get(sid)
@@ -903,6 +928,8 @@ class RuntimeSupervisor:
             health_interval=health_interval,
             startup_timeout=startup_timeout,
         )
+        supervisor._watch_running = watch_running
+        supervisor._running_persisted = watch_running
         supervisor._active = True
         cls._instances[sid] = supervisor
         asyncio.ensure_future(supervisor.start())

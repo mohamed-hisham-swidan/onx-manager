@@ -42,6 +42,7 @@ except ImportError:
 @dataclass
 class ServerMetrics:
     server_id: str
+    stats_collection_failed: bool = False
     tps: float | None = None
     players: int = 0
     ram_used_mb: float = 0.0
@@ -377,6 +378,8 @@ class MetricsCollector:
         self._proc_cache: dict[int, tuple[float, Any]] = {}
         self._rcon_clients: dict[str, PersistentRCONClient] = {}
         self._docker_stats_cache: dict[str, ContainerStats] = {}
+        self._stats_succeeded = False
+        self._next_probe: dict[str, float] = {}
         self._last_valid_container_stats: dict[str, tuple[float, ContainerStats]] = {}
         self._branch_points: dict[tuple[str, str], deque[MetricPoint]] = {}
         self._branch_boots: dict[tuple[str, str], tuple[str, datetime]] = {}
@@ -388,6 +391,9 @@ class MetricsCollector:
         self._rcon_clients.clear()
 
     def set_known_servers(self, server_ids: list[str]) -> None:
+        for sid in self._last_valid_container_stats.keys() - server_ids:
+            self._last_valid_container_stats.pop(sid)
+            self._next_probe.pop(sid, None)
         self._known_servers = list(server_ids)
 
     async def evict_server(self, server_id: str) -> None:
@@ -404,6 +410,13 @@ class MetricsCollector:
             with contextlib.suppress(Exception):
                 await client.close()
 
+    def _probe_due(self, key: str) -> bool:
+        now = time.monotonic()
+        if now < self._next_probe.get(key, 0):
+            return False
+        self._next_probe[key] = now + 5.0
+        return True
+
     async def fetch_docker_stats(self) -> dict[str, ContainerStats]:
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -417,7 +430,8 @@ class MetricsCollector:
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-            if proc.returncode == 0 and stdout:
+            self._stats_succeeded = proc.returncode == 0
+            if self._stats_succeeded and stdout:
                 return parse_docker_stats_output(stdout.decode("utf-8", errors="replace"))
         except asyncio.CancelledError:
             if proc is not None and proc.returncode is None:
@@ -427,6 +441,7 @@ class MetricsCollector:
                     await proc.wait()
             raise
         except (FileNotFoundError, TimeoutError, OSError, Exception) as exc:
+            self._stats_succeeded = False
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
@@ -542,6 +557,19 @@ class MetricsCollector:
             if container_name and container_name in self._docker_stats_cache:
                 cstats = self._docker_stats_cache[container_name]
 
+            if (
+                cstats is None and container_name and server is not None
+                and getattr(server.runtime, "provider", None) == "docker"
+                and server_status in ("running", "starting", "stopping")
+                and self._stats_succeeded and self._probe_due(server_id)
+            ):
+                from app.modules.server.application.reconciliation import check_container_exit
+
+                if await check_container_exit(server, self._event_bus):
+                    self._last_valid_container_stats.pop(server_id, None)
+                    metric.stats_collection_failed = True
+                    return metric
+
             if cstats is not None:
                 ram_used_mb = cstats.ram_used_mb
                 cpu_percent = cstats.cpu_percent
@@ -550,7 +578,9 @@ class MetricsCollector:
                 block_read_mb = cstats.block_read_mb
                 block_write_mb = cstats.block_write_mb
                 self._last_valid_container_stats[server_id] = (time.monotonic(), cstats)
-            elif pid is not None:
+            elif pid is not None and not (
+                server and getattr(server.runtime, "provider", None) == "docker" and container_name
+            ):
                 ram_used_mb, cpu_percent = _collect_process_metrics(pid, self._proc_cache)
                 if (
                     container_name
@@ -674,6 +704,7 @@ class MetricsCollector:
             )
 
             if stats_collection_failed:
+                metric.stats_collection_failed = True
                 logger.debug(
                     "Skipping metrics persistence/broadcast for %s: container stats unavailable",
                     server_id,
@@ -710,6 +741,7 @@ class MetricsCollector:
                 )
 
         except Exception as e:
+            metric.stats_collection_failed = True
             logger.warning("Metrics collection failed for %s: %s", server_id, e)
 
         return metric
@@ -730,6 +762,20 @@ class MetricsCollector:
         name = build_branch_container_name(*key, runtime.id)
         stats = self._docker_stats_cache.get(name)
         if not stats:
+            if (
+                self._stats_succeeded and getattr(runtime, "container_id", None)
+                and getattr(runtime, "provider_type", "docker") == "docker"
+                and self._probe_due(name)
+            ):
+                from app.modules.versioning.infrastructure.branch_runtime_service import (
+                    reconcile_branch_exits,
+                )
+
+                try:
+                    if await reconcile_branch_exits(self._event_bus, runtime_id=runtime.id):
+                        self._branch_points.pop(key, None)
+                except Exception as exc:
+                    logger.debug("Branch exit check failed for %s: %s", name, exc)
             return
         point = MetricPoint(
             ram_used_mb=min(stats.ram_used_mb, stats.ram_limit_mb or stats.ram_used_mb),
@@ -765,6 +811,10 @@ class MetricsCollector:
             return {}
 
         # Batch refresh docker stats for all containers in one command
+        if self._next_probe:
+            now = time.monotonic()
+            self._next_probe = {k: t for k, t in self._next_probe.items() if t > now}
+        self._stats_succeeded = True
         self._docker_stats_cache = await self.fetch_docker_stats()
         if branches:
             await asyncio.gather(*(self._collect_branch(rt) for rt in branches))
@@ -782,7 +832,7 @@ class MetricsCollector:
                         )
                     except TimeoutError:
                         logger.warning("Metrics collection timed out for %s", server_id)
-                        return ServerMetrics(server_id=server_id)
+                        return ServerMetrics(server_id=server_id, stats_collection_failed=True)
 
             collected = await asyncio.gather(
                 *(collect_one(server_id) for server_id in self._known_servers)

@@ -2002,7 +2002,7 @@ class DockerProvider(ServerProvider):
             return ServerRuntimeStatus.PAUSED, identity, epoch
         if status == "running" and state.get("Running") is True:
             return ServerRuntimeStatus.RUNNING, identity, epoch
-        if status in ("exited", "created", "dead") and all(
+        if status in ("exited", "dead") and all(
             state.get(key) is False for key in ("Running", "Paused", "Restarting")
         ):
             if status == "dead" or state.get("OOMKilled") or state.get("ExitCode") != 0:
@@ -2472,7 +2472,7 @@ class DockerProvider(ServerProvider):
             "inspect",
             container_name,
             "--format",
-            "{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.Error}}",
+            "{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.FinishedAt}}",
             log_failure=False,
         )
         if returncode == 0 and stdout.strip():
@@ -2515,6 +2515,8 @@ class DockerProvider(ServerProvider):
             runtime_handle=str(handle),
             pid=pid,
             exit_code=exit_code,
+            oom_killed=oom_killed,
+            finished_at=parts[2] if returncode == 0 and stdout.strip() and len(parts) > 2 else None,
             last_log_lines=log_lines,
             failure_code=failure_code,
             failure_reason=failure_reason,

@@ -22,6 +22,7 @@ export interface ServerVitalsRailProps {
   branchGamePort?: number | null;
   isRunning: boolean;
   isStarting?: boolean;
+  isCrashed?: boolean;
   branchUptimeSeconds?: number | null;
   runtime?: RuntimeDiagnosticsResponse | null;
   metrics?: MetricsSnapshot[];
@@ -217,8 +218,9 @@ export function ServerVitalsRail({
   branch,
   isBranchView,
   branchGamePort,
-  isRunning,
-  isStarting = !isBranchView && server.status === "starting",
+  isRunning: running,
+  isStarting: starting = !isBranchView && server.status === "starting",
+  isCrashed = !isBranchView && server.status === "crashed",
   branchUptimeSeconds,
   runtime,
   metrics,
@@ -227,9 +229,12 @@ export function ServerVitalsRail({
   onOpenRuntimeInfo,
 }: ServerVitalsRailProps) {
   const { copy } = useClipboard();
+  const offline = isCrashed || (!isBranchView && server.status === "stopped");
+  const isRunning = running && !offline;
+  const isStarting = starting && !offline;
 
   // Live 1-second ticking uptime seeded from runtime or server detail
-  const baseUptimeSeconds = !isRunning ? 0 : isBranchView
+  const baseUptimeSeconds = !isRunning || runtime?.alive === false ? 0 : isBranchView
     ? branchUptimeSeconds || runtime?.uptime_seconds || 0
     : runtime?.uptime_seconds || server.uptime_seconds || 0;
 
@@ -316,8 +321,8 @@ export function ServerVitalsRail({
             <JoinCheck serverId={serverId} branch={branch} method={exposure.method} address={publicAddress} />
           ) : (
             <span data-testid="server-health-badge" className={"text-xs font-medium " +
-              (isRunning && routeFailed ? "text-status-danger" : "text-text-muted")}>
-              {isStarting ? "Starting" : !isRunning ? "Offline" : routeFailed ? "Connection broken"
+              (isCrashed || (isRunning && routeFailed) ? "text-status-danger" : "text-text-muted")}>
+              {isCrashed ? "Crashed" : isStarting ? "Starting" : !isRunning ? "Offline" : routeFailed ? "Connection broken"
                 : exposure?.aggregate_status === "STARTING" ? "Connecting…"
                 : isPublicAddress ? "Not verified" : "Local only"}
             </span>
