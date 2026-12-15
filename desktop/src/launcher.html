@@ -257,7 +257,7 @@
       min-width: 0;
     }
     .local-actions { padding-top: 4px; }
-    .local-actions .ghost { margin-left: auto; }
+      .local-actions .ghost { margin-left: 0; }
     .card:focus-within { border-color: var(--border-strong); }
     :focus-visible { outline: 2px solid var(--border-focus); outline-offset: 3px; }
     #remote-form { border-top: 1px solid var(--border); padding-top: 16px; }
@@ -539,7 +539,9 @@
     }
     .saved-meta { min-width: 0; flex: 1 1 180px; overflow-wrap: anywhere; line-height: 1.65; }
     .saved-name { font-size: 13px; font-weight: 600; color: var(--text); }
-    .saved-url { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .saved-url { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
+      .saved-item [role="status"] { font-size: 12px; color: var(--muted); }
+      .saved-item [role="status"].error { color: var(--err); }
     pre.logs {
       margin: 0;
       padding: 10px;
@@ -589,7 +591,7 @@
         </h1>
       </div>
       <p id="shortcut-hint" class="shortcut-hint">
-        Switch panels &nbsp; <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd>
+        Switch Connection &nbsp; <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd>
       </p>
     </header>
 
@@ -631,6 +633,7 @@
         <h2>Remote Panels</h2>
         <div id="saved-remotes-wrap" style="display:none;">
           <div id="saved-remotes" class="saved-list"></div>
+          <p class="saved-url">Remove clears the saved connection and its session on this device, not the remote panel.</p>
         </div>
         <button id="btn-toggle-add-remote" class="ghost add-remote-toggle" type="button" aria-expanded="true" aria-controls="remote-form" style="display:none;">
           <span id="add-remote-chevron" class="add-remote-chevron" aria-hidden="true">▾</span>Add Remote Panel

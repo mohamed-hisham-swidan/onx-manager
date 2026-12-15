@@ -812,6 +812,148 @@ class TestModrinthBatchAndRateLimit:
         await provider._request_json_with_ratelimit("GET", "/versions")
         assert sleeps and sleeps[0] > 0
 
+    async def test_batch_projects_5xx_falls_back_to_singular_and_api_error_is_readable(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from app.modules.plugin.infrastructure.providers.base import (
+            PluginFile,
+            PluginVersionInfo,
+            PluginVersionsPage,
+        )
+        from app.modules.versioning.domain.lockfile import (
+            LoaderRef,
+            LockfileFile,
+            LockfileV21,
+            Origin,
+        )
+        from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+        from app.modules.versioning.infrastructure.upgrade_matrix import (
+            MatrixStatus,
+            build_compatibility_matrix,
+        )
+
+        # 1. Human-readable DownloadError for Modrinth API metadata URLs vs CDN files
+        api_err = DownloadError("https://api.modrinth.com/v2/version_files", 500)
+        assert "Modrinth API is temporarily unavailable (HTTP 500)" in api_err.message
+        assert "version_files" not in api_err.message
+        cdn_err = DownloadError("https://cdn.modrinth.com/data/abc/versions/1/plugin.jar", 500)
+        assert "Could not finish downloading plugin.jar" in cdn_err.message
+
+        # 2. get_projects_by_ids falls back to singular /project/{id} when batch /projects 500s
+        ModrinthProvider.clear_cache()
+        provider = ModrinthProvider()
+        async def fake_sleep(_s: float) -> None:
+            return None
+
+        monkeypatch.setattr(modrinth_module.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(
+            modrinth_module,
+            "get_http_client",
+            lambda: _JsonSession([_JsonResponse(500), _JsonResponse(500)]),
+        )
+        singular_calls: list[str] = []
+
+        async def fake_get_json(path: str, _params: dict | None = None) -> dict:
+            singular_calls.append(path)
+            return {
+                "id": "proj1",
+                "slug": "chunky",
+                "title": "Chunky",
+                "project_type": "plugin",
+                "server_side": "required",
+                "client_side": "unsupported",
+            }
+
+        monkeypatch.setattr(provider, "_get_json", fake_get_json)
+        try:
+            metas = await provider.get_projects_by_ids(["proj1"], max_retries=1)
+        finally:
+            ModrinthProvider.clear_cache()
+        assert singular_calls == ["/project/proj1"]
+        assert "proj1" in metas and metas["proj1"].server_side == "required"
+
+        # 3. build_compatibility_matrix degrades gracefully when /version_files returns 500
+        sha_known = "a" * 128
+        sha_custom = "b" * 128
+        lockfile = LockfileV21(
+            format=2,
+            mc="1.21.11",
+            loader=LoaderRef(id="purpur", version="2568"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="plugins/Chunky.jar",
+                    sha256="1" * 64,
+                    sha512=sha_known,
+                    size=1024,
+                    optional=False,
+                    env_server="required",
+                    origin=Origin.MODRINTH,
+                    project_id="proj1",
+                    version_id="ver-old",
+                ),
+                LockfileFile(
+                    path="plugins/Custom.jar",
+                    sha256="2" * 64,
+                    sha512=sha_custom,
+                    size=512,
+                    optional=False,
+                    env_server="required",
+                    origin=Origin.USER,
+                ),
+            ),
+        )
+
+        class _DegradedModrinth:
+            async def lookup_version_files_by_hashes(self, *_args, **_kwargs):
+                raise DownloadError("https://api.modrinth.com/v2/version_files", 500)
+
+            async def lookup_version_updates_by_hashes(self, *_args, **_kwargs):
+                raise AssertionError("Should skip batch update call after /version_files 500")
+
+            async def get_project_versions(self, project_id: str):
+                assert project_id == "proj1"
+                return PluginVersionsPage(
+                    items=[
+                        PluginVersionInfo(
+                            version_id="ver-1211",
+                            project_id="proj1",
+                            name="Chunky 1.4.16",
+                            version_number="1.4.16",
+                            version_type="release",
+                            game_versions=["1.21.1"],
+                            loaders=["paper", "purpur"],
+                            files=[
+                                PluginFile(
+                                    filename="Chunky-1.4.16.jar",
+                                    url="https://cdn.modrinth.com/data/proj1/versions/ver-1211/Chunky-1.4.16.jar",
+                                    primary=True,
+                                    size_bytes=2048,
+                                    sha512="c" * 128,
+                                )
+                            ],
+                            date_published="2025-01-01T00:00:00Z",
+                        )
+                    ],
+                    total=1,
+                )
+
+            async def get_projects_by_ids(self, _project_ids):
+                return metas
+
+        matrix = await build_compatibility_matrix(
+            lockfile,
+            target_mc="1.21.1",
+            target_loader=LoaderRef(id="purpur", version="latest"),
+            modrinth_client=_DegradedModrinth(),  # type: ignore[arg-type]
+            cas=ArtifactCas(tmp_path / "cas"),
+        )
+        by_path = {e.path: e for e in matrix.entries}
+        assert by_path["plugins/Chunky.jar"].status == MatrixStatus.CARRIED
+        assert by_path["plugins/Chunky.jar"].target_version_id == "ver-1211"
+        assert by_path["plugins/Custom.jar"].status == MatrixStatus.WARNING_UNRESOLVED_CARRIED
+        assert "temporarily unavailable" in by_path["plugins/Custom.jar"].detail
+
 
 class TestDownloadAllowList:
     def test_normative_hosts_and_github_release_rules(self) -> None:

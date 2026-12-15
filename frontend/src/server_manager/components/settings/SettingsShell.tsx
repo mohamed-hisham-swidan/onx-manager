@@ -46,18 +46,20 @@ export function SettingsShell({
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
     currentIndex: number,
-    orientation: "vertical" | "horizontal",
   ) => {
-    const prevKey = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
-    const nextKey = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
-    if (e.key !== prevKey && e.key !== nextKey && e.key !== "Home" && e.key !== "End") {
+    if (
+      e.key !== "ArrowUp" &&
+      e.key !== "ArrowDown" &&
+      e.key !== "Home" &&
+      e.key !== "End"
+    ) {
       return;
     }
     e.preventDefault();
     let targetIndex = currentIndex;
-    if (e.key === prevKey) {
+    if (e.key === "ArrowUp") {
       targetIndex = (currentIndex - 1 + visibleItems.length) % visibleItems.length;
-    } else if (e.key === nextKey) {
+    } else if (e.key === "ArrowDown") {
       targetIndex = (currentIndex + 1) % visibleItems.length;
     } else if (e.key === "Home") {
       targetIndex = 0;
@@ -67,7 +69,7 @@ export function SettingsShell({
     const target = visibleItems[targetIndex];
     if (target) {
       onTabChange(target.id);
-      tabRefs.current[`${orientation}-${target.id}`]?.focus();
+      tabRefs.current[`vertical-${target.id}`]?.focus();
     }
   };
 
@@ -87,7 +89,7 @@ export function SettingsShell({
         aria-controls="settings-tabpanel"
         tabIndex={isActive ? 0 : -1}
         onClick={() => onTabChange(item.id)}
-        onKeyDown={(e) => handleTabKeyDown(e, idx, "vertical")}
+        onKeyDown={(e) => handleTabKeyDown(e, idx)}
         className={`relative w-full flex items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors cursor-pointer text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus ${
           isActive
             ? "bg-accent-primary/12 text-text-primary font-semibold"
@@ -130,38 +132,41 @@ export function SettingsShell({
         )}
       />
       <div className="flex flex-col md:flex-row md:items-stretch gap-6 lg:gap-8">
-        {/* Mobile Top Sticky Pill Bar */}
-        <div className="md:hidden sticky top-14 z-20 py-2 bg-surface-page/95 backdrop-blur-xs border-b border-border-subtle">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="tablist" aria-label="Settings sections">
-            {visibleItems.map((item, idx) => {
-              const isActive = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  ref={(el) => {
-                    tabRefs.current[`horizontal-${item.id}`] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  aria-controls="settings-tabpanel"
-                  onClick={() => onTabChange(item.id)}
-                  onKeyDown={(e) => handleTabKeyDown(e, idx, "horizontal")}
-                  className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 text-xs transition-colors cursor-pointer ${
-                    isActive
-                      ? "bg-accent-primary/14 text-text-primary font-semibold"
-                      : "text-text-secondary hover:text-text-primary hover:bg-surface-hover font-medium"
-                  }`}
-                >
-                  <Icon
-                    name={item.icon}
-                    size={14}
-                    className={isActive ? "text-text-accent" : "text-text-muted"}
-                  />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+        {/* Narrow Viewport Section Picker */}
+        <div className="md:hidden pb-3 border-b border-border-subtle">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2 min-w-[200px] flex-1">
+              <label
+                htmlFor="settings-section-picker"
+                className="text-xs font-medium text-text-muted shrink-0"
+              >
+                Section
+              </label>
+              <select
+                id="settings-section-picker"
+                aria-label="Settings section"
+                value={activeTab}
+                onChange={(e) => onTabChange(e.target.value as SettingsTabId)}
+                className="h-9 min-w-0 flex-1 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-sm font-medium text-text-primary focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
+              >
+                <optgroup label="Panel">
+                  {panelItems.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}
+                </optgroup>
+                {teamItems.length > 0 && (
+                  <optgroup label="Team & Remote">
+                    {teamItems.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
             {isLocal && (
               <button
                 type="button"
@@ -169,14 +174,14 @@ export function SettingsShell({
                 aria-checked={showFullVpsControls}
                 aria-label="VPS Mode"
                 onClick={onToggleVpsControls}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ml-auto ${
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus ${
                   showFullVpsControls
                     ? "border-accent-primary/40 bg-accent-primary/10 text-text-primary"
                     : "border-border-subtle bg-surface-card text-text-secondary"
                 }`}
               >
                 <Icon name="globe" size={13} className="text-text-muted" />
-                <span>VPS Mode</span>
+                <span>Show VPS controls</span>
               </button>
             )}
           </div>
@@ -184,7 +189,7 @@ export function SettingsShell({
 
         {/* Desktop & Tablet Left Rail (full-height border-r divider, sticky inner nav) */}
         <aside className="hidden md:block md:w-52 lg:w-60 shrink-0 md:border-r md:border-border-subtle md:pr-6">
-          <div className="md:sticky md:top-6 flex flex-col gap-6">
+          <div className="md:sticky md:top-20 flex flex-col gap-6">
             <nav
               role="tablist"
               aria-label="Settings navigation"
@@ -215,8 +220,8 @@ export function SettingsShell({
                     <p className="text-xs font-medium text-text-primary truncate">
                       VPS &amp; Team Controls
                     </p>
-                    <p className="text-[11px] text-text-muted mt-0.5 truncate">
-                      Remote &amp; multi-user
+                    <p className="text-[11px] text-text-muted mt-0.5">
+                Shows settings only. Does not change access.
                     </p>
                   </div>
                   <button
@@ -247,7 +252,7 @@ export function SettingsShell({
           id="settings-tabpanel"
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab}`}
-          className="min-w-0 flex-1"
+          className="@container/form min-w-0 flex-1"
         >
           {children}
         </div>

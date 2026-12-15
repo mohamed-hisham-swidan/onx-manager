@@ -35,16 +35,16 @@ export function ProjectCard({
   return (
     <li data-testid={`project-card-${project.project_id}`}
       onClick={() => navigate(detailPath)}
-      className={`group grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 border border-border-subtle bg-surface-card transition-colors hover:border-accent-primary/40 cursor-pointer ${
+      className={`group grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 border border-border-subtle bg-surface-card transition-colors hover:border-accent-primary/40 cursor-pointer ${
         list ? "gap-y-1.5 rounded-lg p-3 lg:grid-cols-[minmax(0,1fr)_auto_auto] lg:gap-x-6 lg:px-4" : "grid-rows-[auto_1fr_auto] gap-y-3 rounded-xl p-4"
       }`}>
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-start gap-3">
         <Link to={detailPath} aria-label={`View ${project.title} details`} onClick={(e) => e.stopPropagation()}
           className="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-surface-muted text-text-muted">
           {project.icon_url ? <img loading="lazy" src={project.icon_url} alt="" className="size-full object-cover" /> : <Icon name="plugin" size={22} />}
         </Link>
         <div className="min-w-0">
-          <h3 className="truncate text-base font-semibold tracking-tight text-text-primary group-hover:text-text-accent">
+          <h3 className="line-clamp-2 wrap-anywhere text-base font-semibold tracking-tight text-text-primary group-hover:text-text-accent">
             <Link to={detailPath} onClick={(e) => e.stopPropagation()} title={project.title}>{project.title}</Link>
           </h3>
           <p className="truncate text-xs text-text-muted">by {project.author}</p>

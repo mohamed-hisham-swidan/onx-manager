@@ -494,7 +494,7 @@ describe("ModpackInstallWizardModal", () => {
       />,
     );
     try {
-      expect(screen.getByText("Select", { exact: true })).toBeInTheDocument();
+      expect(screen.getByText("Inspecting", { exact: true })).toBeInTheDocument();
       expect(screen.getByText("Downloading & inspecting Cave Horror Project…")).toBeInTheDocument();
       expect(screen.queryByLabelText("Search Modrinth modpacks")).not.toBeInTheDocument();
       await act(() => vi.advanceTimersByTimeAsync(2000));
@@ -513,7 +513,7 @@ describe("ModpackInstallWizardModal", () => {
       expect(screen.getByText(/50% · 25.0 MB \/ 50.0 MB · 1.00 MB\/s/)).toBeInTheDocument();
       expect(screen.queryByText(/Elapsed:/)).not.toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Cancel inspection$/ }));
       expect(signal?.aborted).toBe(true);
       expect(screen.getByLabelText("Search Modrinth modpacks")).toBeInTheDocument();
       await act(() => vi.advanceTimersByTimeAsync(1000));
@@ -1177,6 +1177,74 @@ describe("ModpackInstallWizardModal", () => {
     expect(screen.queryByText(/existing_world_backup_recommended/)).not.toBeInTheDocument();
     expect(screen.queryByTestId("modpack-skipped-paths-details")).not.toBeInTheDocument();
   });
+
+  it("paginates and filters a 1,130-entry override list while keeping server mods, filtered client items, and warnings distinct", async () => {
+    const user = userEvent.setup();
+    const overrides = Array.from({ length: 1130 }, (_, i) => ({
+      path: `config/pack-${String(i + 1).padStart(4, "0")}.toml`,
+      size: 512,
+    }));
+    const serverMods = Array.from({ length: 82 }, (_, i) => ({
+      path: `mods/server-mod-${i + 1}.jar`,
+      source: "modrinth" as const,
+      download_url: `https://cdn.modrinth.com/data/m${i + 1}.jar`,
+      sha1: null,
+      sha512: null,
+      size: 1_800_000,
+      env_client: "optional" as const,
+      env_server: "required" as const,
+      optional: false,
+    }));
+    const clientFiltered = Array.from({ length: 49 }, (_, i) => `mods/client-only-${i + 1}.jar`);
+    const warnings = Array.from({ length: 44 }, (_, i) => `config_note_${i + 1}: Check config override`);
+
+    mockApi.getServerP55Settings.mockResolvedValueOnce(P55_SETTINGS);
+    mockApi.inspectModpack.mockResolvedValueOnce({
+      ...INSPECTION,
+      plan: {
+        ...PLAN,
+        version_label: "Create Astral · 星辰冒険 2.1.4-Fix (日本語)",
+        files: serverMods,
+        overrides,
+        skipped_client_files: clientFiltered,
+        warnings,
+      },
+    });
+
+    renderWithProviders(
+      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
+    );
+
+    await user.upload(
+      screen.getByTestId("modpack-file-input"),
+      new File(["archive"], "astral.mrpack", { type: "application/zip" }),
+    );
+    await user.click(screen.getByTestId("inspect-modpack-btn"));
+
+    expect(await screen.findByText(/Create Astral · 星辰冒険 2\.1\.4-Fix \(日本語\)/)).toBeInTheDocument();
+    expect(screen.getByText("49")).toBeInTheDocument();
+    expect(screen.getByText("44")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
+    expect(screen.getByRole("tab", { name: "Server Mods (82)" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Filtered Client-Only (49)" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Warnings (44)" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: /Configs & Overrides \(1130\)/i }));
+    expect(screen.getByText("1 / 46")).toBeInTheDocument();
+    expect(screen.getByText("config/pack-0001.toml")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText("2 / 46")).toBeInTheDocument();
+    expect(screen.getByText("config/pack-0026.toml")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Filter filenames"), "pack-1130");
+    expect(screen.getByText("config/pack-1130.toml")).toBeInTheDocument();
+    expect(screen.queryByText("config/pack-0026.toml")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Warnings (44)" }));
+    expect(screen.getByText(/config_note_1: Check config override/)).toBeInTheDocument();
+  });
 });
 
 describe("SafeUpgradeWizardModal", () => {
@@ -1224,7 +1292,7 @@ describe("SafeUpgradeWizardModal", () => {
     expect(screen.getByTestId("continue-upgrade-btn")).toBeDisabled();
 
     await user.click(screen.getByTestId("exclude-entry-mods/BrokenMod.jar"));
-    await user.click(screen.getByRole("button", { name: "Re-evaluate Matrix" }));
+    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
     await waitFor(() =>
       expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
         "srv-p55",
@@ -1241,7 +1309,7 @@ describe("SafeUpgradeWizardModal", () => {
       screen.queryByTestId("prepare-upgrade-test-btn"),
     ).not.toBeInTheDocument();
     const apply = screen.getByTestId("apply-upgrade-live-btn");
-    expect(apply).toHaveTextContent("Apply Change Version");
+    expect(apply).toHaveTextContent("Update srv-p55 to 1.21.4");
     await user.click(apply);
 
     await waitFor(() =>
@@ -1320,7 +1388,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     const prepare = screen.getByTestId("prepare-upgrade-test-btn");
     expect(prepare).toHaveTextContent(
-      "Prepare upgrade-1.21.4 Branch & Start Test",
+      "Test in sandbox",
     );
     await user.click(prepare);
 
@@ -1428,7 +1496,7 @@ describe("SafeUpgradeWizardModal", () => {
     await user.click(screen.getByTestId("plan-upgrade-btn"));
     await screen.findByTestId("upgrade-compatibility-matrix");
     await user.click(screen.getByTestId("keep-entry-mods/BrokenMod.jar"));
-    await user.click(screen.getByRole("button", { name: "Re-evaluate Matrix" }));
+    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
     await waitFor(() =>
       expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
         "srv-p55",
@@ -1445,6 +1513,70 @@ describe("SafeUpgradeWizardModal", () => {
     expect(
       screen.queryByRole("button", { name: /Run Compatibility Matrix/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("exposes disabled .jar.disabled entries, 0 add-on blockers, and keeps downgrade warning only while target < current across rechecks", async () => {
+    const user = userEvent.setup();
+    const disabledMatrix = {
+      ...CLEAN_MATRIX,
+      entries: [
+        ...CLEAN_MATRIX.entries,
+        {
+          ...CLEAN_MATRIX.entries[0],
+          path: "plugins/OptionalTool.jar.disabled",
+          status: "compatible" as const,
+        },
+      ],
+    };
+    mockApi.planServerUpgrade
+      .mockResolvedValueOnce({
+        ...UPGRADE_BASE,
+        source_mc: "1.21.4",
+        target_mc: "1.20.4",
+        status: "planned",
+        matrix: disabledMatrix,
+      })
+      .mockResolvedValueOnce({
+        ...UPGRADE_BASE,
+        source_mc: "1.21.4",
+        target_mc: "1.20.4",
+        status: "planned",
+        matrix: disabledMatrix,
+      });
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    const targetMc = screen.getByLabelText("Target Minecraft");
+    await user.clear(targetMc);
+    await user.type(targetMc, "1.20.4");
+    expect(await screen.findByTestId("downgrade-advisory-banner")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+    expect(await screen.findByTestId("upgrade-compatibility-matrix")).toBeInTheDocument();
+    expect(screen.getByText(/0 add-on blockers/)).toBeInTheDocument();
+    expect(screen.getByText("plugins/OptionalTool.jar.disabled")).toBeInTheDocument();
+    expect(screen.getByText("Disabled")).toBeInTheDocument();
+    expect(screen.getByText(/Older software may fail to load this world/)).toBeInTheDocument();
+
+    // Downgrade warning survives recheck
+    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
+    expect(await screen.findByText(/Older software may fail to load this world/)).toBeInTheDocument();
+
+    // Moving back and choosing an upgrade target clears the downgrade warning
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    const targetAfterBack = await screen.findByLabelText("Target Minecraft");
+    await user.clear(targetAfterBack);
+    await user.type(targetAfterBack, "1.21.5");
+    expect(screen.queryByTestId("downgrade-advisory-banner")).not.toBeInTheDocument();
   });
 
   it("resolves a manual_download_required blocker via upload", async () => {

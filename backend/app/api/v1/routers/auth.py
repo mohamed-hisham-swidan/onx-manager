@@ -84,6 +84,8 @@ async def login(
             user_agent=request.headers.get("user-agent"),
             remember_me=body.remember_me,
             device_label=body.device_label,
+            prior_access_token=request.cookies.get(ACCESS_COOKIE_NAME, ""),
+            prior_refresh_token=request.cookies.get(REFRESH_COOKIE_NAME, ""),
             now=now_utc,
         )
     )

@@ -58,13 +58,10 @@ export function ServerSettingsShell({
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
     currentIndex: number,
-    orientation: "vertical" | "horizontal",
   ) => {
-    const prevKey = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
-    const nextKey = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
     if (
-      e.key !== prevKey &&
-      e.key !== nextKey &&
+      e.key !== "ArrowUp" &&
+      e.key !== "ArrowDown" &&
       e.key !== "Home" &&
       e.key !== "End"
     ) {
@@ -72,9 +69,9 @@ export function ServerSettingsShell({
     }
     e.preventDefault();
     let targetIndex = currentIndex;
-    if (e.key === prevKey) {
+    if (e.key === "ArrowUp") {
       targetIndex = (currentIndex - 1 + allItems.length) % allItems.length;
-    } else if (e.key === nextKey) {
+    } else if (e.key === "ArrowDown") {
       targetIndex = (currentIndex + 1) % allItems.length;
     } else if (e.key === "Home") {
       targetIndex = 0;
@@ -85,7 +82,7 @@ export function ServerSettingsShell({
     if (target) {
       onSearchChange("");
       onTabChange(target.id);
-      tabRefs.current[`${orientation}-${target.id}`]?.focus();
+      tabRefs.current[`vertical-${target.id}`]?.focus();
     }
   };
 
@@ -110,12 +107,12 @@ export function ServerSettingsShell({
           onSearchChange("");
           onTabChange(item.id);
         }}
-        onKeyDown={(e) => handleTabKeyDown(e, idx, "vertical")}
+        onKeyDown={(e) => handleTabKeyDown(e, idx)}
         className={`relative w-full flex items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors cursor-pointer text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus ${
           isActive
             ? item.danger
               ? "bg-status-danger-bg text-status-danger font-medium"
-              : "bg-accent-primary/10 text-accent-primary font-medium"
+              : "bg-accent-primary/10 text-text-accent font-medium"
             : item.danger
               ? "text-text-secondary hover:text-status-danger hover:bg-status-danger-bg/40 font-medium"
               : "text-text-secondary hover:text-text-primary hover:bg-surface-hover font-medium"
@@ -137,7 +134,7 @@ export function ServerSettingsShell({
               isActive
                 ? item.danger
                   ? "text-status-danger shrink-0"
-                  : "text-accent-primary shrink-0"
+                  : "text-text-accent shrink-0"
                 : "text-text-muted shrink-0"
             }
           />
@@ -151,8 +148,8 @@ export function ServerSettingsShell({
   return (
     <div className="mx-auto w-full max-w-6xl xl:max-w-[80rem] space-y-4">
       <div className="flex flex-col @4xl:flex-row @4xl:items-stretch gap-6 @4xl:gap-8">
-        {/* Mobile & Tablet Search + Single-Row Scrollable Pill Bar */}
-        <div className="@4xl:hidden space-y-2.5">
+        {/* Narrow Viewport Search + Accessible Section Picker */}
+        <div className="@4xl:hidden space-y-2.5 bg-surface-page pb-2 border-b border-border-subtle">
           <SearchInput
             size="sm"
             preventFormSubmit
@@ -163,59 +160,45 @@ export function ServerSettingsShell({
             inputClassName="py-2 bg-surface-card border-border-subtle"
           />
 
-          <div
-            role="tablist"
-            aria-label="Server settings sections"
-            className="flex items-center gap-1.5 overflow-x-auto pb-1"
-          >
-            {allItems.map((item, idx) => {
-              const isActive = !isSearching && activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  id={`server-settings-tab-mobile-${item.id}`}
-                  ref={(el) => {
-                    tabRefs.current[`horizontal-${item.id}`] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  aria-controls="server-settings-tabpanel"
-                  onClick={() => {
-                    onSearchChange("");
-                    onTabChange(item.id);
-                  }}
-                  onKeyDown={(e) => handleTabKeyDown(e, idx, "horizontal")}
-                  className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 text-xs transition-colors cursor-pointer ${
-                    isActive
-                      ? item.danger
-                        ? "bg-status-danger-bg text-status-danger font-semibold"
-                        : "bg-accent-primary/12 text-accent-primary font-semibold"
-                      : "text-text-secondary hover:text-text-primary hover:bg-surface-hover font-medium"
-                  }`}
-                >
-                  <Icon
-                    name={item.icon}
-                    size={13}
-                    className={
-                      isActive
-                        ? item.danger
-                          ? "text-status-danger"
-                          : "text-accent-primary"
-                        : "text-text-muted"
-                    }
-                  />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-[200px] flex-1">
+              <label
+                htmlFor="server-settings-section-picker"
+                className="text-xs font-medium text-text-muted shrink-0"
+              >
+                Section
+              </label>
+              <select
+                id="server-settings-section-picker"
+                aria-label="Server settings section"
+                value={activeTab}
+                onChange={(e) => {
+                  onSearchChange("");
+                  onTabChange(e.target.value as ServerSettingsTabId);
+                }}
+                className="h-9 min-w-0 flex-1 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-sm font-medium text-text-primary focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
+              >
+                <optgroup label="Configuration">
+                  {configItems.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Lifecycle & System">
+                  {lifecycleItems.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
 
-          <div className="flex items-center justify-end">
             <Link
               to={serverPropsLink}
               data-testid="edit-server-properties-link-mobile"
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-accent-primary transition-colors"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-text-accent transition-colors shrink-0"
             >
               <Icon name="file" size={13} />
               <span>Edit server.properties →</span>
@@ -225,7 +208,7 @@ export function ServerSettingsShell({
 
         {/* Desktop Left Rail */}
         <aside className="hidden @4xl:block @4xl:w-60 shrink-0 @4xl:border-r @4xl:border-border-subtle @4xl:pr-6">
-          <div className="@4xl:sticky @4xl:top-6 flex flex-col gap-5">
+          <div className="@4xl:sticky @4xl:top-32 flex flex-col gap-5">
             {/* Compact Rail Search */}
             <SearchInput
               size="sm"
@@ -244,14 +227,14 @@ export function ServerSettingsShell({
               className="space-y-5"
             >
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2 px-3 pb-1">
+                <div className="flex flex-col items-start gap-1 px-3 pb-1">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
                     Configuration
                   </span>
                   {gitBacked && activeBranch && (
                     <span
                       data-testid="settings-branch-pill"
-                      className="rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-text-secondary truncate max-w-[100px]"
+                      className="rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-text-secondary max-w-full wrap-anywhere"
                     >
                       {activeBranch === "main" ? "main" : `branch: ${activeBranch}`}
                     </span>
@@ -272,7 +255,7 @@ export function ServerSettingsShell({
               <Link
                 to={serverPropsLink}
                 data-testid="edit-server-properties-link"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-accent-primary transition-colors"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-text-accent transition-colors"
               >
                 <Icon name="file" size={13} />
                 <span>Edit server.properties →</span>
@@ -288,7 +271,7 @@ export function ServerSettingsShell({
           aria-labelledby={
             isSearching ? undefined : `server-settings-tab-${activeTab}`
           }
-          className="min-w-0 flex-1 max-w-4xl xl:max-w-5xl space-y-5"
+          className="@container/form min-w-0 flex-1 max-w-4xl xl:max-w-5xl space-y-5"
         >
           {topNotice}
           {topBanners}

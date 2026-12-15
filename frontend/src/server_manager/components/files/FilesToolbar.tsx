@@ -83,7 +83,7 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
     <div
       className={
         embedded
-          ? "flex flex-col gap-2 shrink-0 border-b border-border-subtle bg-surface-card p-3"
+          ? "flex flex-col gap-2 shrink-0 border-b border-border-subtle bg-surface-card p-2"
           : "flex flex-col gap-3 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-xs"
       }
     >
@@ -125,12 +125,13 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
           className="inline-flex items-center rounded-full border border-border-subtle bg-surface-muted px-2.5 py-0.5 text-xs font-medium text-text-muted tabular-nums"
         >
           {filteredCount} {filteredCount === 1 ? "item" : "items"}
+            {activeBranch && <span className="ml-2 max-w-48 truncate font-mono text-text-accent" title={activeBranch}>{activeBranch}</span>}
         </span>
       </div>
 
       {/* Row 2: Filter + Sort + Primary Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
           <SearchInput
             size="sm"
             aria-label="Filter current directory"
@@ -138,7 +139,7 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
             clearAriaLabel="Clear search filter"
             value={searchQuery}
             onChange={onSearchChange}
-            containerClassName="flex-1 min-w-[180px] max-w-xs"
+            containerClassName="flex-1 min-w-[min(100%,12rem)] max-w-xs"
             inputClassName="border-border-subtle hover:border-border-hover text-sm"
           />
 
@@ -171,9 +172,9 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
               data-testid="files-split-view-toggle"
               aria-pressed={splitView}
               onClick={onToggleSplitView}
-              className={`hidden lg:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                 splitView
-                  ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
+                ? "border-border-focus bg-accent-primary/10 text-text-accent"
                   : "border-border-subtle bg-surface-card text-text-secondary hover:bg-surface-hover hover:text-text-primary"
               }`}
             >
@@ -195,22 +196,27 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
 
           {!isLiveState && !readOnly && (
             <>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="plus"
-                onClick={onOpenNewFile}
-              >
-                New File
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="folder"
-                onClick={onOpenNewFolder}
-              >
-                New Folder
-              </Button>
+              {embedded ? (
+                <details className="relative" onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.currentTarget.open = false;
+                    e.currentTarget.querySelector("summary")?.focus();
+                  }
+                }} onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+                }}>
+                  <summary className="cursor-pointer rounded-lg border border-border-default px-3 py-1.5 text-sm text-text-primary">New</summary>
+                  <div className="absolute left-0 top-full z-10 grid w-32 gap-1 rounded-lg border border-border-default bg-surface-card p-1 shadow-lg">
+                    <Button size="sm" variant="ghost" icon="plus" onClick={onOpenNewFile}>New File</Button>
+                    <Button size="sm" variant="ghost" icon="folder" onClick={onOpenNewFolder}>New Folder</Button>
+                  </div>
+                </details>
+              ) : (
+                <>
+                  <Button size="sm" variant="secondary" icon="plus" onClick={onOpenNewFile}>New File</Button>
+                  <Button size="sm" variant="secondary" icon="folder" onClick={onOpenNewFolder}>New Folder</Button>
+                </>
+              )}
               <Button
                 variant="primary"
                 size="sm"

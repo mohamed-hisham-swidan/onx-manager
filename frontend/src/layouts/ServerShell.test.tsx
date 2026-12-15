@@ -597,12 +597,13 @@ describe("ServerShell", () => {
 
       const select = await screen.findByTestId("branch-switcher-select");
       await waitFor(() => expect(select).toHaveValue("dev"));
-      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Branch");
+      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Sandbox");
       expect(within(select).getByRole("option", { name: "main" })).toBeInTheDocument();
       expect(within(select).getByRole("option", { name: "dev" })).toBeInTheDocument();
 
       await user.selectOptions(select, "main");
       await waitFor(() => expect(select).toHaveValue("main"));
+      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Production");
     });
 
     it("hides the branch selector for simple servers and DB-only advanced servers", () => {

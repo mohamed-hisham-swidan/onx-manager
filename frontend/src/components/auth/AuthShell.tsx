@@ -67,7 +67,7 @@ export function AuthPasswordInput({
   label,
   value,
   onChange,
-  placeholder = "••••••••",
+  placeholder,
   autoComplete,
   required,
   showPassword: controlledShow,
@@ -99,6 +99,7 @@ export function AuthPasswordInput({
           onClick={toggleShow}
           className="absolute inset-y-0 right-0 flex items-center px-3 text-text-muted hover:text-text-primary rounded-r-lg focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus cursor-pointer"
           aria-label={isShown ? "Hide password" : "Show password"}
+          aria-pressed={isShown}
         >
           <Icon name={isShown ? "eye-off" : "eye"} size={16} />
         </button>

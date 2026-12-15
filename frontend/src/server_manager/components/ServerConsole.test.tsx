@@ -454,7 +454,7 @@ describe("ServerConsole Component", () => {
 
     const followBtn = screen.getByTestId("follow-log-toggle");
     expect(followBtn).toHaveTextContent("Follow Log");
-    expect(followBtn).toHaveAttribute("title", "Auto-scrolling enabled");
+    expect(followBtn).toHaveAttribute("title", "Auto-scrolling enabled — pause to inspect earlier lines");
 
     const viewport = screen.getByTestId("console-output-viewport");
     Object.defineProperty(viewport, "scrollHeight", { value: 1000, configurable: true });
@@ -469,12 +469,12 @@ describe("ServerConsole Component", () => {
     viewport.scrollTop = 0;
     expect(fireEvent.wheel(viewport, { deltaY: -40 })).toBe(false);
     fireEvent.scroll(viewport);
-    expect(followBtn).toHaveAttribute("title", "Auto-scrolling paused");
+    expect(followBtn).toHaveAttribute("title", "Auto-scrolling paused — follow to jump to the latest line");
 
     const jumpBtn = screen.getByTestId("console-jump-latest-btn");
     expect(jumpBtn).toBeInTheDocument();
     await user.click(jumpBtn);
-    expect(followBtn).toHaveAttribute("title", "Auto-scrolling enabled");
+    expect(followBtn).toHaveAttribute("title", "Auto-scrolling enabled — pause to inspect earlier lines");
   });
 
   it("displays crash alert banner when server is crashed and opens crash report modal with server name", async () => {

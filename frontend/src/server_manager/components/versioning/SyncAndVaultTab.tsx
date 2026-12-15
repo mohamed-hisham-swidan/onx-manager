@@ -138,7 +138,7 @@ export function SyncAndVaultTab({
         onOpenDeliveriesModal={onOpenWebhookDeliveries}
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 xl:grid-cols-2 items-start gap-5">
         {/* 2. Rollback Retention Policy */}
         <section
           aria-label="Rollback Retention Policy"
@@ -146,19 +146,20 @@ export function SyncAndVaultTab({
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Icon name="restart" size={16} className="text-accent-primary" />
+              <Icon name="restart" size={16} className="text-text-accent" />
               <h2 className="text-sm font-bold text-text-primary">
                 Keep Previous Server Files
               </h2>
             </div>
             {settings?.previous_tree_retention && (
               <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] text-text-secondary">
+                Saved: {" "}
                 {RETENTION_POLICY_OPTIONS.find((option) => option.value === settings.previous_tree_retention)?.label ?? "Custom retention"}
               </span>
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Choose how long to keep the previous server files for rollback after a deployment or restore.
+            This policy applies to deployments and restores. An existing rollback offer describes files still retained now.
           </p>
 
           <div className="grid gap-2 md:grid-cols-2">
@@ -181,7 +182,7 @@ export function SyncAndVaultTab({
                     setRetentionSavedMsg(null);
                   }}
                   disabled={!canEdit || isSavingRetention}
-                  className="mt-0.5 text-accent-primary focus:ring-accent-primary"
+                  className="mt-0.5 text-text-accent focus:ring-accent-primary"
                 />
                 <div className="min-w-0">
                   <div className="font-semibold text-text-primary">{opt.label}</div>
@@ -190,7 +191,7 @@ export function SyncAndVaultTab({
               </label>
             ))}
           </div>
-
+          {draftRetention && draftRetention !== settings?.previous_tree_retention && <p className="text-sm text-text-secondary">Unsaved selection: {RETENTION_POLICY_OPTIONS.find((option) => option.value === draftRetention)?.label}</p>}
           {retentionSavedMsg && (
             <div className="text-xs text-status-success font-medium">
               {retentionSavedMsg}
@@ -222,7 +223,7 @@ export function SyncAndVaultTab({
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Icon name="database" size={16} className="text-accent-primary" />
+              <Icon name="database" size={16} className="text-text-accent" />
               <h2 className="text-sm font-bold text-text-primary">
                 Sandbox Data Templates ({dataTemplates.length})
               </h2>
@@ -242,7 +243,7 @@ export function SyncAndVaultTab({
             Reusable world &amp; plugin data snapshots for seeding isolated branch sandboxes.
           </p>
 
-          <div className="space-y-2 flex-1 max-h-64 overflow-y-auto pr-1">
+          <div className="space-y-2">
             {dataTemplates.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
                 No data templates saved yet.
@@ -302,7 +303,7 @@ export function SyncAndVaultTab({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Icon name="lock" size={16} className="text-accent-primary" />
+            <Icon name="lock" size={16} className="text-text-accent" />
             <h2 className="text-sm font-bold text-text-primary">
               Live Data &amp; Secret Vault
             </h2>
@@ -362,9 +363,9 @@ export function SyncAndVaultTab({
                     checked={pinnedSnapshot}
                     onChange={(e) => setPinnedSnapshot(e.target.checked)}
                     disabled={vaultBusy}
-                    className="rounded border-border-default text-accent-primary focus:ring-accent-primary"
+                    className="rounded border-border-default text-text-accent focus:ring-accent-primary"
                   />
-                  Pin snapshot (prevents accidental deletion)
+                  Pin the next snapshot to prevent accidental deletion
                 </label>
                 <button
                   type="button"
@@ -401,7 +402,7 @@ export function SyncAndVaultTab({
                 No live data snapshots recorded yet.
               </div>
             ) : (
-              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              <div className="space-y-2">
                 {snapshots.map((s) => (
                   <div
                     key={s.snapshot_id}
@@ -413,7 +414,7 @@ export function SyncAndVaultTab({
                           {formatDateTime(s.created_at)}
                         </span>
                         {s.pinned && (
-                          <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-primary">
+                          <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-text-accent">
                             Pinned
                           </span>
                         )}

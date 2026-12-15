@@ -239,7 +239,9 @@ export function tokenizeConsoleLine(
 
 export function getLevelTagClass(levelTag: string | null): string {
   const upper = (levelTag ?? "").toUpperCase();
-  if (upper === "ERROR" || upper === "FATAL" || upper === "SEVERE") {
+  if (upper === "FATAL") return "text-terminal-fatal font-bold";
+  if (upper === "DEBUG") return "text-terminal-muted";
+  if (upper === "ERROR" || upper === "SEVERE") {
     return "text-terminal-error font-bold";
   }
   if (upper === "WARN" || upper === "WARNING") {

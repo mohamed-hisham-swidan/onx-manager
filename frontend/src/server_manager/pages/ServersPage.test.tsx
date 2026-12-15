@@ -222,10 +222,10 @@ describe("ServersPage", () => {
     } as unknown as ReturnType<typeof useRetryProvisioningServer>);
   });
 
-  it("renders header with count pill, action buttons, and compact fleet summary", () => {
+  it("renders a single fleet total, action buttons, and compact fleet summary", () => {
     renderPage();
     expect(screen.getByRole("heading", { name: "Servers" })).toBeInTheDocument();
-    expect(screen.getByTestId("servers-count-pill")).toHaveTextContent("3");
+    expect(screen.queryByTestId("servers-count-pill")).not.toBeInTheDocument();
     expect(screen.getByText("New Server")).toBeInTheDocument();
     expect(screen.getByText("Import")).toBeInTheDocument();
     expect(screen.getByText(/3 instances · 1 online · 7 players/)).toBeInTheDocument();
@@ -430,7 +430,7 @@ describe("ServersPage", () => {
     expect(screen.getByRole("button", { name: "Import Existing Server" })).toBeInTheDocument();
   });
 
-  it("renders quick-deploy card when exactly 1 server exists and uses the md two-column grid", () => {
+  it("renders quick-deploy card when exactly 1 server exists and adapts columns to the available width", () => {
     vi.mocked(useServersList).mockReturnValue({
       data: [mockServers[0]],
       isLoading: false,
@@ -442,12 +442,12 @@ describe("ServersPage", () => {
     expect(screen.getByTestId("quick-deploy-card")).toBeInTheDocument();
     expect(screen.getByText("Deploy Another Instance")).toBeInTheDocument();
     const grid = screen.getByTestId("servers-cards-grid");
-    expect(grid.className).toContain("md:grid-cols-2");
-    expect(grid.className).toContain("2xl:grid-cols-3");
+    expect(grid.className).toContain("auto-fit");
+    expect(grid.className).toContain("minmax(min(100%,28rem),1fr)");
     expect(grid.className.split(" ")).not.toContain("xl:grid-cols-3");
   });
 
-  it("uses a static md two-column and 2xl three-column cards grid regardless of card count", () => {
+  it("keeps a readable card width regardless of card count", () => {
     vi.mocked(useServersList).mockReturnValue({
       data: [mockServers[0], mockServers[1]],
       isLoading: false,
@@ -457,8 +457,8 @@ describe("ServersPage", () => {
 
     const { unmount } = renderPage();
     const twoCardGrid = screen.getByTestId("servers-cards-grid");
-    expect(twoCardGrid.className).toContain("md:grid-cols-2");
-    expect(twoCardGrid.className).toContain("2xl:grid-cols-3");
+    expect(twoCardGrid.className).toContain("auto-fit");
+    expect(twoCardGrid.className).toContain("minmax(min(100%,28rem),1fr)");
     expect(twoCardGrid.className.split(" ")).not.toContain("xl:grid-cols-3");
     unmount();
 
@@ -471,8 +471,8 @@ describe("ServersPage", () => {
 
     renderPage();
     const threeCardGrid = screen.getByTestId("servers-cards-grid");
-    expect(threeCardGrid.className).toContain("md:grid-cols-2");
-    expect(threeCardGrid.className).toContain("2xl:grid-cols-3");
+    expect(threeCardGrid.className).toContain("auto-fit");
+    expect(threeCardGrid.className).toContain("minmax(min(100%,28rem),1fr)");
     expect(threeCardGrid.className.split(" ")).not.toContain("xl:grid-cols-3");
   });
 
@@ -559,16 +559,16 @@ describe("ServersPage", () => {
     expect(screen.queryByLabelText("Start Restoring World")).not.toBeInTheDocument();
   });
 
-  it("uses the secondary Start button styling in Cards and List views", async () => {
+  it("keeps Start prominent in cards and secondary in list view", async () => {
     const user = userEvent.setup();
     renderPage();
 
     const cardStart = screen.getByLabelText("Start Beta Plot");
     expect(cardStart).toHaveTextContent("Start");
-    expect(cardStart.className).toContain("border-border-subtle");
-    expect(cardStart.className).toContain("bg-surface-elevated");
-    expect(cardStart.className).toContain("text-text-primary");
-    expect(cardStart.className).toContain("hover:bg-surface-hover");
+    expect(cardStart.className).toContain("border-transparent");
+    expect(cardStart.className).toContain("bg-accent-primary");
+    expect(cardStart.className).toContain("text-accent-contrast-text");
+    expect(cardStart.className).toContain("hover:bg-accent-hover");
 
     await user.click(screen.getByRole("button", { name: "Compact list view" }));
 

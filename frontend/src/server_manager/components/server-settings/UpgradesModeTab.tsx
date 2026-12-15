@@ -148,8 +148,7 @@ export function UpgradesModeTab({
               )}
             </div>
             <p className="text-xs text-text-muted">
-              Plan a Minecraft version or loader change with plugin compatibility
-              checks, optional isolated branch testing, and atomic rollback protection.
+              Review compatibility before changing Minecraft or the loader.
             </p>
           </div>
           {canWrite && (
@@ -180,9 +179,14 @@ export function UpgradesModeTab({
             </Button>
           )}
         </div>
+        {canWrite && !changeVersionNotice && (isWorktreeLocked || isServerLocked) && (
+          <p className="text-sm text-text-secondary">{isWorktreeLocked
+            ? "Stop the running branch container before changing versions."
+            : "Wait for the current lifecycle operation to finish before changing versions."}</p>
+        )}
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-3">
-          <div className="rounded-lg border border-border-subtle bg-surface-muted p-3">
+          <div className="min-w-0 py-1">
             <p className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
               Minecraft Version
             </p>
@@ -190,7 +194,7 @@ export function UpgradesModeTab({
               {server.minecraft_version ?? "Unknown"}
             </p>
           </div>
-          <div className="rounded-lg border border-border-subtle bg-surface-muted p-3">
+          <div className="min-w-0 py-1">
             <p className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
               Software / Loader
             </p>
@@ -198,14 +202,14 @@ export function UpgradesModeTab({
               <LoaderBadge loader={server.server_type} />
             </div>
           </div>
-          <div className="rounded-lg border border-border-subtle bg-surface-muted p-3">
+          <div className="min-w-0 py-1">
             <p className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
               Active Change Status
             </p>
             <p className="mt-1 font-mono text-xs font-semibold text-text-primary">
               {hasResumableUpgrade && activeUpgrade
                 ? `${formatUpgradeStatus(activeUpgrade.status)} → MC ${activeUpgrade.target_mc}`
-                : "Up to date"}
+                : "No active change"}
             </p>
           </div>
         </div>
@@ -226,8 +230,9 @@ export function UpgradesModeTab({
       />
 
       <SafeUpgradeWizardModal
-        key={`${serverId}-change-version-wizard`}
+        key={`${serverId}-${activeBranch}-change-version-wizard`}
         serverId={serverId}
+        serverName={server.name}
         isOpen={isChangeVersionOpen}
         onClose={() => setIsChangeVersionOpen(false)}
         serverMode={server.mode}

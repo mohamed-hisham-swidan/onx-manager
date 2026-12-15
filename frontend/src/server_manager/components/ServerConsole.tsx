@@ -584,7 +584,7 @@ export function ServerConsole({
       )}
 
       {/* Terminal Frame */}
-      <div className="flex flex-col flex-1 min-h-0 bg-terminal-bg text-terminal-text font-mono text-xs rounded-xl border border-terminal-border overflow-hidden mb-3">
+      <div className="flex flex-col flex-1 min-h-0 bg-terminal-bg text-terminal-text font-mono text-[13px] leading-[20px] rounded-xl border border-terminal-border overflow-hidden mb-3">
         <ConsoleToolbar
           serverId={serverId}
           isRunning={isRunning}
@@ -632,7 +632,7 @@ export function ServerConsole({
             ref={containerRef}
             onScroll={handleScroll}
             data-testid="console-output-viewport"
-            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 space-y-0.5 select-text leading-relaxed"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 select-text"
           >
             {unprovisioned ? (
               <p className="text-terminal-muted font-sans">Ready to start. Choose a data template or start with a fresh world.</p>

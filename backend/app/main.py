@@ -694,6 +694,8 @@ async def lifespan(_app: FastAPI):
     await scheduler.stop()
     await task_queue.stop()
     await metrics_collector.close()
+    if versioning._branch_runtime_service is not None:
+        await versioning._branch_runtime_service.close()
     await close_http_client()
     await database.close()
 

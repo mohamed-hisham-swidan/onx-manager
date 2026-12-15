@@ -25,6 +25,7 @@ function renderTab(options?: { canIsolate?: boolean; canDelete?: boolean }) {
     <QueryClientProvider client={queryClient}>
       <DangerZoneTab
         serverId="srv-1"
+        serverName="Survival"
         canIsolate={options?.canIsolate ?? true}
         canDelete={options?.canDelete ?? true}
         isDeleting={false}
@@ -73,7 +74,7 @@ describe("DangerZoneTab network isolation", () => {
       screen.getByRole("button", { name: "Kill Switch" }),
     );
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("Isolate this server?")).toBeInTheDocument();
+    expect(screen.getByText('Isolate "Survival" and all branches?')).toBeInTheDocument();
     expect(
       screen.getByText(/disable PlayIt, managed port forwarding and Cloudflare TCP/),
     ).toBeInTheDocument();

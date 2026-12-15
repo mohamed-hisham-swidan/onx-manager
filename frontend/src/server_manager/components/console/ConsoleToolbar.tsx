@@ -56,7 +56,7 @@ function getStreamBadge(
 ): { label: string; dotClass: string; badgeClass: string } {
   if (!isRunning) {
     return {
-      label: "Offline",
+      label: hasLines ? "Log history" : "Offline",
       dotClass: "bg-terminal-muted",
       badgeClass: "border-terminal-border bg-terminal-bg text-terminal-muted",
     };
@@ -232,7 +232,7 @@ export function ConsoleToolbar({
               >
                 <Icon name="users" size={12} className="text-terminal-muted" />
                 <span>
-                  {livePlayers ?? 0} / {maxPlayers} Players
+              {livePlayers ?? "—"} / {maxPlayers} Players
                 </span>
               </div>
 
@@ -453,13 +453,14 @@ export function ConsoleToolbar({
           <button
             type="button"
             data-testid="follow-log-toggle"
+            aria-pressed={followLog}
             onClick={onToggleFollowLog}
             className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-sans font-medium border transition-colors cursor-pointer ${
               followLog
                 ? "bg-status-success-bg text-terminal-command border-status-success-border"
                 : "bg-terminal-bg text-terminal-muted border-terminal-border hover:text-terminal-text"
             }`}
-            title={followLog ? "Auto-scrolling enabled" : "Auto-scrolling paused"}
+            title={followLog ? "Auto-scrolling enabled — pause to inspect earlier lines" : "Auto-scrolling paused — follow to jump to the latest line"}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${

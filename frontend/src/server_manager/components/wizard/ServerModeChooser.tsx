@@ -1,4 +1,5 @@
 import type { ServerMode } from "@/server_manager/types";
+import { Icon } from "@/components/ui/Icon";
 
 interface ServerModeChooserProps {
   value: ServerMode;
@@ -26,6 +27,7 @@ export function ServerModeChooser({
           type="button"
           data-testid="server-mode-simple"
           onClick={() => onChange("simple")}
+          aria-pressed={isSimple}
           disabled={disabled}
           className={`px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer ${
             isSimple
@@ -37,11 +39,7 @@ export function ServerModeChooser({
             <span className="font-semibold text-sm text-text-primary">
               Simple
             </span>
-            {isSimple && (
-              <span className="text-[10px] bg-status-success-bg text-status-success px-1.5 py-0.5 rounded font-medium border border-status-success/30">
-                Active
-              </span>
-            )}
+            {isSimple && <Icon name="check" size={16} className="text-text-accent" />}
           </div>
           <div className="text-xs text-text-muted mt-0.5">
             Standard server folders with no extra setup. Recommended for most servers.
@@ -53,6 +51,7 @@ export function ServerModeChooser({
             type="button"
             data-testid="server-mode-advanced"
             onClick={() => onChange("advanced")}
+            aria-pressed={isAdvanced}
             disabled={disabled}
             className={`px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer ${
               isAdvanced
@@ -64,12 +63,13 @@ export function ServerModeChooser({
               <span className="font-semibold text-sm text-text-primary">
                 Advanced
               </span>
-              <span className="text-[10px] bg-accent-primary/15 text-accent-primary px-1.5 py-0.5 rounded font-medium border border-accent-primary/30">
+              {isAdvanced && <Icon name="check" size={16} className="text-text-accent" />}
+              <span className="text-[10px] bg-accent-primary/15 text-text-accent px-1.5 py-0.5 rounded font-medium border border-accent-primary/30">
                 Git &amp; Versioning
               </span>
             </div>
             <div className="text-xs text-text-muted mt-0.5">
-              Save server snapshots, test changes safely, and roll back anytime.
+              Track configuration changes in Git and test them on separate branches.
             </div>
           </button>
         )}

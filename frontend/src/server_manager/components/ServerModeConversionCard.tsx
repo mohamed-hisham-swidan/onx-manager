@@ -224,7 +224,7 @@ export function ServerModeConversionCard({
           <>
             <div className="space-y-1">
               <h4 className="text-sm font-medium text-text-primary">
-                Convert to Simple Mode
+            Create Simple Mode copy
               </h4>
               <p className="text-xs text-text-muted">
                 Creates a brand-new Simple server from a clean export; &ldquo;{server.name}&rdquo; is NOT modified or deleted.
@@ -292,7 +292,7 @@ export function ServerModeConversionCard({
                 disabled={readOnly || !isConvertible || convertToSimple.isPending}
                 icon="copy"
               >
-                {convertToSimple.isPending ? "Creating..." : "Create Simple Server"}
+                {convertToSimple.isPending ? "Creating..." : "Create Simple Mode copy"}
               </Button>
               {createdSimpleServerId && (
                 <Button
@@ -316,14 +316,14 @@ export function ServerModeConversionCard({
           size="lg"
           title={simpleConfirm ? simpleConfirmTitle : "Convert Server to Advanced Mode?"}
           description={simpleConfirm
-            ? "Creates a new server from the reviewed stopped source. The source stays unchanged."
+          ? `Create "${simpleName}" from "${server.name}". The stopped source stays unchanged.`
             : "Converts this server in place after creating a verified safety backup."}
           footer={
             <div className="flex justify-end gap-2">
               <Button onClick={closeReview} disabled={converting} variant="outline">Cancel</Button>
               <Button disabled={converting || !review.selection}
                 onClick={simpleConfirm ? handleConfirmConvertToSimple : handleConfirmConvertToAdvanced}>
-                {simpleConfirm ? "Create Simple Server" : "Convert"}
+                {simpleConfirm ? "Create Simple Mode copy" : "Convert"}
               </Button>
             </div>
           }

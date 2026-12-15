@@ -52,7 +52,7 @@ function CpuSparkline({ points, isCollecting }: { points: number[]; isCollecting
     <svg
       viewBox={`0 0 ${width} ${height}`}
       preserveAspectRatio="none"
-      className="h-7 w-full text-accent-primary overflow-visible"
+      className="h-7 w-full text-text-accent overflow-visible"
       role="img"
       aria-label="Server CPU trend sparkline"
     >
@@ -130,7 +130,7 @@ export function DashboardKpiStrip({
           <div className="min-w-0 flex-1"><CpuSparkline points={telemetry.cpuHistory} isCollecting={hasRunningServers && telemetry.cpuHistory.length < 2} /></div>
         </div>
         <div className="h-1 overflow-hidden rounded-full bg-surface-active">
-          <div className="h-full bg-accent-primary" style={{ width: `${hasRunningServers ? Math.min(100, Math.max(0, telemetry.cpuPercent)) : 0}%` }} />
+          <div className="h-full bg-[var(--meter-cpu)]" style={{ width: `${hasRunningServers ? Math.min(100, Math.max(0, telemetry.cpuPercent)) : 0}%` }} />
         </div>
         <div className="mt-auto flex flex-wrap items-center gap-x-2 text-[11px]">
           <span>Host {hostCpuPercent === null ? "—" : `${hostCpuPercent.toFixed(1)}%`}</span>
@@ -143,16 +143,16 @@ export function DashboardKpiStrip({
         <div>{hostRamUsedMb !== null && hostTotalRamMb !== null ? <><span className={value}>{formatRamGb(hostRamUsedMb)}</span> / {formatRamGb(hostTotalRamMb)}</> : <span className={value}>Unavailable</span>}</div>
         {hostRamUsedMb !== null && hostTotalRamMb !== null && hostTotalRamMb > 0 && (
           <div className="h-1 overflow-hidden rounded-full bg-surface-active">
-            <div className="h-full bg-accent-primary" style={{ width: `${Math.min(100, 100 * hostRamUsedMb / hostTotalRamMb)}%` }} />
+            <div className="h-full bg-[var(--meter-ram)]" style={{ width: `${Math.min(100, 100 * hostRamUsedMb / hostTotalRamMb)}%` }} />
           </div>
         )}
         <span title={`${formatRamGb(telemetry.activeAllocatedMb)} allocated${allocatableRamMb == null ? "" : ` / ${formatRamGb(allocatableRamMb)} budget`}`}>Servers use {formatRamGb(telemetry.liveRssMb)}</span>
       </section>
       {showDisk && <section aria-label="Host Storage" className={cell}>
         <h2><Link to="/settings?tab=integrations" className={shortcut}>Host Storage</Link></h2>
-        <div><span className={value}>{formatBytes(total - diskUsed)}</span> free</div>
+          <div><span className={value}>{formatBytes(diskUsed)}</span> used · <span>{formatBytes(total - diskUsed)}</span> free</div>
         <div className="flex items-center gap-2">
-          <div className="h-1 flex-1 overflow-hidden rounded-full bg-surface-active"><div className="h-full bg-accent-primary" style={{width: `${100 * diskUsed / total}%`}} /></div>
+          <div className="h-1 flex-1 overflow-hidden rounded-full bg-surface-active"><div className="h-full bg-[var(--meter-disk)]" style={{width: `${100 * diskUsed / total}%`}} /></div>
           {formatBytes(total)} total
         </div>
       </section>}

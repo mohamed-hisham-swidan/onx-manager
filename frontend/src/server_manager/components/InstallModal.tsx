@@ -284,10 +284,79 @@ export function InstallModal({
   }, [isDualProject, selectedServer, baseEffectiveType]);
   const typeLabel = effectiveType === "mod" ? "Mod" : "Plugin";
 
+  const [branchState, setBranchState] = useState<{
+    serverId: string | null;
+    branches: ServerBranch[];
+    error: string | null;
+  }>({ serverId: null, branches: [], error: null });
+  const [branchFetchNonce, setBranchFetchNonce] = useState(0);
+  const [manualBranch, setManualBranch] = useState<string | null>(null);
+  const isAdvancedServer = selectedServer?.mode === "advanced";
+
+  const api = useMemo(() => createAuthenticatedApi(), []);
+  const hasBranchesApi = typeof api.getServerBranches === "function";
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isOpen || !selectedServerId || !isAdvancedServer || !hasBranchesApi) {
+      return;
+    }
+    api
+      .getServerBranches(selectedServerId)
+      .then((res) => {
+        if (!cancelled) {
+          setBranchState({
+            serverId: selectedServerId,
+            branches: Array.isArray(res) ? res : [],
+            error: null,
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBranchState({
+            serverId: selectedServerId,
+            branches: [],
+            error: errorMessage(err),
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, hasBranchesApi, isOpen, selectedServerId, isAdvancedServer, branchFetchNonce]);
+
+  const branchesLoading = Boolean(
+    isOpen &&
+      selectedServerId &&
+      isAdvancedServer &&
+      hasBranchesApi &&
+      branchState.serverId !== selectedServerId,
+  );
+  const branchesError =
+    isAdvancedServer && branchState.serverId === selectedServerId ? branchState.error : null;
+  const branches = useMemo(
+    () =>
+      isAdvancedServer && branchState.serverId === selectedServerId ? branchState.branches : [],
+    [isAdvancedServer, branchState.serverId, branchState.branches, selectedServerId],
+  );
+
+  const gitBacked = isAdvancedServer && branches.some((b) => b.worktree_path != null);
+  const targetBranch = useMemo(() => {
+    if (!gitBacked) return undefined;
+    if (manualBranch && branches.some((b) => b.name === manualBranch)) {
+      return manualBranch;
+    }
+    if (branch && branch !== "main" && branches.some((b) => b.name === branch)) {
+      return branch;
+    }
+    return branches.find((b) => b.name !== "main")?.name ?? "main";
+  }, [gitBacked, manualBranch, branch, branches]);
+
   const versionsQuery = useProjectVersions(selectedServerId, project.project_id, {
-    enabled: isOpen && !!selectedServerId,
+    enabled: isOpen && !!selectedServerId && !branchesLoading && !branchesError,
     limit: 50,
-    ...(branch ? { branch } : {}),
+    ...(targetBranch ? { branch: targetBranch } : {}),
   });
 
   const versionsResponse: PluginVersionsResponse | undefined = versionsQuery.data;
@@ -391,75 +460,6 @@ export function InstallModal({
     selectedGameVersion,
     selectedLoader,
   ]);
-
-  const [branchState, setBranchState] = useState<{
-    serverId: string | null;
-    branches: ServerBranch[];
-    error: string | null;
-  }>({ serverId: null, branches: [], error: null });
-  const [branchFetchNonce, setBranchFetchNonce] = useState(0);
-  const [manualBranch, setManualBranch] = useState<string | null>(null);
-  const isAdvancedServer = selectedServer?.mode === "advanced";
-
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  const hasBranchesApi = typeof api.getServerBranches === "function";
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!isOpen || !selectedServerId || !isAdvancedServer || !hasBranchesApi) {
-      return;
-    }
-    api
-      .getServerBranches(selectedServerId)
-      .then((res) => {
-        if (!cancelled) {
-          setBranchState({
-            serverId: selectedServerId,
-            branches: Array.isArray(res) ? res : [],
-            error: null,
-          });
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setBranchState({
-            serverId: selectedServerId,
-            branches: [],
-            error: errorMessage(err),
-          });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, hasBranchesApi, isOpen, selectedServerId, isAdvancedServer, branchFetchNonce]);
-
-  const branchesLoading = Boolean(
-    isOpen &&
-      selectedServerId &&
-      isAdvancedServer &&
-      hasBranchesApi &&
-      branchState.serverId !== selectedServerId,
-  );
-  const branchesError =
-    isAdvancedServer && branchState.serverId === selectedServerId ? branchState.error : null;
-  const branches = useMemo(
-    () =>
-      isAdvancedServer && branchState.serverId === selectedServerId ? branchState.branches : [],
-    [isAdvancedServer, branchState.serverId, branchState.branches, selectedServerId],
-  );
-
-  const gitBacked = isAdvancedServer && branches.some((b) => b.worktree_path != null);
-  const targetBranch = useMemo(() => {
-    if (!gitBacked) return undefined;
-    if (manualBranch && branches.some((b) => b.name === manualBranch)) {
-      return manualBranch;
-    }
-    if (branch && branch !== "main" && branches.some((b) => b.name === branch)) {
-      return branch;
-    }
-    return branches.find((b) => b.name !== "main")?.name ?? "main";
-  }, [gitBacked, manualBranch, branch, branches]);
 
   const mainIsProtected =
     branches.find((b) => b.name === "main")?.is_protected === true;
@@ -634,6 +634,10 @@ export function InstallModal({
   };
 
   function handleSelectServer(nextServerId: string) {
+    if (nextServerId === selectedServerId) {
+      setIsChangingServer(false);
+      return;
+    }
     setManuallyChosenServerId(nextServerId);
     setManualGameVersion(null);
     setManualLoader(null);
@@ -656,7 +660,7 @@ export function InstallModal({
   }
 
   function handleInstallOnlyThis() {
-    if (!selectedServerId || !activeVersion || isBranchGateBlocked || isBusy) return;
+    if (installDisabled || !activeVersion) return;
     install.mutate(
       {
         project_id: project.project_id,
@@ -679,7 +683,7 @@ export function InstallModal({
   }
 
   async function handleInstallWithDependencies() {
-    if (!selectedServerId || !activeVersion || isBranchGateBlocked || isBusy) return;
+    if (installDisabled || !activeVersion) return;
     if (missingDependencies.length === 0) {
       handleInstallOnlyThis();
       return;
@@ -749,6 +753,7 @@ export function InstallModal({
   const installDisabled =
     !selectedServerId ||
     !activeVersion ||
+    versionsQuery.isLoading || versionsQuery.isError ||
     isBusy ||
     compatibleServers.length === 0 ||
     isBranchGateBlocked;
@@ -816,7 +821,17 @@ export function InstallModal({
       closeOnBackdrop={!isBusy}
       closeOnEscape={!isBusy}
       closeButtonAriaLabel="Close modal"
-      footer={modalFooter}
+      footer={
+        <div className="space-y-2">
+          {selectedServer && (
+            <p className="text-xs text-text-secondary wrap-anywhere">
+              Install target: {selectedServer.name} · {targetBranch ?? (isAdvancedServer ? "Server scope" : "Live server")}
+              {" · "}{selectedServer.server_type} · MC {selectedServer.minecraft_version}
+            </p>
+          )}
+          {modalFooter}
+        </div>
+      }
       title={
         <div className="flex items-center gap-3 min-w-0">
           {project.icon_url ? (
@@ -831,7 +846,7 @@ export function InstallModal({
             </div>
           )}
           <div className="min-w-0">
-            <span className="block truncate text-lg font-bold text-text-primary">
+            <span className="block wrap-anywhere text-lg font-bold text-text-primary">
               {project.title}
             </span>
             <p className="text-xs text-text-muted font-normal">
@@ -880,7 +895,7 @@ export function InstallModal({
                     type="button"
                     onClick={() => setIsChangingServer(!isChangingServer)}
                     disabled={isBusy}
-                    className="text-xs font-medium text-accent-primary hover:underline disabled:opacity-50 cursor-pointer"
+                    className="text-xs font-medium text-text-accent hover:underline disabled:opacity-50 cursor-pointer"
                   >
                     {isChangingServer ? "Cancel" : "Change Server"}
                   </button>
@@ -896,7 +911,7 @@ export function InstallModal({
                       onClick={() => handleSelectServer(s.server_id)}
                       className={`w-full flex items-center justify-between rounded-lg p-2.5 text-left text-xs transition-colors cursor-pointer ${
                         selectedServerId === s.server_id
-                          ? "bg-accent-primary/10 text-accent-primary font-medium"
+                          ? "bg-accent-primary/10 text-text-accent font-medium"
                           : "hover:bg-surface-hover text-text-secondary"
                       }`}
                     >
@@ -907,7 +922,7 @@ export function InstallModal({
                         </span>
                       </div>
                       {selectedServerId === s.server_id && (
-                        <Icon name="check" size={14} className="text-accent-primary" />
+                        <Icon name="check" size={14} className="text-text-accent" />
                       )}
                     </button>
                   ))}
@@ -968,7 +983,12 @@ export function InstallModal({
                   aria-label="Target branch"
                   data-testid="install-modal-branch-select"
                   value={targetBranch ?? "main"}
-                  onChange={(e) => setManualBranch(e.target.value)}
+                  onChange={(event) => {
+                    setManualBranch(event.target.value);
+                    setManualGameVersion(null);
+                    setManualLoader(null);
+                    setHasUserChangedPickers(true);
+                  }}
                   disabled={isBusy}
                   className="w-full rounded-xl border border-border-subtle bg-surface-card p-2.5 text-xs font-medium text-text-primary focus:border-border-focus focus:outline-none"
                 >
@@ -1126,9 +1146,9 @@ export function InstallModal({
                           </span>
                         )}
                         {activeVersion.version_id === recommendedVersion?.version_id && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-accent-primary/10 px-2 py-0.5 text-[10px] font-semibold text-accent-primary">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-accent-primary/10 px-2 py-0.5 text-[10px] font-semibold text-text-accent">
                             <Icon name="check" size={10} />
-                            Recommended
+                    <span>Recommended</span> · compatibility match
                           </span>
                         )}
                       </div>

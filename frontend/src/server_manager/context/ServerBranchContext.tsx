@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useLayoutEffect } from "react";
 import type { ServerMode } from "@/server_manager/types";
 
 export interface ServerBranchContextValue {
@@ -14,6 +14,7 @@ export interface ServerBranchContextValue {
   serverMode?: ServerMode;
   /** Real protection flag of the `main` branch, when known. */
   isMainProtected?: boolean;
+  setBranchDraft?: (label: string | null) => void;
 }
 
 export const ServerBranchContext =
@@ -21,4 +22,13 @@ export const ServerBranchContext =
 
 export function useServerBranchContext(): ServerBranchContextValue | null {
   return useContext(ServerBranchContext);
+}
+
+export function useBranchDraft(label: string | null) {
+  const setDraft = useServerBranchContext()?.setBranchDraft;
+  useLayoutEffect(() => {
+    if (!setDraft || !label) return;
+    setDraft(label);
+    return () => setDraft(null);
+  }, [label, setDraft]);
 }

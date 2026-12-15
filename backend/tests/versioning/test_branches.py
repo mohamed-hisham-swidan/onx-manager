@@ -3457,6 +3457,111 @@ class _TrackBFakeDockerRunner:
         return 0, ""
 
 
+@pytest.mark.parametrize(
+    "event",
+    ["stop", "destroy", "close", "rotate", "disconnect", "reconcile_exit", "evict_server"],
+)
+async def test_branch_console_persistent_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    from app.core.exceptions import InfrastructureError
+    from app.modules.monitoring.infrastructure.collector import MetricsCollector
+    from app.modules.versioning.infrastructure import branch_runtime_service as runtimes
+
+    runtime = SimpleNamespace(
+        id="runtime-1",
+        server_id="server",
+        branch_name="dev",
+        status="running",
+        port_set_json=HostPortSet(game_port=25600, rcon_port=25601).to_dict(),
+    )
+    session = MagicMock()
+    session.get = AsyncMock(return_value=runtime)
+    session.execute = AsyncMock(return_value=MagicMock())
+    session.execute.return_value.scalars.return_value.first.return_value = runtime
+    session.commit = AsyncMock()
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = session
+    service = BranchRuntimeService(
+        _configure_host_env(tmp_path, monkeypatch),
+        session_factory=factory,
+        branch_service=MagicMock(),
+        docker_runner=AsyncMock(return_value=(0, "[]")),
+    )
+    service._rcon_credentials[runtime.id] = ("127.0.0.1", 25601, "first")
+    with (
+        patch.object(runtimes, "os", SimpleNamespace(name="posix")),
+        patch.object(runtimes, "_teardown_branch_exposure_best_effort"),
+        patch.object(runtimes, "_destroy_export_root"),
+        patch.object(runtimes.PersistentRCONClient, "send_command", autospec=True) as send,
+        patch.object(runtimes.PersistentRCONClient, "close", autospec=True) as close,
+    ):
+        send.return_value = "reply"
+        result = await service.send_branch_console_command("server", "dev", "/list")
+        assert result["output"] == "reply"
+        first = send.await_args.args[0]
+        await service.send_branch_console_command("server", "dev", "time query day")
+        assert send.await_count == 2
+        send.assert_awaited_with(first, "time query day")
+        close.assert_not_awaited()
+
+        if event == "stop":
+            await service.stop_branch_runtime("server", tmp_path, "dev", runtime_id=runtime.id)
+        elif event == "destroy":
+            await service.destroy_branch_runtime(
+                "server", tmp_path, "dev", runtime_id=runtime.id, keep_port_assignment=True
+            )
+        elif event == "rotate":
+            service._rcon_credentials[runtime.id] = ("127.0.0.1", 25601, "second")
+            await service.send_branch_console_command("server", "dev", "list")
+            close.assert_awaited_once_with(first)
+            second = send.await_args.args[0]
+            assert second is not first
+            assert second.password == "second"
+            await service.close()
+            close.assert_awaited_with(second)
+            return
+        elif event == "disconnect":
+            send.side_effect = ConnectionError()
+            with pytest.raises(InfrastructureError):
+                await service.send_branch_console_command("server", "dev", "list")
+        elif event == "reconcile_exit":
+            select_res = MagicMock()
+            select_res.mappings.return_value.all.return_value = [
+                {
+                    "id": runtime.id,
+                    "server_id": "server",
+                    "branch_name": "dev",
+                    "status": "running",
+                    "container_id": "dead-cid",
+                    "started_at": None,
+                    "created_at": None,
+                    "port_set_json": None,
+                }
+            ]
+            update_res = MagicMock(rowcount=1)
+            empty_res = MagicMock()
+            empty_res.mappings.return_value.all.return_value = []
+            reconcile_db = MagicMock()
+            reconcile_db.execute = AsyncMock(
+                side_effect=[select_res, update_res, update_res, empty_res]
+            )
+            healed = await runtimes.reconcile_stale_branch_runtimes(
+                reconcile_db,
+                runtime_id=runtime.id,
+                docker_runner=AsyncMock(return_value=(1, "Error: No such object")),
+            )
+            assert healed == [runtime.id]
+            assert runtime.id not in service._rcon_credentials
+        elif event == "evict_server":
+            await MetricsCollector().evict_server("server")
+            assert runtime.id not in service._rcon_credentials
+        else:
+            await service.close()
+        close.assert_awaited_once_with(first)
+        assert not service._rcon_clients
+
+
 class _TrackBFakeRconClient:
     sent: list[tuple[str, str, int]] = []
 

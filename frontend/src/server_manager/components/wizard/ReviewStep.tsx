@@ -8,6 +8,7 @@ import type { SelectedWizardModpack, WizardData } from "./types";
 
 interface ReviewStepProps {
   data: WizardData;
+  hasAddonsStep?: boolean;
   creating: boolean;
   installModpack?: boolean;
   selectedModpack?: SelectedWizardModpack | null;
@@ -92,15 +93,16 @@ export function ReviewStep({
   creating,
   installModpack = false,
   selectedModpack = null,
+  hasAddonsStep = false,
   statusMessage = null,
   onCreate,
   onBack,
 }: ReviewStepProps) {
   const modded = isModpackSupportedLoader(data.serverType);
   const addonLabel = modded ? "Selected Mods" : "Selected Plugins";
-  const minMem = data.minMemoryMb || 1024;
-  const maxMem = data.maxMemoryMb || 2048;
-  const port = data.port || 25565;
+  const minMem = Math.max(512, Number(data.minMemoryMb) || 1024);
+  const maxMem = Math.max(minMem, Number(data.maxMemoryMb) || 2048);
+  const port = Math.max(1, Math.min(65535, Number(data.port) || 25565));
   const javaMajor = resolveJavaMajorForMcVersion(data.minecraftVersion);
   const spawnProtection =
     data.spawnProtection === ""
@@ -132,23 +134,23 @@ export function ReviewStep({
           <h4 className="border-b border-border-subtle pb-1.5 text-xs font-bold uppercase tracking-wider text-text-muted">
             Identity &amp; Mode
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
-            <div className="flex items-center justify-between gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm wrap-anywhere">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Name</span>
-              <span className="font-semibold text-text-primary text-right">{data.name}</span>
+              <span className="font-semibold text-text-primary text-left">{data.name}</span>
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Mode</span>
               <span className="inline-flex items-center gap-1.5 font-medium text-text-primary">
                 <span>{serverModeLabel(data.mode)}</span>
                 {data.mode === "advanced" && (
-                  <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[10px] font-semibold text-accent-primary">
+                  <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[10px] font-semibold text-text-accent">
                     Git &amp; Versioning
                   </span>
                 )}
               </span>
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Server Port</span>
               <span className="font-mono font-medium text-text-primary tabular-nums">{port}</span>
             </div>
@@ -160,18 +162,18 @@ export function ReviewStep({
           <h4 className="border-b border-border-subtle pb-1.5 text-xs font-bold uppercase tracking-wider text-text-muted">
             Software &amp; Runtime
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
-            <div className="flex items-center justify-between gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm wrap-anywhere">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Software</span>
               <LoaderBadge loader={data.serverType} />
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Minecraft Version</span>
               <span className="font-mono font-medium text-text-primary">
                 {data.minecraftVersion}
               </span>
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col items-start gap-1">
               <span className="text-text-muted">Java Version</span>
               <span className="font-mono font-medium text-text-primary">Java {javaMajor}</span>
             </div>
@@ -183,29 +185,13 @@ export function ReviewStep({
           <h4 className="border-b border-border-subtle pb-1.5 text-xs font-bold uppercase tracking-wider text-text-muted">
             Resources
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <div className="rounded-lg border border-border-subtle bg-surface-muted px-3 py-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm wrap-anywhere">
+            <div className="space-y-1">
+              <div className="text-text-muted">
                 Memory (RAM)
               </div>
               <div className="mt-0.5 font-mono text-xs font-semibold text-text-primary tabular-nums">
                 {minMem} - {maxMem} MB
-              </div>
-            </div>
-            <div className="rounded-lg border border-border-subtle bg-surface-muted px-3 py-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                CPU Limit
-              </div>
-              <div className="mt-0.5 font-mono text-xs font-semibold text-text-primary">
-                Auto (Unrestricted)
-              </div>
-            </div>
-            <div className="rounded-lg border border-border-subtle bg-surface-muted px-3 py-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                Startup Timeout
-              </div>
-              <div className="mt-0.5 font-mono text-xs font-semibold text-text-primary tabular-nums">
-                120s (Default)
               </div>
             </div>
           </div>
@@ -216,7 +202,7 @@ export function ReviewStep({
           <h4 className="border-b border-border-subtle pb-1.5 text-xs font-bold uppercase tracking-wider text-text-muted">
             Gameplay &amp; Properties
           </h4>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm wrap-anywhere">
             <div>
               <div className="text-text-muted">Gamemode</div>
               <div className="font-medium capitalize text-text-primary">{data.gamemode}</div>
@@ -255,23 +241,12 @@ export function ReviewStep({
                 {spawnProtection} blocks
               </div>
             </div>
-            <div>
-              <div className="text-text-muted">PVP / Whitelist</div>
-              <div className="font-medium text-text-primary">
-                {data.pvp ? "PVP On" : "PVP Off"} · {data.whitelist ? "Whitelist" : "Open"}
-              </div>
-            </div>
-            {data.levelSeed && data.levelSeed.trim() && (
-              <div className="col-span-2">
-                <div className="text-text-muted">World Seed</div>
-                <div className="font-mono font-medium text-text-primary truncate">
-                  {data.levelSeed.trim()}
-                </div>
-              </div>
-            )}
-            <div className="col-span-2 sm:col-span-4">
+            <div><div className="text-text-muted">PvP</div>{data.pvp ? "On" : "Off"}</div>
+            <div><div className="text-text-muted">Whitelist</div>{data.whitelist ? "On" : "Off"}</div>
+            <div><div className="text-text-muted">Command blocks</div>{data.enableCommandBlock ? "On" : "Off"}</div>
+            <div className="col-span-full">
               <div className="text-text-muted">MOTD</div>
-              <div className="font-medium text-text-primary truncate">{data.motd}</div>
+              <div className="font-medium text-text-primary wrap-anywhere">{data.motd}</div>
             </div>
           </div>
         </section>
@@ -284,15 +259,15 @@ export function ReviewStep({
             </h4>
             {selectedModpack ? (
               <div className="space-y-1.5 text-xs" data-testid="review-selected-modpack">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col items-start gap-1">
                   <span className="text-text-muted">Pack</span>
-                  <span className="font-semibold text-text-primary text-right">
+                  <span className="font-semibold text-text-primary text-left">
                     {selectedModpack.title}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col items-start gap-1">
                   <span className="text-text-muted">Source</span>
-                  <span className="font-medium text-text-primary text-right">
+                  <span className="font-medium text-text-primary text-left">
                     {selectedModpack.source === "modrinth"
                       ? `Modrinth · v${selectedModpack.versionNumber}`
                       : `Local file · ${selectedModpack.file.name}`}
@@ -302,7 +277,7 @@ export function ReviewStep({
             ) : (
               modded &&
               installModpack && (
-                <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex flex-col items-start gap-1 text-xs">
                   <span className="text-text-muted">Modpack</span>
                   <span className="font-medium text-text-primary">
                     Launch installer immediately after creation
@@ -311,22 +286,23 @@ export function ReviewStep({
               )
             )}
             {data.selectedAddons.length > 0 && (
-              <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex flex-col items-start gap-1 text-xs">
                 <span className="text-text-muted">{addonLabel}</span>
-                <span className="font-medium text-text-primary text-right">
+                <span className="font-medium text-text-primary text-left">
                   {data.selectedAddons.length} ({data.selectedAddons.map((a) => a.title).join(", ")})
                 </span>
               </div>
             )}
           </section>
         )}
+        {hasAddonsStep && !selectedModpack && !data.selectedAddons.length && <p className="text-text-secondary">No optional {modded ? "mods" : "plugins"} selected</p>}
 
         {/* Clear note of what will happen */}
         <div
           data-testid="review-what-happens-note"
           className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-muted p-3 text-xs text-text-secondary"
         >
-          <Icon name="info" size={15} className="mt-0.5 shrink-0 text-accent-primary" />
+          <Icon name="info" size={15} className="mt-0.5 shrink-0 text-text-accent" />
           <p>{buildCreationSummaryNote(data, installModpack, selectedModpack)}</p>
         </div>
       </div>
@@ -338,7 +314,7 @@ export function ReviewStep({
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-accent-primary/30 border-t-accent-primary" />
-            <span className="truncate">
+            <span className="wrap-anywhere">
               {statusMessage ||
                 `Setting up ${formatSoftwareDisplay(data.serverType)} ${data.minecraftVersion}...`}
             </span>
@@ -352,7 +328,7 @@ export function ReviewStep({
           type="button"
           onClick={onBack}
           disabled={creating}
-          className="text-sm text-accent-primary hover:underline cursor-pointer disabled:opacity-50"
+          className="text-sm text-text-accent hover:underline cursor-pointer disabled:opacity-50"
         >
           Back
         </button>

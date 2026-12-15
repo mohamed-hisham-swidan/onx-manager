@@ -244,6 +244,30 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     );
     expect(progressBar).toHaveAttribute("aria-valuenow", "25");
     expect(transfer).toHaveTextContent("25%");
+
+    rerender(
+      <OperationStepper
+        steps={steps.map((step) =>
+          step.step_id === "DOWNLOAD_MODS"
+            ? {
+                ...step,
+                progress: 63.3 / 151.2,
+                context: {
+                  completed_files: 50,
+                  total_files: 82,
+                  bytes_done: 66_374_861,
+                  bytes_total: 158_544_691,
+                },
+              }
+            : step,
+        )}
+        currentStepId="DOWNLOAD_MODS"
+        nowMs={Date.parse("2026-11-25T10:00:18.000Z")}
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(transfer).toHaveTextContent("42% of download size");
+    expect(transfer).toHaveTextContent("50 / 82 files");
   });
 
   it("ticks during a stalled download without a fresh progress payload", () => {

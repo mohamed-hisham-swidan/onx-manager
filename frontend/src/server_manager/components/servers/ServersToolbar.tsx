@@ -252,12 +252,12 @@ export function ServersToolbar({
         </div>
       </div>
 
+      {hasActiveFilters && (
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted">
         <span>
           Showing <span className="font-mono font-semibold text-text-primary">{filteredCount}</span> of{" "}
           <span className="font-mono">{totalCount}</span> {totalCount === 1 ? "instance" : "instances"}
         </span>
-        {hasActiveFilters && (
           <button
             type="button"
             onClick={onClearFilters}
@@ -266,8 +266,8 @@ export function ServersToolbar({
             <Icon name="x" size={12} />
             <span>Clear filters</span>
           </button>
-        )}
       </div>
+      )}
     </div>
   );
 }

@@ -49,6 +49,7 @@ _DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 180
 MODRINTH_MAX_RETRIES: int = 2
 MODRINTH_BATCH_CHUNK_SIZE: int = 200
 MODRINTH_BATCH_MAX_RETRIES: int = 3
+MODRINTH_BATCH_5XX_COOLDOWN_SECONDS: float = 60.0
 MODRINTH_MAX_RATELIMIT_SLEEP_SECONDS: float = 60.0
 MODRINTH_CACHE_MAX_ENTRIES: int = 256
 MODRINTH_SEARCH_TTL_SECONDS: float = 120.0
@@ -58,6 +59,7 @@ _GAME_VERSION_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,32}\Z")
 _CACHE_LOCK = threading.Lock()
 _TTL_CACHE: OrderedDict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, Any]] = OrderedDict()
 _SHARED_RATELIMIT_NOT_BEFORE: float = 0.0
+_SHARED_BATCH_5XX_UNTIL: float = 0.0
 _RANGE_INITIAL_BYTES: int = 64 * 1024
 _RANGE_CONCURRENCY: int = 6
 _RANGE_MAX_PART_BYTES: int = 512 * 1024
@@ -181,10 +183,11 @@ class ModrinthProvider(PluginCatalogProvider):
     @classmethod
     def clear_cache(cls) -> None:
         """Clear the in-memory Modrinth response cache and rate-limit cooldown."""
-        global _SHARED_RATELIMIT_NOT_BEFORE
+        global _SHARED_RATELIMIT_NOT_BEFORE, _SHARED_BATCH_5XX_UNTIL
         with _CACHE_LOCK:
             _TTL_CACHE.clear()
             _SHARED_RATELIMIT_NOT_BEFORE = 0.0
+            _SHARED_BATCH_5XX_UNTIL = 0.0
 
     async def search(
         self,
@@ -837,8 +840,12 @@ class ModrinthProvider(PluginCatalogProvider):
         wait_for_ratelimit: bool = True,
     ) -> object:
         """Rate-limit-aware JSON request helper for batch endpoints."""
-        global _SHARED_RATELIMIT_NOT_BEFORE
+        global _SHARED_RATELIMIT_NOT_BEFORE, _SHARED_BATCH_5XX_UNTIL
         url = f"{MODRINTH_API_BASE}{path}"
+        with _CACHE_LOCK:
+            batch_cooldown = _SHARED_BATCH_5XX_UNTIL - time.monotonic()
+        if batch_cooldown > 0:
+            raise DownloadError(url, 503, "Modrinth batch endpoint temporarily degraded")
         client = get_http_client()
         headers = {"User-Agent": f"onx-manager/{get_app_version()}"}
         attempt = 0
@@ -902,15 +909,12 @@ class ModrinthProvider(PluginCatalogProvider):
                         raise DownloadError(url, status)
 
                     if status != 200:
-                        if 500 <= status < 600 and attempt < max_retries:
-                            await asyncio.sleep(
-                                min(
-                                    1.0 * (2**attempt),
-                                    MODRINTH_MAX_RATELIMIT_SLEEP_SECONDS,
+                        if 500 <= status < 600:
+                            with _CACHE_LOCK:
+                                _SHARED_BATCH_5XX_UNTIL = max(
+                                    _SHARED_BATCH_5XX_UNTIL,
+                                    time.monotonic() + MODRINTH_BATCH_5XX_COOLDOWN_SECONDS,
                                 )
-                            )
-                            attempt += 1
-                            continue
                         raise DownloadError(url, status)
 
                     data = await resp.json()
@@ -1116,14 +1120,39 @@ class ModrinthProvider(PluginCatalogProvider):
         cleaned = list(dict.fromkeys(str(value) for value in project_ids if value))
         result: dict[str, ModrinthProjectMeta] = {}
         for chunk in self._chunks(cleaned):
-            payload = await self._request_json_with_ratelimit(
-                "GET",
-                "/projects",
-                params={"ids": json.dumps(chunk)},
-                max_retries=max_retries,
-                timeout_seconds=timeout_seconds,
-                wait_for_ratelimit=wait_for_ratelimit,
-            )
+            try:
+                payload = await self._request_json_with_ratelimit(
+                    "GET",
+                    "/projects",
+                    params={"ids": json.dumps(chunk)},
+                    max_retries=max_retries,
+                    timeout_seconds=timeout_seconds,
+                    wait_for_ratelimit=wait_for_ratelimit,
+                )
+            except DownloadError as exc:
+                if not (500 <= exc.status < 600):
+                    raise
+                logger.warning(
+                    "Modrinth batch /projects failed (HTTP %s); falling back to per-project lookup",
+                    exc.status,
+                )
+                for pid in chunk:
+                    try:
+                        item = await asyncio.wait_for(
+                            self._get_json(f"/project/{upstream_segment(pid)}"),
+                            timeout=4.0,
+                        )
+                    except (TimeoutError, DownloadTimeoutError):
+                        continue
+                    except DownloadError as item_exc:
+                        if item_exc.status in (400, 404) or 500 <= item_exc.status < 600:
+                            continue
+                        raise
+                    if isinstance(item, dict):
+                        meta = self._project_meta(item)
+                        if meta.project_id:
+                            result[meta.project_id] = meta
+                continue
             if not isinstance(payload, list):
                 continue
             for item in payload:

@@ -599,17 +599,16 @@ export function PluginListPage() {
 
       {effectiveServerId && !isNonPluginServer && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
-          {/* Section Heading Badge */}
-          <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
-            <div className="inline-flex items-center gap-1.5 rounded-md bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary shadow-2xs border border-border-subtle">
-              <Icon name="plugin" size={14} className="text-accent-primary" />
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-text-primary">
               <span>Installed Plugins</span>
               {plugins && (
                 <span className="rounded-full bg-surface-elevated px-1.5 py-0.2 text-[10px] font-mono text-text-secondary border border-border-subtle">
                   {plugins.length}
                 </span>
               )}
-            </div>
+            </h2>
+            <p className="text-xs text-text-muted">Enabled on disk does not confirm loading at runtime.</p>
           </div>
 
           {/* Controls: Search & ViewMode */}
@@ -769,7 +768,12 @@ export function PluginListPage() {
                   }
                   metadata={[
                     version,
-                    isList ? plugin.author || "—" : plugin.author ? `by ${plugin.author}` : null,
+                  plugin.author && plugin.author.length > 45 ? (
+                    <details className="max-w-full wrap-anywhere" onClick={(event) => event.stopPropagation()}>
+                      <summary className="cursor-pointer text-text-accent">Authors · {plugin.author.slice(0, 32)}…</summary>
+                      {plugin.author}
+                    </details>
+                  ) : isList ? plugin.author || "—" : plugin.author ? `by ${plugin.author}` : null,
                   ]}
                   status={
                     <div className="flex flex-wrap items-center gap-2">

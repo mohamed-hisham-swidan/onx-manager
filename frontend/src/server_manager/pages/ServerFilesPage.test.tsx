@@ -527,7 +527,7 @@ describe("ServerFilesPage", () => {
     renderPage();
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Delete / })[0]);
     const dialog = screen.getByRole("dialog");
     const confirmBtn = within(dialog).getByRole("button", { name: "Delete" });
     const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
@@ -914,6 +914,8 @@ describe("ServerFilesPage", () => {
       { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Select onx-jars.lock.json" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete paper.jar" })).toBeEnabled();
     expect(screen.queryByText("Managed Binary")).not.toBeInTheDocument();
     expect(screen.queryByText("Managed Lockfile")).not.toBeInTheDocument();
     expect(screen.queryByText("Class A")).not.toBeInTheDocument();
@@ -944,6 +946,11 @@ describe("ServerFilesPage", () => {
       "Managed by ONX (read-only in Files)",
     );
     expect(screen.getByText("Managed Lockfile")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete paper.jar" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete onx-jars.lock.json" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(screen.getByRole("checkbox", { name: "Select server.properties" })).toBeChecked();
+    expect(screen.queryByRole("checkbox", { name: "Select paper.jar" })).not.toBeInTheDocument();
     expect(screen.getByText("Managed Lockfile")).toHaveAttribute(
       "title",
       "Managed by ONX (read-only in Files)",

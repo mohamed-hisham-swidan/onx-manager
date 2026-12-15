@@ -23,9 +23,9 @@ const variantStyles: Record<NonNullable<ButtonProps["variant"]>, string> = {
 };
 
 const sizeStyles: Record<NonNullable<ButtonProps["size"]>, string> = {
-  xs: "px-2 py-1 text-xs gap-1 rounded-md",
-  sm: "px-2.5 py-1.5 text-xs font-medium gap-1.5 rounded-lg",
-  md: "px-3.5 py-2 text-sm font-medium gap-2 rounded-lg",
+  xs: "min-h-6 px-2 py-1 text-xs gap-1 rounded-md",
+  sm: "min-h-8 px-2.5 py-1.5 text-[.90625rem] font-medium gap-1.5 rounded-lg",
+  md: "min-h-9 px-3.5 py-2 text-sm font-medium gap-2 rounded-lg",
   lg: "px-4.5 py-2.5 text-base font-medium gap-2.5 rounded-xl",
 };
 
@@ -50,7 +50,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       <button
         ref={ref}
         disabled={isDisabled}
-        className={`inline-flex items-center justify-center font-medium border transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:pointer-events-none disabled:opacity-50 cursor-pointer ${variantStyles[variant]} ${sizeStyles[size]} ${className}`}
+        className={`inline-flex items-center justify-center font-medium border transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:cursor-not-allowed disabled:opacity-70 cursor-pointer ${variantStyles[variant]} ${sizeStyles[size]} ${className}`}
         {...props}
       >
         {loading ? (

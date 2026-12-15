@@ -14,6 +14,8 @@ from starlette.requests import HTTPConnection
 
 from app.core import config as config_mod
 from app.core.browser_authority import (
+    ACCESS_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
     parse_sole_host,
     resolve_request_authority,
     validate_browser_cookie_request,
@@ -614,3 +616,84 @@ class TestPollNonExtensionDeactivationAndSessionInventory:
             self_rev = await alice_1.delete(f"/api/v1/auth/sessions/{a1['session_id']}")
             assert self_rev.status_code == 204
             assert (await alice_1.get("/api/v1/auth/me")).status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_relogin_revokes_superseded_browser_session(self) -> None:
+        await seed_system_state(initialized=True, access_mode="GLOBAL")
+        await seed_user(
+            "u-relogin",
+            "relogin_user",
+            role="owner",
+            password_hash=hash_password("ReloginPass123!"),
+        )
+        app, _, _, _ = build_test_app()
+
+        async with (
+            open_test_client(app) as device_1,
+            open_test_client(app) as device_2,
+            open_test_client(app) as replay_client,
+        ):
+            s1 = await login_browser_client(
+                device_1,
+                username="relogin_user",
+                password="ReloginPass123!",
+                remember_me=True,
+                device_label="ONX Desktop · Linux",
+            )
+            s1_access = device_1.cookies.get(ACCESS_COOKIE_NAME)
+            s1_refresh = device_1.cookies.get(REFRESH_COOKIE_NAME)
+            assert s1_access and s1_refresh
+
+            s2 = await login_browser_client(
+                device_2,
+                username="relogin_user",
+                password="ReloginPass123!",
+                remember_me=True,
+                device_label="Firefox · Linux",
+            )
+
+            # Failed re-login with existing cookies must NOT revoke s1.
+            bad_login = await device_1.post(
+                "/api/v1/auth/login",
+                json={
+                    "username": "relogin_user",
+                    "password": "WrongPassword999!",
+                    "remember_me": True,
+                },
+            )
+            assert bad_login.status_code == 401
+            assert (await device_1.get("/api/v1/auth/me")).status_code == 200
+
+            # Successful re-login from the same browser revokes s1 and keeps s2 intact.
+            s3 = await login_browser_client(
+                device_1,
+                username="relogin_user",
+                password="ReloginPass123!",
+                remember_me=True,
+                device_label="ONX Desktop · Linux",
+            )
+            assert s3["session_id"] != s1["session_id"]
+            assert s3["remember_me"] is True
+
+            inv = await device_1.get("/api/v1/auth/sessions")
+            assert inv.status_code == 200
+            session_ids = {item["session_id"] for item in inv.json()}
+            assert session_ids == {s3["session_id"], s2["session_id"]}
+            assert s1["session_id"] not in session_ids
+
+            # Superseded s1 cookies are immediately rejected.
+            assert (
+                await replay_client.get(
+                    "/api/v1/auth/me",
+                    cookies={ACCESS_COOKIE_NAME: s1_access},
+                )
+            ).status_code == 401
+            assert (
+                await replay_client.post(
+                    "/api/v1/auth/refresh",
+                    cookies={REFRESH_COOKIE_NAME: s1_refresh},
+                )
+            ).status_code == 401
+
+            # Other device's session remains active.
+            assert (await device_2.get("/api/v1/auth/me")).status_code == 200

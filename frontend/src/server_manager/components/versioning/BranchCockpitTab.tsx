@@ -159,11 +159,11 @@ export function BranchCockpitTab({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <Icon name="server" size={16} className="text-accent-primary shrink-0" />
+                <Icon name="server" size={16} className="text-text-accent shrink-0" />
                 <span className="font-mono text-sm font-bold text-text-primary">
                   main
                 </span>
-                <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[11px] font-semibold text-accent-primary">
+                <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[11px] font-semibold text-text-accent">
                   Production
                 </span>
                 {mainBranch.is_protected === true && (
@@ -389,18 +389,19 @@ export function BranchCockpitTab({
                         <button
                           type="button"
                           onClick={() => onSelectBranch(branch.name)}
-                          className="inline-flex items-center gap-1.5 font-mono text-sm font-bold text-text-primary hover:text-accent-primary cursor-pointer"
+                          aria-pressed={isSelected}
+                          className="inline-flex items-center gap-1.5 font-mono text-sm font-bold text-text-primary hover:text-text-accent cursor-pointer"
                         >
                           <Icon
                             name="version-branch"
                             size={15}
-                            className="text-accent-primary shrink-0"
+                            className="text-text-accent shrink-0"
                           />
-                          <span>{branch.name}</span>
+                          <span className="wrap-anywhere">{branch.name}</span>
                         </button>
                         {isSelected && (
-                          <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-accent-primary">
-                            Selected
+                          <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-text-accent">
+                          Selected sandbox
                           </span>
                         )}
                         <span
@@ -457,7 +458,7 @@ export function BranchCockpitTab({
                             className="inline-flex items-center gap-1 rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] font-semibold text-text-secondary"
                           >
                             <Icon name="lock" size={10} />
-                            Worktree Locked
+                          Worktree Locked · changes restricted
                           </span>
                         )}
                         {ghSync && (
@@ -602,7 +603,8 @@ export function BranchCockpitTab({
                         <button
                           type="button"
                           onClick={() => onOpenMergeModal(branch.name)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-accent-primary hover:bg-accent-primary/20 transition-colors cursor-pointer"
+                        title={`Review changes from ${branch.name} before merging into main`}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-text-accent hover:bg-accent-primary/20 transition-colors cursor-pointer"
                         >
                           <Icon name="version-branch" size={12} />
                           Merge to main

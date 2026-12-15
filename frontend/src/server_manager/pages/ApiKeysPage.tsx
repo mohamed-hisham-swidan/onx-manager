@@ -72,7 +72,7 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
   const [keyName, setKeyName] = useState("");
   const [newKeyValue, setNewKeyValue] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [revokeTarget, setRevokeTarget] = useState<{ id: string; name: string } | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<{ id: string; name: string; prefix: string } | null>(null);
   const hasKeys = Boolean(apiKeys && apiKeys.length > 0);
   const showHeaderAction = !isLoading && !error && (hasKeys || showCreate);
 
@@ -270,13 +270,13 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
                         {!k.is_revoked && (
                           <button
                             type="button"
-                            onClick={() => setRevokeTarget({ id: k.api_key_id, name: k.name })}
+                            onClick={() => setRevokeTarget({ id: k.api_key_id, name: k.name, prefix: k.prefix })}
                             disabled={!canManageApiKeys || revokeApiKey.isPending}
                             aria-label={`Revoke ${k.name}`}
                             title="Revoke"
                             className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer"
                           >
-                            <Icon name="x" size={15} />
+                        Revoke
                           </button>
                         )}
                       </td>
@@ -315,7 +315,7 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
         title="Revoke API key?"
         description={
           revokeTarget
-            ? `This immediately revokes "${revokeTarget.name}" and cannot be undone.`
+            ? `This immediately revokes "${revokeTarget.name}" (${revokeTarget.prefix}…) and cannot be undone.`
             : undefined
         }
         confirmLabel="Revoke"

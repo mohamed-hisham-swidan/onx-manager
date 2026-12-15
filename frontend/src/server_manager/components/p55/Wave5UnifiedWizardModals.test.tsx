@@ -1103,7 +1103,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       );
 
       // Advance from Review (Step 2) to Apply / Test (Step 3)
-      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+      await user.click(await screen.findByRole("button", { name: "Review changes" }));
 
       const checkbox = (await screen.findByTestId(
         "force-upgrade-world-toggle",
@@ -1160,7 +1160,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
           currentMc="1.21.4"
         />,
       );
-      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+      await user.click(await screen.findByRole("button", { name: "Review changes" }));
       expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
       expect(
         screen.queryByTestId("force-upgrade-world-toggle"),
@@ -1197,7 +1197,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
           currentMc="1.21.4"
         />,
       );
-      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+      await user.click(await screen.findByRole("button", { name: "Review changes" }));
       expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
       expect(
         screen.queryByTestId("force-upgrade-world-toggle"),

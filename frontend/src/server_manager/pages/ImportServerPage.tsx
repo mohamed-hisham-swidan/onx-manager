@@ -158,13 +158,8 @@ export function ImportServerPage() {
         <div className="space-y-6">
           <div className="space-y-4">
             <div>
-              <h3 className="text-lg font-semibold text-text-primary mb-1">
-                Upload Server Archive
-              </h3>
-              <p className="text-sm text-text-muted">
-                Select or drag-and-drop a compressed .zip archive of your
-                Minecraft server from your device.
-                The archive will be safely uploaded, unpacked, and scanned on the server.
+              <p className="text-sm text-text-secondary wrap-anywhere">
+                Receiving panel: <strong>{window.location.host}</strong>. The panel extracts the archive and looks for server configuration.
               </p>
             </div>
 
@@ -203,10 +198,10 @@ export function ImportServerPage() {
                     <Icon name="upload" size={24} />
                   </div>
                   <p className="text-sm font-medium text-text-primary">
-                    Drag and drop your server .zip archive here, or <span className="text-accent-primary underline">browse</span>
+                  Drop a server .zip here or <span className="inline-flex rounded-lg border border-border-default bg-surface-card px-3 py-2 text-text-accent">Choose file</span>
                   </p>
                   <p className="text-xs text-text-muted mt-1">
-                    Supports world files, plugins, mods, and configuration. Large archives supported.
+                  Include your server configuration, worlds, plugins and mods.
                   </p>
                 </div>
               ) : (
@@ -381,7 +376,7 @@ export function ImportServerPage() {
           )}
 
           <div className="flex justify-between">
-            <button onClick={() => setStep("input")} className="text-sm text-accent-primary hover:underline">
+            <button onClick={() => setStep("input")} className="text-sm text-text-accent hover:underline">
               Back
             </button>
             <button

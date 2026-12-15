@@ -76,6 +76,7 @@ export function SettingsPage() {
   const activeTab: SettingsTabId = userSubpage ? "users" : paramTab;
 
   const handleTabChange = (tabId: SettingsTabId) => {
+    if (tabId !== activeTab || userSubpage) document.scrollingElement?.scrollTo?.(0, 0);
     const buildSearch = (prev: URLSearchParams) => {
       const next = new URLSearchParams(prev);
       if (tabId === "general") {

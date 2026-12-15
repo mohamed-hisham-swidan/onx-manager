@@ -5,6 +5,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { createAuthenticatedApi } from "@/services/api";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { HashBadge } from "@/components/ui/HashBadge";
+import { useAuthStore } from "@/stores/authStore";
 import type {
   GetActivityParams,
   ServerActivityLog,
@@ -24,41 +25,41 @@ function getCategoryBadge(eventType: string): { label: string; color: string; ic
   if (eventType.startsWith("server.")) {
     return {
       label: "Lifecycle",
-      color: "bg-accent-primary/15 text-accent-primary border-accent-primary/30",
+      color: "bg-surface-muted text-text-secondary border-transparent",
       icon: "server",
     };
   }
   if (eventType.startsWith("plugin.")) {
     return {
       label: "Plugin/Mod",
-      color: "bg-status-info-bg text-status-info border-status-info-border",
+      color: "bg-surface-muted text-text-secondary border-transparent",
       icon: "plugin",
     };
   }
   if (eventType.startsWith("backup.")) {
     return {
       label: "Backup",
-      color: "bg-status-success-bg text-status-success border-status-success-border",
+      color: "bg-surface-muted text-text-secondary border-transparent",
       icon: "backup",
     };
   }
   if (eventType.startsWith("versioning.")) {
     return {
       label: "Versioning",
-      color: "bg-status-warning-bg text-status-warning border-status-warning-border",
+      color: "bg-surface-muted text-text-secondary border-transparent",
       icon: "clock",
     };
   }
   if (eventType.startsWith("exposure.")) {
     return {
       label: "Exposure",
-      color: "bg-status-info-bg text-status-info border-status-info-border",
+      color: "bg-surface-muted text-text-secondary border-transparent",
       icon: "activity",
     };
   }
   return {
     label: "Event",
-    color: "bg-surface-elevated text-text-secondary border-border-default",
+    color: "bg-surface-muted text-text-secondary border-transparent",
     icon: "activity",
   };
 }
@@ -82,6 +83,7 @@ function formatDateTime(timestamp: number): string {
 }
 
 export function ServerActivityPage() {
+  const viewer = useAuthStore((state) => state.user);
   const api = useMemo(() => createAuthenticatedApi(), []);
   const { serverId } = useParams<{ serverId: string }>();
   const branchCtx = useServerBranchContext();
@@ -255,7 +257,7 @@ export function ServerActivityPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-subtle pb-4">
         <div>
           <h1 className="text-xl font-bold text-text-primary flex items-center gap-2.5">
-            <Icon name="clock" size={22} className="text-accent-primary" />
+            <Icon name="clock" size={22} className="text-text-accent" />
             Change History
           </h1>
           <p className="text-xs text-text-muted mt-1">
@@ -384,7 +386,7 @@ export function ServerActivityPage() {
           data-testid="activity-empty-state"
           className="text-center py-16 px-4 rounded-xl border border-dashed border-border-default bg-surface-card"
         >
-          <div className="w-12 h-12 mx-auto rounded-full bg-accent-primary/10 flex items-center justify-center text-accent-primary mb-3">
+          <div className="w-12 h-12 mx-auto rounded-full bg-accent-primary/10 flex items-center justify-center text-text-accent mb-3">
             <Icon name="clock" size={24} />
           </div>
           <h3 className="text-base font-semibold text-text-primary">
@@ -417,7 +419,7 @@ export function ServerActivityPage() {
 
       {/* Timeline List */}
       {!isLoading && !error && visibleLogs.length > 0 && (
-        <div className="relative pl-6 sm:pl-8 space-y-2 before:absolute before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-border-subtle">
+        <div className="divide-y divide-border-subtle">
           {visibleLogs.map((log) => {
             const cat = getCategoryBadge(log.event_type);
             const isExpanded = expandedLogIds.has(log.id);
@@ -426,17 +428,14 @@ export function ServerActivityPage() {
             return (
               <div
                 key={log.id}
-                className="relative bg-surface-card rounded-lg border border-border-subtle px-4 py-2.5 transition-colors hover:border-border-hover"
+                className="relative px-3 py-3 hover:bg-surface-hover/50"
                 data-testid={`activity-log-item-${log.id}`}
               >
-                {/* Dot marker on timeline */}
-                <span
-                  className="absolute -left-6 sm:-left-8 top-4 w-3 h-3 rounded-full border-2 border-surface-card bg-accent-primary ring-4 ring-accent-primary/15"
-                  aria-hidden="true"
-                />
-
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                   <div className="space-y-1 flex-1 min-w-0">
+                    <div className="text-[.9722rem] font-semibold wrap-anywhere text-text-primary">
+                      {activitySummary(log.summary, log.event_type)}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {/* Event category badge */}
                       <span
@@ -449,7 +448,7 @@ export function ServerActivityPage() {
                       {/* Actor Badge */}
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-surface-elevated text-text-secondary border border-border-subtle">
                         <Icon name={log.actor_type === "user" ? "users" : "settings"} size={11} />
-                        {log.actor_type === "user" ? log.actor_id || "User" : "System"}
+                        {log.actor_type !== "user" ? "System" : !log.actor_id ? "User" : viewer?.user_id === log.actor_id ? viewer.display_name || viewer.username || log.actor_id : log.actor_id.length > 16 ? `${log.actor_id.slice(0, 8)}…${log.actor_id.slice(-4)}` : log.actor_id}
                       </span>
 
                       {/* Branch badge */}
@@ -462,19 +461,14 @@ export function ServerActivityPage() {
 
                       {/* Relative time */}
                       <span
-                        className="text-xs text-text-muted font-mono"
+                        className="-order-1 text-xs text-text-muted tabular-nums"
                         title={formatDateTime(log.timestamp)}
                       >
                         {formatRelativeTime(log.timestamp)}
                       </span>
 
-                      <HashBadge hash={log.id} className="ml-auto sm:ml-0" />
                     </div>
 
-                    {/* Summary */}
-                    <div className="text-sm font-semibold text-text-primary">
-                      {activitySummary(log.summary, log.event_type)}
-                    </div>
 
                     {isExpanded && (
                       <div className="text-xs text-text-muted">
@@ -482,21 +476,23 @@ export function ServerActivityPage() {
                           <span>{activityLabel(log.event_type)} · </span>
                         )}
                         {formatDateTime(log.timestamp)}
+                      <div className="mt-1 flex flex-wrap items-center gap-2">Record <HashBadge hash={log.id} />
+                        {log.actor_type === "user" && log.actor_id && <>Actor <HashBadge hash={log.actor_id} /></>}
+                      </div>
                       </div>
                     )}
                   </div>
 
                   {/* Actions / Details toggle */}
-                  {hasDetails && (
                     <button
                       type="button"
                       onClick={() => toggleExpand(log.id)}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-accent-primary hover:underline transition-colors shrink-0 mt-2 sm:mt-0 cursor-pointer"
+                    aria-expanded={isExpanded}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-text-accent hover:underline transition-colors shrink-0 mt-2 sm:mt-0 cursor-pointer"
                     >
                       <Icon name={isExpanded ? "chevron-up" : "chevron-down"} size={14} />
                       {isExpanded ? "Hide Details" : "View Details"}
                     </button>
-                  )}
                 </div>
 
                 {/* Expandable JSON Details */}

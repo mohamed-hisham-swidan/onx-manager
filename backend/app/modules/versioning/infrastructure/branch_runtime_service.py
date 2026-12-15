@@ -11,7 +11,9 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -41,6 +43,7 @@ from app.core.exceptions import (
 from app.core.host_state import HostStateLayout, check_not_symlink_or_reparse
 from app.modules.monitoring.infrastructure.rcon_client import (
     AsyncRCONClient,
+    PersistentRCONClient,
     RCONDeliveryUnknownError,
 )
 from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
@@ -82,6 +85,38 @@ except Exception:  # pragma: no cover
     database = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+_BRANCH_RUNTIME_SERVICES: weakref.WeakSet[BranchRuntimeService] = weakref.WeakSet()
+
+
+async def close_cached_branch_rcon_clients(
+    *,
+    runtime_id: str | None = None,
+    server_id: str | None = None,
+) -> None:
+    """Close cached branch RCON clients across live BranchRuntimeService instances."""
+    services: list[Any] = list(_BRANCH_RUNTIME_SERVICES)
+    versioning_mod = sys.modules.get("app.api.v1.routers.versioning")
+    singleton = (
+        getattr(versioning_mod, "_branch_runtime_service", None)
+        if versioning_mod is not None
+        else None
+    )
+    if singleton is not None and all(svc is not singleton for svc in services):
+        services.append(singleton)
+    for service in services:
+        if runtime_id is not None:
+            creds = getattr(service, "_rcon_credentials", None)
+            if isinstance(creds, dict):
+                creds.pop(runtime_id, None)
+            close_fn = getattr(service, "_close_rcon_client", None)
+            if close_fn is not None:
+                with contextlib.suppress(Exception):
+                    await close_fn(runtime_id)
+        elif server_id is not None:
+            close_srv = getattr(service, "close_for_server", None)
+            if close_srv is not None:
+                with contextlib.suppress(Exception):
+                    await close_srv(server_id)
 
 _ACTIVE_BRANCH_RECONCILE_STATUSES = ("starting", "running", "stopping")
 _PROVISIONED_BRANCH_STATUSES = ("starting", "running", "stopped", "crashed")
@@ -565,6 +600,9 @@ async def reconcile_stale_branch_runtimes(
                 await asyncio.to_thread(
                     resolved_branch_service.unlock_worktree, sid, root_path, bname
                 )
+
+    for rid in healed_ids:
+        await close_cached_branch_rcon_clients(runtime_id=rid)
 
     if stopped_events is not None:
         for row, _, exit_code, oom_killed in dead_rows:
@@ -1474,6 +1512,29 @@ class BranchRuntimeService:
             self.docker_runner = _default_runner
         self.rcon_client_factory = rcon_client_factory
         self._rcon_credentials: dict[str, tuple[str, int, str]] = {}
+        self._rcon_clients: dict[str, tuple[tuple[str, int, str], PersistentRCONClient]] = {}
+        self._rcon_client_servers: dict[str, str] = {}
+        _BRANCH_RUNTIME_SERVICES.add(self)
+
+    async def _close_rcon_client(self, runtime_id: str) -> None:
+        if runtime_id not in self._rcon_credentials:
+            self._rcon_client_servers.pop(runtime_id, None)
+        cached = self._rcon_clients.pop(runtime_id, None)
+        if cached is not None:
+            with contextlib.suppress(Exception):
+                await cached[1].close()
+
+    async def close_for_server(self, server_id: str) -> None:
+        runtime_ids = tuple(
+            rid for rid, sid in self._rcon_client_servers.items() if sid == server_id
+        )
+        for runtime_id in runtime_ids:
+            self._rcon_credentials.pop(runtime_id, None)
+            await self._close_rcon_client(runtime_id)
+
+    async def close(self) -> None:
+        for runtime_id in tuple(self._rcon_clients):
+            await self._close_rcon_client(runtime_id)
 
     async def _session(self) -> Any:
         if self.session_factory is None:
@@ -2169,11 +2230,13 @@ class BranchRuntimeService:
                         branch_row.runtime_status = "starting"
                     await session.commit()
 
+            await self._close_rcon_client(runtime_id)
             self._rcon_credentials[runtime_id] = (
                 "127.0.0.1",
                 port_set.rcon_port,
                 rcon_password,
             )
+            self._rcon_client_servers[runtime_id] = request.server_id
 
             _check_branch_start(request.server_id)
             with contextlib.suppress(Exception):
@@ -2203,6 +2266,8 @@ class BranchRuntimeService:
             )
         except BaseException:
             # rollback
+            self._rcon_credentials.pop(runtime_id, None)
+            await self._close_rcon_client(runtime_id)
             with contextlib.suppress(Exception):
                 await self.docker_runner(["rm", "-f", container_name])
             with contextlib.suppress(Exception):
@@ -2601,11 +2666,13 @@ class BranchRuntimeService:
                         branch_row.port_set_json = port_set.to_dict()
                     await session.commit()
 
+            await self._close_rcon_client(runtime_id)
             self._rcon_credentials[runtime_id] = (
                 "127.0.0.1",
                 port_set.rcon_port,
                 rcon_password,
             )
+            self._rcon_client_servers[runtime_id] = request.server_id
 
             _check_branch_start(request.server_id)
             with contextlib.suppress(Exception):
@@ -2642,6 +2709,9 @@ class BranchRuntimeService:
                 except Exception:
                     if started_container:
                         stopped_ok = False
+            if stopped_ok:
+                self._rcon_credentials.pop(runtime_id, None)
+                await self._close_rcon_client(runtime_id)
             if stopped_ok and self.session_factory is not None:
                 try:
                     from sqlalchemy import update
@@ -2803,6 +2873,7 @@ class BranchRuntimeService:
                     ignore_unlocked=True,
                 )
             self._rcon_credentials.pop(rid, None)
+            await self._close_rcon_client(rid)
             if self.session_factory is not None:
                 with contextlib.suppress(Exception):
                     async with self.session_factory() as session:
@@ -2926,6 +2997,7 @@ class BranchRuntimeService:
                     ignore_unlocked=True,
                 )
             self._rcon_credentials.pop(rid, None)
+            await self._close_rcon_client(rid)
             if port_set is not None and not keep_port_assignment:
                 with contextlib.suppress(Exception):
                     release_port_set(port_set)
@@ -3464,11 +3536,34 @@ class BranchRuntimeService:
 
         rcon_password = self._resolve_rcon_password(runtime)
 
-        client_factory = self.rcon_client_factory or AsyncRCONClient
-        client = client_factory("127.0.0.1", rcon_port, rcon_password)
+        creds = ("127.0.0.1", rcon_port, rcon_password)
         try:
-            await client.connect()
-            output = await client.send_command(cmd)
+            if self.rcon_client_factory is not None:
+                client = self.rcon_client_factory(*creds)
+                try:
+                    await client.connect()
+                    output = await client.send_command(cmd)
+                finally:
+                    with contextlib.suppress(Exception):
+                        await client.close()
+            else:
+                cached = self._rcon_clients.get(runtime.id)
+                while cached is not None and cached[0] != creds:
+                    await self._close_rcon_client(runtime.id)
+                    cached = self._rcon_clients.get(runtime.id)
+                if cached is None:
+                    persistent = PersistentRCONClient(
+                        *creds, timeout=5.0, max_retries=2, retry_delay=0.2
+                    )
+                    cached = (creds, persistent)
+                    self._rcon_clients[runtime.id] = cached
+                    self._rcon_client_servers[runtime.id] = server_id
+                try:
+                    output = await cached[1].send_command(cmd)
+                except Exception:
+                    if self._rcon_clients.get(runtime.id) is cached:
+                        await self._close_rcon_client(runtime.id)
+                    raise
         except RCONDeliveryUnknownError as exc:
             raise InfrastructureError(
                 exc.operator_message, retryable=False, details={"delivery": "unknown"}
@@ -3477,9 +3572,6 @@ class BranchRuntimeService:
             raise InfrastructureError(
                 "Failed to dispatch RCON command to branch runtime"
             ) from exc
-        finally:
-            with contextlib.suppress(Exception):
-                await client.close()
         return {
             "server_id": server_id,
             "branch_name": branch_name,

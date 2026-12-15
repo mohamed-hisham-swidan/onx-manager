@@ -251,20 +251,26 @@ if (typeof module !== "undefined" && module.exports) {
       meta.className = "saved-meta";
       const nameEl = document.createElement("div");
       nameEl.className = "saved-name";
-      nameEl.textContent = item.name;
+    nameEl.textContent = `Remote · ${item.name}`;
       const urlEl = document.createElement("div");
       urlEl.className = "saved-url";
       urlEl.textContent = item.url;
       meta.appendChild(nameEl);
       meta.appendChild(urlEl);
+    const feedback = document.createElement("div");
+    feedback.setAttribute("role", "status");
+    meta.appendChild(feedback);
 
       const actions = document.createElement("div");
       actions.className = "row";
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.textContent = "Connect";
+    openBtn.className = "primary";
       openBtn.addEventListener("click", async () => {
-        showRemoteMessage(`Connecting to ${item.url}...`);
+      openBtn.disabled = true;
+      feedback.className = "";
+      feedback.textContent = `Connecting to ${item.name}…`;
         try {
           await connectRemote({
             id: item.id,
@@ -272,7 +278,10 @@ if (typeof module !== "undefined" && module.exports) {
             url: item.url,
           });
         } catch (err) {
-          showRemoteMessage(err.message || "Failed to connect", "error");
+        feedback.className = "error";
+        feedback.textContent = err.message || "Failed to connect";
+      } finally {
+        openBtn.disabled = false;
         }
       });
 
@@ -282,15 +291,15 @@ if (typeof module !== "undefined" && module.exports) {
       testBtn.textContent = "Test";
       testBtn.addEventListener("click", async () => {
         testBtn.disabled = true;
-        const seq = ++testProbeSeq;
-        btnTestRemote.disabled = false;
-        showRemoteMessage(`Checking ${item.name}…`);
+      feedback.className = "";
+      feedback.textContent = `Checking ${item.name}…`;
         try {
           const result = await api.probeRemote(item.url);
-          if (seq !== testProbeSeq) return;
-          showRemoteMessage(result.ok ? `${item.name} is reachable` : result.error, result.ok ? "ok" : "error");
+        feedback.className = result.ok ? "ok" : "error";
+        feedback.textContent = result.ok ? `${item.name} is reachable` : result.error;
         } catch {
-          if (seq === testProbeSeq) showRemoteMessage("Could not test this panel.", "error");
+        feedback.className = "error";
+        feedback.textContent = "Could not test this panel.";
         } finally {
           testBtn.disabled = false;
         }
@@ -320,13 +329,14 @@ if (typeof module !== "undefined" && module.exports) {
           resetRemoteForm();
           renderSavedRemotes(updated.remotes);
         } catch {
-          showRemoteMessage("Could not remove the panel. Close its session and try again.", "error");
+        feedback.className = "error";
+        feedback.textContent = "Could not remove the panel. Close its session and try again.";
           delBtn.disabled = false;
         }
       });
 
       delBtn.className = "ghost remove";
-      actions.append(testBtn, editBtn, delBtn, openBtn);
+    actions.append(openBtn, testBtn, editBtn, delBtn);
       row.appendChild(meta);
       row.appendChild(actions);
       savedRemotesList.appendChild(row);

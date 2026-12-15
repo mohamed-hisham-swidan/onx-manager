@@ -29,6 +29,7 @@ export interface GeneralServerTabProps {
   isMainBranch: boolean;
   isWorkingBranch: boolean;
   activeBranch?: string;
+  branchPort?: number | null;
   onUpdateForm: (patch: Partial<ServerSettingsFormState>) => void;
   onNumericChange: (key: NumericDraftKey, raw: string) => void;
   onNumericBlur: (key: NumericDraftKey) => void;
@@ -46,6 +47,7 @@ export function GeneralServerTab({
   isMainBranch,
   isWorkingBranch,
   activeBranch,
+  branchPort,
   onUpdateForm,
   onNumericChange,
   onNumericBlur,
@@ -173,7 +175,7 @@ export function GeneralServerTab({
           description={
             gitBacked
               ? "Server-wide label (updates immediately)."
-              : "Display label shown in the fleet dashboard."
+              : "Server-wide display label shown in the fleet dashboard."
           }
         >
           <div className="w-full space-y-1">
@@ -196,7 +198,7 @@ export function GeneralServerTab({
         <SettingsRow
           id="srv-setting-motd"
           label="MOTD"
-          description="Tagline shown in the Minecraft multiplayer list."
+          description={gitBacked ? `Multiplayer list tagline for ${activeBranch ?? "main"}.` : "Tagline shown in the Minecraft multiplayer list."}
           alignTop
         >
           <div className="w-full space-y-2">
@@ -239,8 +241,8 @@ export function GeneralServerTab({
           label="Game Port"
           description={
             isWorkingBranch
-              ? "Host game port is server-wide. Working branches auto-assign isolated test ports."
-              : "Host TCP/UDP port players connect to. Requires restart."
+              ? `Server-wide host port: ${server.port}. Sandbox ${activeBranch}: ${branchPort ? `port ${branchPort}` : "no binding reported"}.`
+              : "Server-wide host port for player connections. Requires restart."
           }
         >
           <div className="flex flex-col items-start sm:items-end gap-1 w-full">

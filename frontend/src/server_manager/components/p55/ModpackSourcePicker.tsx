@@ -47,6 +47,7 @@ export interface ModpackSourcePickerProps {
   selectedModrinthVersionId?: string | null;
   selectedFile?: File | null;
   onSelect: (selection: ModpackSourceSelection) => void;
+  onSourceChange?: () => void;
 }
 
 const MODDED_LOADERS: ReadonlyArray<{ value: string; label: string }> = [
@@ -161,6 +162,7 @@ export function ModpackSourcePicker({
   selectedModrinthVersionId = null,
   selectedFile = null,
   onSelect,
+  onSourceChange,
 }: ModpackSourcePickerProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
 
@@ -298,7 +300,7 @@ export function ModpackSourcePicker({
           data-testid="modpack-source-tab-modrinth"
           aria-selected={sourceTab === "modrinth"}
           disabled={disabled}
-          onClick={() => setSourceTab("modrinth")}
+          onClick={() => { if (sourceTab !== "modrinth") { onSourceChange?.(); setSourceTab("modrinth"); } }}
           className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
             sourceTab === "modrinth"
               ? "bg-accent-primary text-accent-contrast-text shadow-2xs font-semibold"
@@ -314,7 +316,7 @@ export function ModpackSourcePicker({
           data-testid="modpack-source-tab-file"
           aria-selected={sourceTab === "file"}
           disabled={disabled}
-          onClick={() => setSourceTab("file")}
+          onClick={() => { if (sourceTab !== "file") { onSourceChange?.(); setSourceTab("file"); } }}
           className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
             sourceTab === "file"
               ? "bg-accent-primary text-accent-contrast-text shadow-2xs font-semibold"
@@ -343,15 +345,15 @@ export function ModpackSourcePicker({
                       className="h-10 w-10 shrink-0 rounded-lg object-cover bg-surface-elevated"
                     />
                   ) : (
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-elevated text-accent-primary">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-elevated text-text-accent">
                       <Icon name="modrinth" size={18} />
                     </div>
                   )}
                   <div className="min-w-0">
-                    <h4 className="truncate text-sm font-semibold text-text-primary">
+                    <h4 className="wrap-anywhere text-sm font-semibold text-text-primary">
                       {activeProject.title}
                     </h4>
-                    <p className="text-xs text-text-muted truncate">
+                    <p className="text-xs text-text-muted wrap-anywhere">
                       Select a version to inspect and install
                     </p>
                   </div>
@@ -404,6 +406,7 @@ export function ModpackSourcePicker({
                         key={ver.version_id}
                         type="button"
                         data-testid={`modpack-version-row-${ver.version_id}`}
+                      aria-pressed={isSelected}
                         disabled={disabled || !combo.supported}
                         onClick={() =>
                           onSelect({
@@ -420,7 +423,7 @@ export function ModpackSourcePicker({
                         }
                         className={`w-full flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors ${
                           !combo.supported
-                            ? "opacity-55 cursor-not-allowed bg-surface-muted/40"
+                            ? "text-text-muted cursor-not-allowed bg-surface-muted/40"
                             : isSelected
                               ? "bg-accent-primary/10 cursor-pointer"
                               : "hover:bg-surface-hover cursor-pointer"
@@ -428,11 +431,11 @@ export function ModpackSourcePicker({
                       >
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate text-xs font-semibold text-text-primary">
+                            <span className="wrap-anywhere text-xs font-semibold text-text-primary">
                               {ver.name || ver.version_number}
                             </span>
                             <span className="font-mono text-[11px] text-text-muted">
-                              {ver.version_number}
+                          {ver.version_number} · {ver.version_id}
                             </span>
                             <span
                               className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium capitalize ${channelTone}`}
@@ -561,7 +564,7 @@ export function ModpackSourcePicker({
                   No server-compatible modpacks matched your filters.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                   {searchItems.map((item) => (
                     <button
                       key={item.project_id}
@@ -578,16 +581,16 @@ export function ModpackSourcePicker({
                           className="h-9 w-9 shrink-0 rounded-lg object-cover bg-surface-elevated"
                         />
                       ) : (
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-elevated text-accent-primary">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-elevated text-text-accent">
                           <Icon name="modrinth" size={18} />
                         </div>
                       )}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-semibold text-text-primary">
+                          <span className="wrap-anywhere text-xs font-semibold text-text-primary">
                             {item.title}
                           </span>
-                          <span className="shrink-0 text-[10px] font-medium text-accent-primary">
+                          <span className="shrink-0 text-[10px] font-medium text-text-accent">
                             Versions →
                           </span>
                         </div>
@@ -595,7 +598,7 @@ export function ModpackSourcePicker({
                           {item.description || `By ${item.author}`}
                         </p>
                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-text-muted">
-                          <span className="truncate">by {item.author}</span>
+                          <span className="wrap-anywhere">by {item.author}</span>
                           <span>·</span>
                           <span>{formatDownloads(item.downloads)} downloads</span>
                         </div>
@@ -623,7 +626,7 @@ export function ModpackSourcePicker({
           overlayTestId="modpack-step1-drop-overlay"
           className="rounded-xl border border-border-default bg-surface-card p-6 text-center space-y-3"
         >
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-surface-elevated text-accent-primary">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-surface-elevated text-text-accent">
             <Icon name="upload" size={20} />
           </div>
           <div className="space-y-1">

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -383,12 +384,21 @@ class MetricsCollector:
         self._last_valid_container_stats: dict[str, tuple[float, ContainerStats]] = {}
         self._branch_points: dict[tuple[str, str], deque[MetricPoint]] = {}
         self._branch_boots: dict[tuple[str, str], tuple[str, datetime]] = {}
+        self._branch_rcon_clients: dict[tuple[str, str], tuple[str, PersistentRCONClient]] = {}
+
+    async def _close_branch_rcon_client(self, key: tuple[str, str]) -> None:
+        cached = self._branch_rcon_clients.pop(key, None)
+        if cached is not None:
+            with contextlib.suppress(Exception):
+                await cached[1].close()
 
     async def close(self) -> None:
         for client in self._rcon_clients.values():
             with contextlib.suppress(Exception):
                 await client.close()
         self._rcon_clients.clear()
+        for key in tuple(self._branch_rcon_clients):
+            await self._close_branch_rcon_client(key)
 
     def set_known_servers(self, server_ids: list[str]) -> None:
         for sid in self._last_valid_container_stats.keys() - server_ids:
@@ -404,6 +414,15 @@ class MetricsCollector:
             if key[0] == server_id:
                 self._branch_points.pop(key)
                 self._branch_boots.pop(key, None)
+        for key in tuple(self._branch_rcon_clients):
+            if key[0] == server_id:
+                await self._close_branch_rcon_client(key)
+        branch_mod = sys.modules.get(
+            "app.modules.versioning.infrastructure.branch_runtime_service"
+        )
+        close_branch_rcon = getattr(branch_mod, "close_cached_branch_rcon_clients", None)
+        if close_branch_rcon is not None:
+            await close_branch_rcon(server_id=server_id)
         self._last_valid_container_stats.pop(server_id, None)
         client = self._rcon_clients.pop(server_id, None)
         if client is not None:
@@ -761,6 +780,12 @@ class MetricsCollector:
         key = (runtime.server_id, runtime.branch_name)
         name = build_branch_container_name(*key, runtime.id)
         stats = self._docker_stats_cache.get(name)
+        port = (runtime.port_set_json or {}).get("rcon_port")
+        password = None
+        if runtime.status == "running" and port and (stats or key in self._branch_rcon_clients):
+            password = await asyncio.to_thread(read_branch_rcon_password, runtime)
+        if not password:
+            await self._close_branch_rcon_client(key)
         if not stats:
             if (
                 self._stats_succeeded and getattr(runtime, "container_id", None)
@@ -774,6 +799,7 @@ class MetricsCollector:
                 try:
                     if await reconcile_branch_exits(self._event_bus, runtime_id=runtime.id):
                         self._branch_points.pop(key, None)
+                        await self._close_branch_rcon_client(key)
                 except Exception as exc:
                     logger.debug("Branch exit check failed for %s: %s", name, exc)
             return
@@ -781,18 +807,27 @@ class MetricsCollector:
             ram_used_mb=min(stats.ram_used_mb, stats.ram_limit_mb or stats.ram_used_mb),
             cpu_percent=stats.cpu_percent,
         )
-        port = (runtime.port_set_json or {}).get("rcon_port")
-        if runtime.status == "running" and port:
-            password = await asyncio.to_thread(read_branch_rcon_password, runtime)
-            if password:
-                client = PersistentRCONClient("127.0.0.1", int(port), password)
-                try:
-                    async with asyncio.timeout(self._per_server_timeout):
-                        point.tps, point.players = await _collect_rcon_metrics(client)
-                except TimeoutError:
-                    logger.debug("Branch RCON metrics timed out for %s", name)
-                finally:
-                    await client.close()
+        if key not in self._branch_points:
+            await self._close_branch_rcon_client(key)
+            return
+        if password and port:
+            creds = ("127.0.0.1", int(port), password)
+            rid, client = self._branch_rcon_clients.get(key, (None, None))
+            if (
+                client is None
+                or rid != runtime.id
+                or (client.host, client.port, client.password) != creds
+            ):
+                await self._close_branch_rcon_client(key)
+                if key not in self._branch_points:
+                    return
+                client = PersistentRCONClient(*creds)
+                self._branch_rcon_clients[key] = (runtime.id, client)
+            try:
+                async with asyncio.timeout(self._per_server_timeout):
+                    point.tps, point.players = await _collect_rcon_metrics(client)
+            except TimeoutError:
+                logger.debug("Branch RCON metrics timed out for %s", name)
         if key in self._branch_points:
             self._branch_points[key].append(point)
 
@@ -800,6 +835,9 @@ class MetricsCollector:
         self, test_ids: list[str] | None = None, *, branches: list[Any] | None = None
     ) -> dict[str, ServerMetrics]:
         boots = {(rt.server_id, rt.branch_name): (rt.id, rt.started_at) for rt in branches or ()}
+        for key in tuple(self._branch_rcon_clients):
+            if key not in boots or self._branch_boots.get(key) != boots[key]:
+                await self._close_branch_rcon_client(key)
         for key in self._branch_points.keys() - boots.keys():
             del self._branch_points[key]
         for key, boot in boots.items():

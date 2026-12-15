@@ -679,8 +679,16 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
   const fakeSession = {
     fromPartition: (partition) => {
       if (!sessions.has(partition)) {
+        const cookies = Object.assign(new EventEmitter(), {
+          flushCalls: 0,
+          flushStore: async () => {
+            cookies.flushCalls += 1;
+            events.push(`flush:${partition}:cookies`);
+          },
+        });
         sessions.set(partition, Object.assign(new EventEmitter(), {
           partition,
+          cookies,
           setPermissionRequestHandler() {},
           setPermissionCheckHandler() {},
           webRequest: {
@@ -1358,6 +1366,40 @@ test("app.quit / Ctrl+Q when local panel is stopped closes windows instead of tr
     assert.equal(launcherQuitClose.defaultPrevented, false, "quit must not be cancelled by tray hide-on-close");
     assert.equal(panel.destroyed, true);
     assert.equal(launcher.destroyed, true);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("panel sessions flush auth cookies on change and before shutdown exit(0)", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    await connectLocalPanelViaIpc(harness);
+    const localSession = harness.sessions.get("persist:local");
+    assert.ok(localSession, "local panel session must exist");
+
+    localSession.cookies.emit("changed", {}, { name: "unrelated_cookie" });
+    await flushMainLifecycle();
+    assert.equal(localSession.cookies.flushCalls, 0, "non-auth cookies must not trigger immediate flush");
+
+    localSession.cookies.emit("changed", {}, { name: "onx_refresh" });
+    localSession.cookies.emit("changed", {}, { name: "onx_access" });
+    await flushMainLifecycle();
+    assert.equal(localSession.cookies.flushCalls, 2, "auth cookie updates must flush immediately to disk");
+
+    const flushesBeforeQuit = localSession.cookies.flushCalls;
+    const quitItem = harness.trayItems().find((item) => item.label === "Quit & Stop Local Panel");
+    assert.ok(quitItem);
+    await quitItem.click();
+    harness.app.emit("before-quit", makeBeforeQuitEvent());
+    await flushLifecycleMany();
+
+    assert.equal(
+      localSession.cookies.flushCalls,
+      flushesBeforeQuit + 1,
+      "shutdown must flush panel cookie stores before app.exit(0)",
+    );
+    assert.deepEqual(harness.exitCalls, [0]);
   } finally {
     harness.dispose();
   }

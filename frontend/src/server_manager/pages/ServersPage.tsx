@@ -407,16 +407,6 @@ export function ServersPage() {
         }
         icon="server"
         className="mb-0"
-        badge={
-          servers ? (
-            <span
-              data-testid="servers-count-pill"
-              className="inline-flex h-5 items-center rounded-full border border-border-subtle bg-surface-elevated px-2 font-mono text-xs font-semibold text-text-secondary"
-            >
-              {serverList.length}
-            </span>
-          ) : undefined
-        }
         actions={
           permissions.canCreate || permissions.canImport || fleetMetrics.runningCount > 1 ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -543,7 +533,7 @@ export function ServersPage() {
 
               return (
                 <div className="space-y-6">
-                  <div data-testid="servers-cards-grid" className="grid max-w-[76rem] grid-cols-1 gap-4 2xl:max-w-none md:grid-cols-2 2xl:grid-cols-3">
+            <div data-testid="servers-cards-grid" className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,28rem),1fr))] gap-4">
                     {paginatedServers.map((s) => {
                       const isDeleting =
                         Boolean(deletingIds[s.server_id]) ||

@@ -19,7 +19,12 @@ from app.modules.auth.infrastructure.jwt import (
 )
 from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
-from app.modules.auth.infrastructure.sessions import device_name, issue_session
+from app.modules.auth.infrastructure.sessions import (
+    device_name,
+    issue_session,
+    resolve_session_from_cookies,
+    revoke_sessions,
+)
 
 _DUMMY_PASSWORD_HASH: str | None = None
 
@@ -47,6 +52,8 @@ class LoginCommand(Command):
     user_agent: str | None = None
     remember_me: bool = False
     device_label: str | None = None
+    prior_access_token: str = ""
+    prior_refresh_token: str = ""
     now: datetime | None = None
 
 
@@ -106,6 +113,22 @@ class LoginHandler(CommandHandler[LoginCommand]):
             )
             scope = ",".join(user_perms)
 
+            superseded_sessions: tuple[str, ...] = ()
+            if command.prior_refresh_token or command.prior_access_token:
+                prior = await resolve_session_from_cookies(
+                    uow.session,
+                    access_token=command.prior_access_token,
+                    refresh_token=command.prior_refresh_token,
+                )
+                if prior is not None:
+                    prior_sid, prior_uid = prior
+                    superseded_sessions = await revoke_sessions(
+                        uow.session,
+                        prior_uid,
+                        now=now_utc,
+                        only_session_id=prior_sid,
+                    )
+
             auth_session, raw_refresh_token = await issue_session(
                 uow.session,
                 str(user.user_id),
@@ -139,6 +162,11 @@ class LoginHandler(CommandHandler[LoginCommand]):
             )
 
             await uow.commit()
+
+        if superseded_sessions:
+            from app.websocket.endpoint import disconnect_session_ids
+
+            await disconnect_session_ids(superseded_sessions)
 
         return CommandResult(
             success=True,

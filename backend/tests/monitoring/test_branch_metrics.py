@@ -124,7 +124,113 @@ class TestBranchCollection:
         assert len(points) == 1
         assert (points[0].tps, points[0].players) == (19.8, 3)
         assert made == [("127.0.0.1", 25601, "branch-secret")]
+        client.close.assert_not_awaited()
+        await collector.close()
         client.close.assert_awaited_once()
+
+    @pytest.mark.parametrize("change", ["runtime", "password", "port", "boot"])
+    async def test_branch_rcon_reuses_then_replaces_client(self, change: str) -> None:
+        collector = MetricsCollector()
+        runtime = _runtime("running")
+        stats = {_stats().name: _stats()}
+        with (
+            patch.object(collector, "fetch_docker_stats", return_value=stats),
+            patch(
+                "app.modules.versioning.infrastructure.branch_runtime_service."
+                "read_branch_rcon_password",
+                return_value="first",
+            ) as password,
+            patch.object(collector_mod, "_collect_rcon_metrics", return_value=(20, 1)) as poll,
+            patch.object(collector_mod.PersistentRCONClient, "close", autospec=True) as close,
+        ):
+            await collector.collect_all(branches=[runtime])
+            first = poll.await_args.args[0]
+            await collector.collect_all(branches=[runtime])
+            assert poll.await_count == 2
+            assert poll.await_args.args[0] is first
+            close.assert_not_awaited()
+
+            if change == "runtime":
+                runtime.id = "rt-branch-2"
+                stats[build_branch_container_name(SERVER_ID, BRANCH, runtime.id)] = _stats()
+            elif change == "password":
+                password.return_value = "second"
+            elif change == "port":
+                runtime.port_set_json["rcon_port"] += 1
+            else:
+                runtime.started_at = STARTED_AT.replace(hour=13)
+            await collector.collect_all(branches=[runtime])
+            close.assert_awaited_once_with(first)
+            second = poll.await_args.args[0]
+            assert second is not first
+            assert second.password == password.return_value
+            assert second.port == runtime.port_set_json["rcon_port"]
+            await collector.close()
+            close.assert_awaited_with(second)
+
+    @pytest.mark.parametrize(
+        "event", ["absent", "evict", "close", "exit", "stopped", "no_port", "no_password"]
+    )
+    async def test_branch_rcon_eviction(self, event: str) -> None:
+        collector = MetricsCollector()
+        runtime = _runtime("running")
+        runtime.container_id = "branch-container"
+        stats = {_stats().name: _stats()}
+        module = "app.modules.versioning.infrastructure.branch_runtime_service"
+        with (
+            patch.object(collector, "fetch_docker_stats", return_value=stats),
+            patch(f"{module}.read_branch_rcon_password", return_value="first") as password,
+            patch(f"{module}.reconcile_branch_exits", return_value=True),
+            patch.object(collector_mod, "_collect_rcon_metrics", return_value=(20, 1)) as poll,
+            patch.object(collector_mod.PersistentRCONClient, "close", autospec=True) as close,
+        ):
+            await collector.collect_all(branches=[runtime])
+            if event == "absent":
+                await collector.collect_all(branches=[])
+            elif event == "evict":
+                await collector.evict_server(SERVER_ID)
+            elif event == "close":
+                await collector.close()
+            else:
+                if event == "exit":
+                    stats.clear()
+                elif event == "stopped":
+                    runtime.status = "stopped"
+                elif event == "no_port":
+                    runtime.port_set_json.clear()
+                else:
+                    password.return_value = ""
+                await collector.collect_all(branches=[runtime])
+            poll.assert_awaited_once()
+            close.assert_awaited_once_with(poll.await_args.args[0])
+            assert not collector._branch_rcon_clients
+
+    async def test_evict_server_during_collect_does_not_cache_stale_branch_rcon(self) -> None:
+        collector = MetricsCollector()
+        runtime = _runtime("running")
+        stats = {_stats().name: _stats()}
+        evict_done = False
+
+        async def _stats_then_evict() -> dict[str, ContainerStats]:
+            nonlocal evict_done
+            if not evict_done:
+                evict_done = True
+                await collector.evict_server(SERVER_ID)
+            return stats
+
+        with (
+            patch.object(collector, "fetch_docker_stats", side_effect=_stats_then_evict),
+            patch(
+                "app.modules.versioning.infrastructure.branch_runtime_service."
+                "read_branch_rcon_password",
+                return_value="secret",
+            ),
+            patch.object(collector_mod, "_collect_rcon_metrics", return_value=(20, 1)) as poll,
+        ):
+            await collector.collect_all(branches=[runtime])
+
+        poll.assert_not_awaited()
+        assert not collector._branch_rcon_clients
 
     async def test_missing_docker_stats_yields_no_branch_point(self) -> None:
         collector = MetricsCollector(per_server_timeout=5.0)

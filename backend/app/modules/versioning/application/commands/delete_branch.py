@@ -170,6 +170,13 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
 
         await teardown_branch_exposure(command.server_id, command.name)
 
+        if branch is not None and branch.active_runtime_id:
+            from app.modules.versioning.infrastructure.branch_runtime_service import (
+                close_cached_branch_rcon_clients,
+            )
+
+            await close_cached_branch_rcon_clients(runtime_id=branch.active_runtime_id)
+
         if (
             branch is not None
             and branch.active_runtime_id

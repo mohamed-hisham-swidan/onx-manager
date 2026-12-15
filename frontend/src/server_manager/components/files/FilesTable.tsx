@@ -7,6 +7,7 @@ import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manage
 import { hasUploadFilePayload } from "@/utils/fileDrag";
 import {
   getFileClassBadge,
+  canDeleteFile,
   getFileIconName,
   isBinaryFile,
   isImageFile,
@@ -86,7 +87,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   const [isBlockedDragOver, setIsBlockedDragOver] = useState(false);
 
   const canMutateInTable = !readOnly && !isLiveState;
-  const showCheckboxes = canMutateInTable && rows.length > 0;
+  const showCheckboxes = canMutateInTable && rows.some((file) => canDeleteFile(file, activeBranch));
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     if (!hasUploadFilePayload(e.dataTransfer)) return;
@@ -213,11 +214,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                       <input
                         type="checkbox"
                         aria-label="Select all"
-                        title={
-                          totalFilteredCount > pageSize
-                            ? `Select all ${rows.length} items on this page`
-                            : "Select all items in this folder"
-                        }
+                    title="Select deletable items on this page"
                         checked={isAllSelected}
                         onChange={onToggleSelectAll}
                         className="onx-checkbox"
@@ -262,7 +259,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                 const isRowReadOnly =
                   readOnly ||
                   (isLiveState ? file.writable === false : file.editable === false);
-
+          const deletable = canMutateInTable && canDeleteFile(file, activeBranch);
                 const isRowSelectedInSplit = Boolean(activeFilePath && activeFilePath === file.path);
                 const isHighlighted = Boolean(
                   highlightedFilePath && highlightedFilePath === file.path,
@@ -283,13 +280,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   >
                     {canMutateInTable && (
                       <td className="w-10 px-4 py-2.5">
-                        <input
+                        {deletable && <input
                           type="checkbox"
                           aria-label={`Select ${file.name}`}
                           checked={selectedPaths.has(file.path)}
                           onChange={() => onToggleSelect(file.path)}
                           className="onx-checkbox"
-                        />
+                        />}
                       </td>
                     )}
 
@@ -388,7 +385,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                               className="text-text-muted hover:text-text-primary hover:bg-surface-muted"
                               onClick={() => onNavigateFolder(file)}
                             />
-                            {canMutateInTable && (
+                            {deletable && (
                               <IconButton
                                 icon="trash"
                                 aria-label={`Delete ${file.name}`}
@@ -447,10 +444,10 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                                 />
                               )
                             )}
-                            {canMutateInTable && (
+                            {deletable && (
                               <IconButton
                                 icon="trash"
-                                aria-label="Delete"
+                          aria-label={`Delete ${file.name}`}
                                 title={`Delete ${file.name}`}
                                 size="sm"
                                 variant="ghost"

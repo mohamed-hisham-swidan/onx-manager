@@ -2,10 +2,12 @@ import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { RoleScopeSelector } from "@/server_manager/components/RoleScopeSelector";
+import { ROLE_LABELS } from "@/hooks/useAuthPermissions";
 import type { UserResponse } from "@/types";
 import type { ServerResponse } from "@/server_manager/types";
 import {
   useAccountAccessFormState,
+  buildCreateInvitePayload,
   type AccountAccessFormValues,
 } from "./accountAccessUtils";
 
@@ -47,6 +49,7 @@ export function AccountAccessForm({
   const state = useAccountAccessFormState(initialUser);
   const { values } = state;
   const [showPassword, setShowPassword] = useState(false);
+  const invite = mode === "invite" ? buildCreateInvitePayload(values) : null;
 
   const leftTitle = mode === "invite" ? "Invitation Details" : "Account Details";
   const leftDescription =
@@ -72,10 +75,10 @@ export function AccountAccessForm({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div className="space-y-5">
         <section
           aria-labelledby="account-access-details-heading"
-          className="lg:col-span-5 rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-4"
+          className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-4"
         >
           <div>
             <h3
@@ -229,7 +232,7 @@ export function AccountAccessForm({
           )}
 
           {mode === "invite" && (
-            <>
+            <div className="grid grid-cols-1 @lg/form:grid-cols-2 gap-4">
               <div>
                 <label htmlFor="invite-email" className={labelClassName}>
                   Email Address (optional)
@@ -240,7 +243,7 @@ export function AccountAccessForm({
                   value={values.email}
                   onChange={(e) => state.setEmail(e.target.value)}
                   disabled={disabled}
-                  placeholder="teammate@example.com (leave empty for anyone)"
+                  placeholder="teammate@example.org"
                   className={inputClassName}
                 />
                 <p className="mt-1.5 text-[11px] text-text-muted">
@@ -268,13 +271,13 @@ export function AccountAccessForm({
                   Invitations are single-use and stop working after they expire.
                 </p>
               </div>
-            </>
+            </div>
           )}
         </section>
 
         <section
           aria-labelledby="account-access-role-heading"
-          className="lg:col-span-7 rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-4"
+          className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-4"
         >
           <div>
             <h3
@@ -306,9 +309,16 @@ export function AccountAccessForm({
         </section>
       </div>
 
+      {invite && <section aria-label="Invitation review" className="space-y-1 text-sm text-text-secondary wrap-anywhere">
+        <h3 className="text-base font-semibold text-text-primary">Review invitation</h3>
+        <p><strong>{invite.email || "Anyone with the link"}</strong> can register once within {invite.expires_in_hours} hours as {ROLE_LABELS[values.role]}.</p>
+        <p>Servers: {invite.all_servers_access ? "All current and future servers" : invite.server_ids?.map((id) => servers.find((s) => s.server_id === id)?.name ?? id).join(", ") || "No servers selected"}</p>
+        <p>Restrictions: {invite.denied_permissions?.join(", ") || "Default role capabilities"}</p>
+      </section>}
+
       <div
         data-testid="account-access-actions"
-        className="sticky bottom-0 flex flex-wrap items-center justify-end gap-3 rounded-xl border border-border-subtle bg-surface-card px-4 py-3 shadow-2xs"
+        className={`${invite ? "" : "[@media(min-height:40rem)]:sticky bottom-3 z-10"} flex flex-wrap items-center justify-end gap-3 rounded-xl border border-border-subtle bg-surface-card px-4 py-3 shadow-2xs`}
       >
         <Button
           type="button"

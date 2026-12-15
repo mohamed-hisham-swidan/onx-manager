@@ -105,16 +105,17 @@ export function InvitationsSection() {
     );
   }
 
+  const hasActions = invites.some((invite) => invite.status === "ACTIVE");
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-80">
           <h3 className="text-lg font-semibold text-text-primary">Invitations</h3>
           <p className="text-sm text-text-secondary mt-0.5">
-            Generate single-use or expiring invitation links with scoped roles, multi-server access, and capability limits.
+            Create a single-use link with an expiry, a role and a server scope.
           </p>
         </div>
-        <Button onClick={() => navigate("/settings/users/invite")} icon="plus" size="md">
+        <Button className="shrink-0 whitespace-nowrap" onClick={() => navigate("/settings/users/invite")} icon="plus" size="md">
           New Invite
         </Button>
       </div>
@@ -133,7 +134,7 @@ export function InvitationsSection() {
           </Button>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
+        <div className="access-table rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
           <table className="w-full text-left border-collapse text-sm">
             <thead>
               <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs uppercase text-text-muted">
@@ -142,7 +143,7 @@ export function InvitationsSection() {
                 <th className="py-3 px-4 font-semibold">Server Scope</th>
                 <th className="py-3 px-4 font-semibold">Restrictions</th>
                 <th className="py-3 px-4 font-semibold">Status</th>
-                <th className="py-3 px-4 font-semibold text-right">Actions</th>
+              {hasActions && <th className="py-3 px-4 font-semibold text-right">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
@@ -166,13 +167,14 @@ export function InvitationsSection() {
                         )}
                       </div>
                       <div className="text-xs text-text-muted font-mono">{inv.token_prefix}...</div>
+                    <div className="mt-1 text-xs text-text-muted">Created {parseServerDate(inv.created_at)?.toLocaleString() ?? inv.created_at}</div>
                     </td>
-                    <td className="py-3 px-4">
+                    <td data-label="Role" className="py-3 px-4">
                       <span className="inline-flex items-center rounded-md border border-border-subtle bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-primary">
                         {formatInviteRoleLabel(inv)}
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-xs text-text-secondary">
+                    <td data-label="Servers" className="py-3 px-4 text-xs text-text-secondary">
                       {isGlobal || inv.all_servers_access ? (
                         <span className="font-medium text-text-primary">All Servers</span>
                       ) : invServerIds.length > 0 ? (
@@ -190,7 +192,7 @@ export function InvitationsSection() {
                         <span className="text-text-muted">No servers assigned</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-xs text-text-muted">
+                    <td data-label="Capabilities" className="py-3 px-4 text-xs text-text-muted">
                       {isGlobal ? (
                         "None"
                       ) : denied.length > 0 ? (
@@ -199,7 +201,7 @@ export function InvitationsSection() {
                         <span>Default role capabilities</span>
                       )}
                     </td>
-                    <td className="py-3 px-4">
+                    <td data-label="Status" className="py-3 px-4">
                       <span
                         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium border ${
                           inv.status === "ACTIVE"
@@ -217,8 +219,8 @@ export function InvitationsSection() {
                         </div>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-right">
-                      {inv.status === "ACTIVE" && (
+                  {hasActions && <td data-actions className="py-3 px-4 text-right">
+                    {inv.status === "ACTIVE" ? (
                         <Button
                           variant="danger"
                           size="xs"
@@ -229,8 +231,8 @@ export function InvitationsSection() {
                         >
                           Revoke
                         </Button>
-                      )}
-                    </td>
+                    ) : <span className="text-xs text-text-muted">Unavailable</span>}
+                  </td>}
                   </tr>
                 );
               })}

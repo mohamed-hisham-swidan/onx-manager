@@ -1,4 +1,5 @@
 import { CAPABILITY_OPTIONS } from "@/hooks/useAuthPermissions";
+import { Icon } from "@/components/ui/Icon";
 import type { CanonicalRole } from "@/types";
 import type { ServerResponse } from "@/server_manager/types";
 
@@ -13,13 +14,13 @@ const ROLE_OPTIONS: RoleOption[] = [
     value: "viewer",
     label: "Viewer",
     description:
-      "Read-only access to assigned servers (logs, metrics, read-only panels). Never mutates state.",
+      "View assigned servers, logs and metrics without changing them.",
   },
   {
     value: "server_admin",
     label: "Server Admin",
     description:
-      "Manage assigned servers and enabled capabilities. Cannot create/delete servers, users, or global settings.",
+      "Manage assigned servers, not accounts or global settings.",
   },
   {
     value: "admin",
@@ -98,7 +99,7 @@ export function RoleScopeSelector({
         <div
           role="radiogroup"
           aria-label="Account Role"
-          className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+          className="grid grid-cols-1 @md/form:grid-cols-2 gap-2"
         >
           {visibleRoles.map((opt) => {
             const selected = role === opt.value;
@@ -121,7 +122,7 @@ export function RoleScopeSelector({
                     {opt.label}
                   </span>
                   {selected && (
-                    <span className="inline-flex h-2 w-2 rounded-full bg-accent-primary shrink-0" />
+                    <Icon name="check" size={16} className="shrink-0 text-text-accent" />
                   )}
                 </div>
                 <p className="mt-1 text-xs leading-snug text-text-secondary">
@@ -154,7 +155,7 @@ export function RoleScopeSelector({
                     onClick={() => onServerIdsChange(servers.map((s) => s.server_id))}
                     className="font-medium text-text-accent hover:underline cursor-pointer disabled:opacity-50"
                   >
-                    Select All
+                  Select current servers
                   </button>
                   <span className="text-border-subtle">·</span>
                   <button
@@ -177,7 +178,7 @@ export function RoleScopeSelector({
                 onChange={(e) => onAllServersAccessChange(e.target.checked)}
                 className="h-4 w-4 rounded border-border-default accent-accent-primary shrink-0"
               />
-              <span>Grant access to all servers (current &amp; future)</span>
+              <span>Include current and future servers</span>
             </label>
 
             {!allServersAccess && (
@@ -248,7 +249,7 @@ export function RoleScopeSelector({
                     key={cap.key}
                     className={`flex items-start gap-2 rounded-md border border-border-subtle p-2 sm:px-2.5 sm:py-2 text-xs ${
                       lockedOff
-                        ? "bg-surface-page/40 opacity-60 cursor-not-allowed"
+                        ? "bg-surface-page/40 cursor-not-allowed"
                         : "bg-surface-card hover:bg-surface-hover cursor-pointer"
                     }`}
                   >
@@ -264,11 +265,11 @@ export function RoleScopeSelector({
                         <span className="font-medium text-text-primary">{title}</span>
                         {lockedOff && (
                           <span className="rounded bg-surface-muted px-1 py-0.5 text-[10px] text-text-muted">
-                            Read-only
+                        Not available to Viewers
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] text-text-muted leading-tight mt-0.5">
+                      <p className="text-xs text-text-secondary leading-snug mt-0.5">
                         {description}
                       </p>
                     </div>

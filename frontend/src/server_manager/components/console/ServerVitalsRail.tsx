@@ -314,7 +314,7 @@ export function ServerVitalsRail({
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
-            <Icon name="globe" size={14} className="text-accent-primary" />
+            <Icon name="globe" size={14} className="text-text-accent" />
             <span>{isPublicAddress ? "Public connection" : "Connection"}</span>
           </h3>
           {canProbe && exposure && publicAddress ? (
@@ -420,7 +420,7 @@ export function ServerVitalsRail({
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
-            <Icon name="activity" size={14} className="text-accent-primary" />
+            <Icon name="activity" size={14} className="text-text-accent" />
             <span>Live Performance</span>
           </h3>
             <OnlinePlayersCard
@@ -434,7 +434,7 @@ export function ServerVitalsRail({
             />
         </div>
 
-        <div className="grid gap-4 lg:max-[1480px]:grid-cols-3 lg:max-[1480px]:divide-x lg:max-[1480px]:divide-border-subtle lg:max-[1480px]:[&>div:not(:first-child)]:pl-4">
+        <div className={`${currentMetric ? "grid" : "hidden"} gap-4 lg:max-[1480px]:grid-cols-3 lg:max-[1480px]:divide-x lg:max-[1480px]:divide-border-subtle lg:max-[1480px]:[&>div:not(:first-child)]:pl-4`}>
         {/* CPU Row */}
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">

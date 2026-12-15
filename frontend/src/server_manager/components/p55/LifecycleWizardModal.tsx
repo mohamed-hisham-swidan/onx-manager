@@ -45,7 +45,7 @@ export function LifecycleWizardModal({
   const headerTitle = (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2.5">
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-accent-primary">
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-surface-elevated text-text-accent">
           <Icon name={icon} size={16} />
         </span>
         <div className="min-w-0 flex-1">
@@ -53,7 +53,7 @@ export function LifecycleWizardModal({
             <span className="text-base font-semibold text-text-primary">{title}</span>
             {headerBadge}
           </div>
-          <p className="mt-0.5 text-xs font-normal text-text-muted">{subtitle}</p>
+          <p className="mt-0.5 wrap-anywhere text-sm font-normal text-text-muted">{subtitle}</p>
         </div>
       </div>
 
@@ -63,6 +63,7 @@ export function LifecycleWizardModal({
           data-testid="wizard-step-indicator"
           className="flex flex-wrap items-center gap-2 pt-0.5"
         >
+          <span className="text-sm font-medium sm:hidden">Step {currentStep} of {steps.length} · {steps.find((s) => s.step === currentStep)?.label}</span>
           {steps.map((item, idx) => {
             const isCurrent = item.step === currentStep;
             const isDone = item.step < currentStep;
@@ -70,7 +71,7 @@ export function LifecycleWizardModal({
               <React.Fragment key={item.step}>
                 <div
                   aria-current={isCurrent ? "step" : undefined}
-                  className="inline-flex items-center gap-1.5"
+                  className="hidden sm:inline-flex items-center gap-1.5"
                 >
                   <span
                     className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold transition-colors ${
@@ -98,7 +99,7 @@ export function LifecycleWizardModal({
                 {idx < steps.length - 1 && (
                   <span
                     aria-hidden="true"
-                    className="h-px w-4 bg-border-subtle"
+                    className="hidden h-px w-4 bg-border-subtle sm:block"
                   />
                 )}
               </React.Fragment>

@@ -168,14 +168,14 @@ describe("ServerModeConversionCard", () => {
   it("executes Advanced -> Simple conversion with name/port inputs and offers settings link", async () => {
     const user = userEvent.setup();
     renderCard({ mode: "advanced" });
-    await user.click(screen.getByRole("button", { name: /Create Simple Server/ }));
+    await user.click(screen.getByRole("button", { name: /Create Simple Mode copy/ }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText('Create Simple Server from "Production SMP"?')).toBeInTheDocument();
     const nameInput = screen.getByLabelText(/Name/i);
     const portInput = screen.getByLabelText(/Port/i);
     fireEvent.change(nameInput, { target: { value: "My Simple Server" } });
     fireEvent.change(portInput, { target: { value: "26566" } });
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Server" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Mode copy" }));
     expect(mockConvertToSimple).toHaveBeenCalledWith({
       serverId: "srv-1",
       body: {
@@ -196,10 +196,10 @@ describe("ServerModeConversionCard", () => {
   it("blocks Advanced -> Simple conversion when name is empty", async () => {
     const user = userEvent.setup();
     renderCard({ mode: "advanced" });
-    await user.click(screen.getByRole("button", { name: /Create Simple Server/ }));
+    await user.click(screen.getByRole("button", { name: /Create Simple Mode copy/ }));
     const nameInput = screen.getByLabelText(/Name/i);
     fireEvent.change(nameInput, { target: { value: "" } });
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Server" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Mode copy" }));
     expect(screen.getByText("Server name is required.")).toBeInTheDocument();
     expect(mockConvertToSimple).not.toHaveBeenCalled();
   });
@@ -207,10 +207,10 @@ describe("ServerModeConversionCard", () => {
   it("blocks Advanced -> Simple conversion when port is out of range", async () => {
     const user = userEvent.setup();
     renderCard({ mode: "advanced" });
-    await user.click(screen.getByRole("button", { name: /Create Simple Server/ }));
+    await user.click(screen.getByRole("button", { name: /Create Simple Mode copy/ }));
     const portInput = screen.getByLabelText(/Port/i);
     fireEvent.change(portInput, { target: { value: "99" } });
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Server" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create Simple Mode copy" }));
     expect(screen.getByText("Port must be between 1024 and 65535.")).toBeInTheDocument();
     expect(mockConvertToSimple).not.toHaveBeenCalled();
   });

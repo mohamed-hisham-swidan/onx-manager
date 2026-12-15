@@ -43,6 +43,7 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
   const { copy } = useClipboard();
   const skin = useUIStore((state) => state.skin);
   const theme = useUIStore((state) => state.theme);
+  const accent = useUIStore((state) => state.accent);
   const palette = THEME_SKINS.find((entry) => entry.id === skin)?.name;
   const unavailable = "Unavailable";
   const profile = status?.deployment_profile === "local"
@@ -68,7 +69,7 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
   ];
   const diskFree = typeof free === "number" && Number.isFinite(free) && free >= 0 ? formatBytes(free) : unavailable;
   const shortcuts = [
-    { to: "/settings?tab=appearance", icon: "palette", label: "Appearance & Settings", detail: `${palette} · ${theme === "dark" ? "Dark" : "Light"}` },
+    { to: "/settings?tab=appearance", icon: "palette", label: "Appearance & Settings", detail: `${palette} · ${theme === "dark" ? "Dark" : "Light"}${accent && accent !== "theme" ? ` · ${accent}` : ""}` },
     { to: "/backups", icon: "backup", label: "Backups", detail: "Snapshots and schedules" },
     { to: "/servers", icon: "server", label: "Servers", detail: "Manage your fleet" },
   ] as const;
@@ -80,6 +81,7 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
         <div className="min-w-0 flex-1 basis-56">
           <h1 className="text-2xl font-semibold tracking-tight">ONX Manager</h1>
           <p className="mt-0.5 text-sm text-text-muted">A self-hosted panel for running Minecraft servers in Docker.</p>
+          <p className="mt-1 text-xs text-text-muted">Diagnostics copy the displayed runtime and host resource values, including free disk space.</p>
         </div>
         <button type="button" disabled={!status && !health && !host}
           onClick={() => void copy(
@@ -121,8 +123,9 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
               ))}
             </dl>
             {disk && disk > 0 && free != null && free >= 0 && free <= disk ? (
-              <div className="flex items-center gap-3 px-5 pb-5 text-xs text-text-muted">
-                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-active">
+              <div className="flex flex-wrap items-center gap-3 px-5 pb-5 text-xs text-text-muted">
+              <span className="font-medium text-text-secondary">Disk usage</span>
+                <div className="h-1.5 min-w-16 flex-1 overflow-hidden rounded-full bg-surface-active">
                   <div className="h-full bg-accent-primary" style={{ width: `${100 * (1 - free / disk)}%` }} />
                 </div>
                 {Math.round(100 * (1 - free / disk))}% used · {diskFree} free

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
 import {
@@ -118,6 +118,8 @@ function useSafePluginsList(serverId: string, branch?: string): PluginResponse[]
 export interface PluginMarketplacePageProps {
   lockedProjectType?: "plugin" | "mod";
 }
+
+let lastResults: { key: string; y: number; pane: number } | null = null;
 
 export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePageProps = {}) {
   const navigate = useNavigate();
@@ -267,6 +269,16 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   });
   const search = serverId ? searchScoped : searchGlobal;
 
+  // Only restore a project round trip, never an unrelated search or changed filter.
+  const resultKey = location.pathname + location.search;
+  useLayoutEffect(() => {
+    if (!search.data || lastResults?.key !== resultKey) return;
+    const { y, pane } = lastResults;
+    if (pane) document.querySelector("main")?.scrollTo?.(0, pane);
+    lastResults = null;
+    if (y) window.scrollTo(0, y);
+  }, [resultKey, search.data]);
+
   const totalHits = search.data?.total_hits ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalHits / MARKETPLACE_PAGE_SIZE));
   useEffect(() => {
@@ -405,7 +417,11 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     : "Browse and install plugins, mods, and modpacks from Modrinth.";
 
   return (
-    <div className="mx-auto w-full max-w-[1440px] space-y-4">
+    <div onClickCapture={(event) => {
+      if (event.target instanceof Element && event.target.closest('[data-testid="project-card-list"]') && !event.target.closest('button')) {
+        lastResults = { key: resultKey, y: window.scrollY, pane: event.currentTarget.closest("main")?.scrollTop ?? 0 };
+      }
+    }} className="mx-auto w-full max-w-[1440px] space-y-4">
       <PageHeader
         title="Marketplace"
         badge={search.data && (
@@ -563,6 +579,12 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         </div>
       ) : search.isError ? null : search.data && search.data.items.length > 0 ? (
         <>
+            {activeInstalledServerId && projectType !== "modpack" && (
+              <p className="text-xs text-text-secondary wrap-anywhere">
+                Installation status: {servers?.find((s) => s.server_id === activeInstalledServerId)?.name ?? activeInstalledServerId}
+                {urlBranch ? " · " + urlBranch : ""}
+              </p>
+            )}
           <ul
             className={
               viewMode === "grid"

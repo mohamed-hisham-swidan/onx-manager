@@ -151,7 +151,7 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
             Required for installing CurseForge modpacks. Stored encrypted.
           </p>
           <p className="text-xs text-text-muted">
-            Experimental — requires your own CurseForge developer API key; Modrinth is
+            Requires your own CurseForge developer API key; Modrinth is
             recommended for built-in support.
           </p>
         </div>
@@ -331,7 +331,7 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Pre-built Fabric, Forge, NeoForge, Quilt, and Paper runtimes shared across servers.
+            Pre-download shared Fabric, Forge, NeoForge, Quilt and Paper runtimes. Used By lists servers that reference each cached build.
           </p>
         </div>
 
@@ -427,9 +427,9 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
                 <th className="px-3 py-2 font-medium">Minecraft</th>
                 <th className="px-3 py-2 font-medium">Build</th>
                 <th className="px-3 py-2 font-medium">Java</th>
-                <th className="px-3 py-2 font-medium">Size</th>
+                <th className="tabular-nums px-3 py-2 font-medium">Size</th>
                 <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Used By</th>
+                <th className="px-3 py-2 font-medium">Used By (servers)</th>
                 <th className="px-3 py-2 font-medium"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>

@@ -456,7 +456,7 @@ export function PanelExposureSection() {
       {isBindMismatch && panel && (
         <div
           role="alert"
-          className="p-4 rounded-xl bg-status-warning-bg border border-status-warning-border space-y-3"
+              className="notice-warning space-y-3"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-2 text-status-warning font-semibold text-sm">
@@ -562,10 +562,10 @@ export function PanelExposureSection() {
             <span className="text-xs font-medium text-text-secondary">
               Provider-reported Panel Address
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {panel?.ephemeral && (
                 <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-status-warning/20 text-status-warning">
-                  Temporary Quick URL
+                  Temporary Quick URL · changes on restart
                 </span>
               )}
               <span
@@ -655,6 +655,12 @@ export function PanelExposureSection() {
 
       {/* Method Selector Cards */}
       <div className="space-y-3">
+          {panel && (
+            <p className="text-sm text-text-secondary">
+              Current provider: {PANEL_EXPOSURE_METHODS.find((item) => item.id === panel.method)?.title ?? panel.method} · {panel.status}
+              {draftMethod !== panel.method && " · Selection below not applied"}
+            </p>
+          )}
         <span className="text-xs font-medium text-text-muted uppercase tracking-wider">
           Select Exposure Method
         </span>

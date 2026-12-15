@@ -453,7 +453,10 @@ export function CreateServerPage() {
     [api, data.minecraftVersion, data.mode, data.selectedAddons, finalizeInitialAddons, queryClient],
   );
 
+  const submitting = useRef(false);
   const handleCreate = async () => {
+    if (submitting.current) return;
+    submitting.current = true;
     setError("");
     setInstalledAddonTitles([]);
     setFailedAddonTitles([]);
@@ -579,6 +582,8 @@ export function CreateServerPage() {
       } else {
         setError(e instanceof Error ? e.message : "Failed to create server");
       }
+    } finally {
+      submitting.current = false;
     }
   };
 
@@ -770,7 +775,7 @@ export function CreateServerPage() {
   ];
 
   return (
-    <div className="w-full min-w-0 max-w-3xl mx-auto">
+    <div className="w-full min-w-0 max-w-[64rem] mx-auto">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text-primary">Create Server</h2>
         <button
@@ -783,8 +788,9 @@ export function CreateServerPage() {
       </div>
 
       {step !== "done" && (
-        <nav aria-label="Server creation steps" className="mb-8 rounded-xl border border-border-default bg-surface-card p-4 shadow-2xs">
-          <ol className="flex items-start justify-between">
+        <nav aria-label="Server creation steps" className="mb-5 rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs">
+            <p className="text-sm font-semibold sm:hidden">Step {wizardSteps.findIndex((item) => item.key === step) + 1} of {wizardSteps.length} · {wizardSteps.find((item) => item.key === step)?.label}</p>
+            <ol className="hidden sm:flex items-start justify-between">
             {wizardSteps.map((s, i) => {
               const activeIdx = wizardSteps.findIndex((x) => x.key === step);
               const isActive = s.key === step;
@@ -808,7 +814,7 @@ export function CreateServerPage() {
                         isActive
                           ? "border-accent-primary bg-accent-primary text-accent-contrast-text ring-4 ring-accent-primary/20"
                           : isCompleted
-                            ? "border-accent-primary bg-accent-primary/15 text-accent-primary group-hover:bg-accent-primary/25"
+                            ? "border-accent-primary bg-accent-primary/15 text-text-accent group-hover:bg-accent-primary/25"
                             : "border-border-default bg-surface-page text-text-muted"
                       }`}
                     >
@@ -867,7 +873,7 @@ export function CreateServerPage() {
             }
             update({
               serverType: t,
-              minecraftVersion: "",
+                  minecraftVersion: data.serverType === t && creationMode === "standard" ? data.minecraftVersion : "",
               ...(data.serverType !== t ? { selectedAddons: [] } : {}),
             });
             setStep("version");
@@ -892,7 +898,7 @@ export function CreateServerPage() {
           error={versionsState.error}
           selected={data.minecraftVersion}
           onSelect={(v) => {
-            update({ minecraftVersion: v });
+                update({ minecraftVersion: v, ...(data.minecraftVersion !== v ? { selectedAddons: [] } : {}) });
             setStep("config");
           }}
           onBack={() => setStep("software")}
@@ -939,6 +945,7 @@ export function CreateServerPage() {
       {step === "review" && (
         <ReviewStep
           data={data}
+              hasAddonsStep={hasAddonsStep}
           creating={createServer.isPending || installingAddons}
           installModpack={creationMode === "modpack"}
           selectedModpack={creationMode === "modpack" ? selectedModpack : null}
@@ -1027,7 +1034,7 @@ export function CreateServerPage() {
                     type="button"
                     data-testid="open-modpack-installer-btn"
                     onClick={() => setIsModpackWizardOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-text-accent text-xs font-semibold transition-colors cursor-pointer"
                   >
                     <Icon name="download" size={14} />
                     Re-run Modpack Installer
@@ -1208,6 +1215,7 @@ export function CreateServerPage() {
           {createdId && creationMode === "modpack" && (
             <ModpackInstallWizardModal
               serverId={createdId}
+          serverName={data.name}
               branch={modpackBranch ?? undefined}
               serverMode={data.mode}
               serverStatus="stopped"

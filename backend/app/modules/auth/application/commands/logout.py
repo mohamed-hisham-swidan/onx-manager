@@ -3,17 +3,14 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import select
-
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
-from app.core.exceptions import AuthenticationError
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import hash_api_key
 from app.modules.auth.infrastructure.audit import AuditLogger
-from app.modules.auth.infrastructure.jwt import verify_access_token
-from app.modules.auth.infrastructure.models import AuthSessionModel, RefreshTokenModel
-from app.modules.auth.infrastructure.sessions import revoke_sessions
+from app.modules.auth.infrastructure.sessions import (
+    resolve_session_from_cookies,
+    revoke_sessions,
+)
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -40,51 +37,13 @@ class LogoutHandler(CommandHandler[LogoutCommand]):
         now_utc = _ensure_utc(command.now)
 
         async with UnitOfWork(self._event_bus) as uow:
-            session_id: str | None = None
-            user_id: str | None = None
-
-            # 1. Resolve from refresh cookie (including stale/consumed rotated token for
-            #    in-flight signout). Never trust an unverified caller-supplied user_id.
-            if command.refresh_token:
-                token_hash = hash_api_key(command.refresh_token)
-                stmt = select(
-                    RefreshTokenModel.session_id,
-                    RefreshTokenModel.user_id,
-                ).where(
-                    RefreshTokenModel.token_hash == token_hash,
-                    RefreshTokenModel.session_id.is_not(None),
-                )
-                row = (await uow.session.execute(stmt)).one_or_none()
-                if row is not None and row.session_id and row.user_id:
-                    session_id = str(row.session_id)
-                    user_id = str(row.user_id)
-
-            # 2. Fallback to cryptographically verified access cookie (allowing expired
-            #    exp for signout, while still requiring valid RS256 signature and DB match).
-            if session_id is None and command.access_token:
-                try:
-                    claims = verify_access_token(
-                        command.access_token,
-                        allow_expired=True,
-                    )
-                    cand_sid = str(claims.get("sid") or "").strip()
-                    cand_sub = str(claims.get("sub") or "").strip()
-                    if cand_sid and cand_sub:
-                        sess_row = (
-                            await uow.session.execute(
-                                select(AuthSessionModel.id, AuthSessionModel.user_id).where(
-                                    AuthSessionModel.id == cand_sid,
-                                    AuthSessionModel.user_id == cand_sub,
-                                )
-                            )
-                        ).one_or_none()
-                        if sess_row is not None:
-                            session_id = str(sess_row.id)
-                            user_id = str(sess_row.user_id)
-                except AuthenticationError:
-                    pass
-
-            if session_id is not None and user_id is not None:
+            resolved = await resolve_session_from_cookies(
+                uow.session,
+                access_token=command.access_token,
+                refresh_token=command.refresh_token,
+            )
+            if resolved is not None:
+                session_id, user_id = resolved
                 affected = await revoke_sessions(
                     uow.session,
                     user_id,

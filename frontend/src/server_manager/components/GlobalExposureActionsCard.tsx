@@ -118,7 +118,7 @@ export function GlobalExposureActionsCard() {
   };
 
   return (
-    <div className="rounded-xl border border-status-danger-border bg-surface-card p-5 shadow-xs space-y-4">
+    <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-4">
       <div className="flex items-center gap-2 text-status-danger">
         <Icon name="alert" size={18} />
         <h3 className="text-sm font-semibold uppercase tracking-wider">
@@ -130,7 +130,7 @@ export function GlobalExposureActionsCard() {
         Instance-wide administrative controls for stopping all public endpoints, revoking tokens, or resetting external tunnel agents. These actions affect all servers immediately.
       </p>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+      <div className="divide-y divide-border-subtle">
         {/* Stop All */}
         <button
           type="button"
@@ -138,17 +138,17 @@ export function GlobalExposureActionsCard() {
             setActiveModal("STOP_ALL");
             setConfirmationInput("");
           }}
-          className="flex flex-col justify-between p-3.5 rounded-lg border border-status-danger-border bg-status-danger-bg hover:bg-status-danger/20 text-left transition-colors group"
+          className="flex w-full flex-wrap items-center justify-between gap-2 px-1 py-3 hover:bg-surface-hover text-left transition-colors group"
         >
           <div>
             <h4 className="text-xs font-semibold text-text-primary">
               Stop All Exposures
             </h4>
-            <p className="text-[11px] text-text-secondary mt-1">
+            <p className="text-xs text-text-secondary mt-1">
               Disable all active game tunnels and panel exposure across the instance.
             </p>
           </div>
-          <span className="text-[11px] font-medium text-status-danger mt-3 group-hover:underline">
+          <span className="text-sm font-medium text-status-danger group-hover:underline">
             Emergency Stop →
           </span>
         </button>
@@ -160,17 +160,17 @@ export function GlobalExposureActionsCard() {
             setActiveModal("RESET_AGENT");
             setConfirmationInput("");
           }}
-          className="flex flex-col justify-between p-3.5 rounded-lg border border-status-danger-border bg-status-danger-bg hover:bg-status-danger/20 text-left transition-colors group"
+          className="flex w-full flex-wrap items-center justify-between gap-2 px-1 py-3 hover:bg-surface-hover text-left transition-colors group"
         >
           <div>
             <h4 className="text-xs font-semibold text-text-primary">
               Reset playit Agent
             </h4>
-            <p className="text-[11px] text-text-secondary mt-1">
+            <p className="text-xs text-text-secondary mt-1">
               Clear host credentials and unclaim agent. Required when re-claiming account.
             </p>
           </div>
-          <span className="text-[11px] font-medium text-status-danger mt-3 group-hover:underline">
+          <span className="text-sm font-medium text-status-danger group-hover:underline">
             Reset Agent →
           </span>
         </button>
@@ -182,17 +182,17 @@ export function GlobalExposureActionsCard() {
             setActiveModal("REMOVE_CREDENTIALS");
             setConfirmationInput("");
           }}
-          className="flex flex-col justify-between p-3.5 rounded-lg border border-status-danger-border bg-status-danger-bg hover:bg-status-danger/20 text-left transition-colors group"
+          className="flex w-full flex-wrap items-center justify-between gap-2 px-1 py-3 hover:bg-surface-hover text-left transition-colors group"
         >
           <div>
             <h4 className="text-xs font-semibold text-text-primary">
               Remove Credentials
             </h4>
-            <p className="text-[11px] text-text-secondary mt-1">
+            <p className="text-xs text-text-secondary mt-1">
               Permanently delete all stored encrypted tokens and stop all tunnels.
             </p>
           </div>
-          <span className="text-[11px] font-medium text-status-danger mt-3 group-hover:underline">
+          <span className="text-sm font-medium text-status-danger group-hover:underline">
             Remove Credentials →
           </span>
         </button>

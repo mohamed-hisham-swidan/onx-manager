@@ -22,7 +22,7 @@ const variantConfig: Record<
     defaultIcon: "alert",
   },
   warning: {
-    container: "bg-status-warning-bg border-status-warning-border text-text-primary",
+    container: "notice-warning",
     iconColor: "text-status-warning",
     defaultIcon: "alert",
   },
@@ -59,10 +59,10 @@ export const Banner: React.FC<BannerProps> = ({
   return (
     <div
       role={variant === "danger" ? "alert" : "status"}
-      className={`relative flex items-start gap-3 rounded-xl border p-4 text-sm transition-all shadow-2xs ${config.container} ${className}`}
+      className={`relative flex items-start gap-2 ${variant === "warning" ? "" : "rounded-xl border p-4 text-sm"} ${config.container} ${className}`}
     >
       <div className={`mt-0.5 shrink-0 ${config.iconColor}`}>
-        <Icon name={iconName} size={18} />
+        <Icon name={iconName} size={16} />
       </div>
 
       <div className="flex-1 min-w-0">

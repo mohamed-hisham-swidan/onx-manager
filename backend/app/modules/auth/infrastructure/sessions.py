@@ -15,8 +15,9 @@ from enum import StrEnum
 from sqlalchemy import case, exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import AuthenticationError
 from app.core.security import hash_api_key
-from app.modules.auth.infrastructure.jwt import create_refresh_token
+from app.modules.auth.infrastructure.jwt import create_refresh_token, verify_access_token
 from app.modules.auth.infrastructure.models import (
     AuthSessionModel,
     RefreshTokenModel,
@@ -391,6 +392,54 @@ async def list_sessions(
     )
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+async def resolve_session_from_cookies(
+    db: AsyncSession,
+    *,
+    access_token: str = "",
+    refresh_token: str = "",
+) -> tuple[str, str] | None:
+    """Resolve ``(session_id, user_id)`` from presented browser auth cookies.
+
+    Checks the refresh cookie first (including consumed/rotated tokens), then
+    falls back to a cryptographically verified RS256 access cookie (allowing
+    expired ``exp``) matched against ``auth_sessions``. Never trusts unverified
+    caller input.
+    """
+    if refresh_token:
+        token_hash = hash_api_key(refresh_token)
+        stmt = select(
+            RefreshTokenModel.session_id,
+            RefreshTokenModel.user_id,
+        ).where(
+            RefreshTokenModel.token_hash == token_hash,
+            RefreshTokenModel.session_id.is_not(None),
+        )
+        row = (await db.execute(stmt)).one_or_none()
+        if row is not None and row.session_id and row.user_id:
+            return str(row.session_id), str(row.user_id)
+
+    if access_token:
+        try:
+            claims = verify_access_token(access_token, allow_expired=True)
+            cand_sid = str(claims.get("sid") or "").strip()
+            cand_sub = str(claims.get("sub") or "").strip()
+            if cand_sid and cand_sub:
+                sess_row = (
+                    await db.execute(
+                        select(AuthSessionModel.id, AuthSessionModel.user_id).where(
+                            AuthSessionModel.id == cand_sid,
+                            AuthSessionModel.user_id == cand_sub,
+                        )
+                    )
+                ).one_or_none()
+                if sess_row is not None:
+                    return str(sess_row.id), str(sess_row.user_id)
+        except AuthenticationError:
+            pass
+
+    return None
 
 
 async def revoke_sessions(

@@ -258,7 +258,7 @@ describe("User account sub-pages", () => {
     expect(screen.getAllByRole("radio")[0]).toHaveAttribute("aria-checked", "true");
 
     fireEvent.click(screen.getByRole("radio", { name: /Server Admin/i }));
-    fireEvent.click(screen.getByLabelText(/Grant access to all servers \(current & future\)/i));
+    fireEvent.click(screen.getByLabelText(/Include current and future servers/i));
     fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
 
     await waitFor(() => expect(mockUpdateUserAccess).toHaveBeenCalledTimes(1));
