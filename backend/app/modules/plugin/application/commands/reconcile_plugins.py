@@ -21,6 +21,7 @@ from app.modules.plugin.application.services.modrinth_enrichment import (
     AddonEnrichmentInput,
     batch_enrich_modrinth_metadata,
     compute_file_hashes_sha512_sha1,
+    lookup_cached_modrinth_metadata,
 )
 from app.modules.plugin.domain.aggregate import Plugin, PluginStatus
 from app.modules.plugin.infrastructure.addon_fs import get_addon_dir_name
@@ -61,6 +62,7 @@ def _parse_version(raw: str) -> tuple[PluginVersion, str | None]:
 class ReconcilePluginsCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     server_id: str
+    defer_remote_enrichment: bool = False
 
 
 class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
@@ -123,12 +125,17 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
         disk_addons, saves, enrichment_inputs = await asyncio.to_thread(
             self._prepare_updates, server_id, target, tracked
         )
+        enrichment_pending = False
         if enrichment_inputs:
-            enriched = await batch_enrich_modrinth_metadata(
-                enrichment_inputs,
-                modrinth_client=self._modrinth_client,
-                use_cache=(self._modrinth_client is None),
-            )
+            if command.defer_remote_enrichment and self._modrinth_client is None:
+                enriched, uncached_inputs = lookup_cached_modrinth_metadata(enrichment_inputs)
+                enrichment_pending = bool(uncached_inputs)
+            else:
+                enriched = await batch_enrich_modrinth_metadata(
+                    enrichment_inputs,
+                    modrinth_client=self._modrinth_client,
+                    use_cache=(self._modrinth_client is None),
+                )
             for name, meta in enriched.items():
                 plugin = saves.get(name) or tracked[name]
                 if plugin.apply_catalog_metadata(
@@ -192,10 +199,14 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
                 removed,
             )
 
-        return CommandResult(
-            success=True,
-            data={"server_id": str(server_id), "added": added, "removed": removed},
-        )
+        result_data: dict[str, Any] = {
+            "server_id": str(server_id),
+            "added": added,
+            "removed": removed,
+        }
+        if command.defer_remote_enrichment and enrichment_pending:
+            result_data["enrichment_pending"] = True
+        return CommandResult(success=True, data=result_data)
 
     def _scan_disk(self, server_dir: str, server_type: str) -> dict[str, _DiskAddon]:
         primary_dir = get_addon_dir_name(server_type)
@@ -254,7 +265,11 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
             meta = None
             if plugin is None or plugin.display_version == "unknown" or not plugin.loader:
                 try:
-                    meta = parse_jar_metadata(addon.full_path, preferred_server_type=server_type)
+                    meta = parse_jar_metadata(
+                        addon.full_path,
+                        preferred_server_type=server_type,
+                        include_java_version=False,
+                    )
                 except Exception as exc:
                     logger.debug("Failed parsing metadata for %s: %s", addon.full_path, exc)
 

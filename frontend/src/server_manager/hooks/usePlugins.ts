@@ -1,7 +1,11 @@
+import { useEffect, useRef } from "react";
 import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import type { InstallModrinthPluginRequest, MarketplaceFacets } from "@/types";
+
+const PLUGINS_LIST_STALE_TIME_MS = 30_000;
+const ENRICHMENT_REFRESH_DELAY_MS = 1_500;
 
 function useApi() {
   return createAuthenticatedApi();
@@ -9,13 +13,41 @@ function useApi() {
 
 export function usePluginsList(serverId: string, branch?: string) {
   const api = useApi();
-  return useQuery({
+  const qc = useQueryClient();
+  const refreshedKeyRef = useRef<string | null>(null);
+  const query = useQuery({
     queryKey: queryKeys.plugins.list(serverId, branch),
     queryFn: () => api.listPlugins(serverId, branch),
-    // The response carries removal-only dirty state in a non-enumerable header flag.
+    // The response carries removal-only dirty & enrichment flags in non-enumerable properties.
     structuralSharing: false,
+    staleTime: PLUGINS_LIST_STALE_TIME_MS,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey?.[2] === serverId ? prev : undefined,
     enabled: !!serverId,
   });
+
+  const enrichmentPending = Boolean(
+    (query.data as { __enrichmentPending?: boolean } | undefined)?.__enrichmentPending,
+  );
+  const scopeKey = `${serverId}:${branch ?? "main"}`;
+
+  useEffect(() => {
+    if (!serverId || !enrichmentPending) {
+      return;
+    }
+    if (refreshedKeyRef.current === scopeKey) {
+      return;
+    }
+    refreshedKeyRef.current = scopeKey;
+    const timer = window.setTimeout(() => {
+      void qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    }, ENRICHMENT_REFRESH_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [serverId, branch, scopeKey, enrichmentPending, qc]);
+
+  return query;
 }
 
 export const MARKETPLACE_PAGE_SIZE = 20;

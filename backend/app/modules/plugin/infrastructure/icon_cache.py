@@ -10,6 +10,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -26,6 +27,7 @@ from app.modules.plugin.infrastructure.jar_metadata_parser import (
 logger = logging.getLogger(__name__)
 
 _MAX_MEMORY_ENTRIES = 2048
+_NEGATIVE_CACHE_TTL_SECONDS = 300.0
 _DEFAULT_MAX_BYTES = 131_072
 _DEFAULT_TIMEOUT_SECONDS = 3.0
 _ALLOWED_ICON_HOSTS = frozenset(
@@ -37,14 +39,50 @@ _ALLOWED_ICON_HOSTS = frozenset(
 )
 
 _ICON_MEMORY_CACHE: OrderedDict[str, str] = OrderedDict()
+_ICON_NEGATIVE_CACHE: OrderedDict[str, float] = OrderedDict()
 _ICON_MEMORY_LOCK = threading.Lock()
 
 
 def clear_icon_cache(*, clear_memory: bool = True) -> None:
-    """Clear the in-memory icon LRU cache (primarily for tests)."""
+    """Clear the in-memory icon LRU and negative TTL caches (primarily for tests)."""
     if clear_memory:
         with _ICON_MEMORY_LOCK:
             _ICON_MEMORY_CACHE.clear()
+            _ICON_NEGATIVE_CACHE.clear()
+
+
+def is_icon_negatively_cached(key: str) -> bool:
+    """Return True if *key* recently failed remote fetch and is within its negative TTL."""
+    norm = (key or "").strip()
+    if not norm:
+        return False
+    now = time.monotonic()
+    with _ICON_MEMORY_LOCK:
+        expires_at = _ICON_NEGATIVE_CACHE.get(norm)
+        if expires_at is None:
+            return False
+        if expires_at <= now:
+            _ICON_NEGATIVE_CACHE.pop(norm, None)
+            return False
+        _ICON_NEGATIVE_CACHE.move_to_end(norm)
+        return True
+
+
+def _mark_icon_negative(
+    keys: Sequence[str],
+    *,
+    ttl_seconds: float = _NEGATIVE_CACHE_TTL_SECONDS,
+) -> None:
+    expires_at = time.monotonic() + ttl_seconds
+    with _ICON_MEMORY_LOCK:
+        for raw_key in keys:
+            norm = (raw_key or "").strip()
+            if not norm:
+                continue
+            _ICON_NEGATIVE_CACHE[norm] = expires_at
+            _ICON_NEGATIVE_CACHE.move_to_end(norm)
+            while len(_ICON_NEGATIVE_CACHE) > _MAX_MEMORY_ENTRIES:
+                _ICON_NEGATIVE_CACHE.popitem(last=False)
 
 
 def _resolve_icon_cache_dir(cache_dir: Path | None = None) -> Path | None:
@@ -226,7 +264,11 @@ async def fetch_and_cache_remote_icon(
                     _persist_icon_bytes(missing_disk_keys, raw_bytes, cache_dir=cache_dir)
             return cached
 
+    if is_icon_negatively_cached(f"url:{norm_url}") or is_icon_negatively_cached(norm_url):
+        return None
+
     if not _is_allowlisted_icon_url(norm_url):
+        _mark_icon_negative([f"url:{norm_url}", norm_url])
         return None
 
     try:
@@ -238,13 +280,16 @@ async def fetch_and_cache_remote_icon(
             max_redirects=3,
         ) as resp:
             if resp.status != 200:
+                _mark_icon_negative([f"url:{norm_url}", norm_url])
                 return None
             if not _is_allowlisted_icon_url(str(resp.url)):
+                _mark_icon_negative([f"url:{norm_url}", norm_url])
                 return None
             content_length = resp.headers.get("Content-Length")
             if content_length:
                 with contextlib.suppress(ValueError):
                     if int(content_length) > max_bytes:
+                        _mark_icon_negative([f"url:{norm_url}", norm_url])
                         return None
 
             chunks: list[bytes] = []
@@ -252,20 +297,26 @@ async def fetch_and_cache_remote_icon(
             async for chunk in resp.content.iter_chunked(16384):
                 total += len(chunk)
                 if total > max_bytes:
+                    _mark_icon_negative([f"url:{norm_url}", norm_url])
                     return None
                 chunks.append(chunk)
             raw = b"".join(chunks)
     except Exception as exc:
         logger.debug("Remote icon fetch skipped (%s: %s)", type(exc).__name__, exc)
+        _mark_icon_negative([f"url:{norm_url}", norm_url])
         return None
 
     data_url = encode_safe_raster_icon_data_url(raw, max_bytes=max_bytes)
     if data_url is None:
+        _mark_icon_negative([f"url:{norm_url}", norm_url])
         return None
 
     _persist_icon_bytes(keys, raw, cache_dir=cache_dir)
     for key in keys:
         _lru_put(key, data_url)
+    with _ICON_MEMORY_LOCK:
+        _ICON_NEGATIVE_CACHE.pop(f"url:{norm_url}", None)
+        _ICON_NEGATIVE_CACHE.pop(norm_url, None)
     return data_url
 
 

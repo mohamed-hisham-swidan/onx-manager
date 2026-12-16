@@ -417,6 +417,7 @@ def parse_jar_metadata(
     jar_source: str | Path | bytes | bytearray | BinaryIO,
     *,
     preferred_server_type: str | None = None,
+    include_java_version: bool = True,
 ) -> ModMetadata:
     """Extract full typed metadata from a Minecraft plugin/mod .jar archive.
 
@@ -427,6 +428,10 @@ def parse_jar_metadata(
     Bukkit, Folia, Velocity, BungeeCord, Waterfall), plugin descriptors are probed
     BEFORE Fabric/Quilt/Forge descriptors so universal multi-loader JARs report
     the matching plugin identity instead of the bundled Fabric entrypoint.
+
+    Set ``include_java_version=False`` on hot listing paths that do not inspect
+    bytecode Java compatibility to avoid decompressing up to 2,048 ``.class``
+    headers per JAR.
     """
     zip_target = _validate_and_prepare_zip_source(jar_source)
     prefer_plugins = (
@@ -439,7 +444,8 @@ def parse_jar_metadata(
         with zipfile.ZipFile(zip_target, "r") as zf:
             namelist = zf.namelist()
             name_map = {name.lower(): name for name in namelist}
-            detected_java = inspect_jar_required_java_version(zf)
+            if include_java_version:
+                detected_java = inspect_jar_required_java_version(zf)
 
             if prefer_plugins:
                 plugin_meta = _probe_plugin_descriptors(zf, name_map, preferred_server_type)

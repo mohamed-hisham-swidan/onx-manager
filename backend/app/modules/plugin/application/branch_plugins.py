@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import threading
@@ -92,17 +93,214 @@ from app.modules.versioning.infrastructure.git_runner import GitRunner
 
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SHA512_RE = re.compile(r"^[0-9a-f]{128}\Z")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_SERVER_TYPE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _JAR_META_CACHE_MAX = 2048
 _JAR_META_CACHE: OrderedDict[tuple[str, str], ModMetadata] = OrderedDict()
 _JAR_SECONDARY_HASH_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
 _JAR_META_CACHE_LOCK = threading.Lock()
+_BRANCH_LIST_CACHE_MAX = 128
+_BRANCH_LIST_CACHE: OrderedDict[
+    tuple[str, str, str],
+    tuple[tuple[Any, ...], list[dict[str, Any]], bool],
+] = OrderedDict()
+_BRANCH_LIST_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_branch_plugin_cache(
+    server_id: str | None = None,
+    branch_name: str | None = None,
+) -> None:
+    """Invalidate cached branch plugin listings (all, per-server, or per-branch)."""
+    with _BRANCH_LIST_CACHE_LOCK:
+        if server_id is None and branch_name is None:
+            _BRANCH_LIST_CACHE.clear()
+            return
+        to_remove = [
+            key
+            for key in _BRANCH_LIST_CACHE
+            if (server_id is None or key[1] == server_id)
+            and (branch_name is None or key[2] == branch_name)
+        ]
+        for key in to_remove:
+            _BRANCH_LIST_CACHE.pop(key, None)
 
 
 def clear_jar_metadata_cache() -> None:
-    """Clear the bounded SHA-256 JAR metadata and secondary hash LRU caches."""
+    """Clear the bounded SHA-256 JAR metadata, secondary hash, and branch list LRU caches."""
     with _JAR_META_CACHE_LOCK:
         _JAR_META_CACHE.clear()
         _JAR_SECONDARY_HASH_CACHE.clear()
+    invalidate_branch_plugin_cache()
+
+
+def _disk_jar_meta_path(
+    layout: HostStateLayout,
+    sha256: str,
+    preferred_server_type: str | None,
+) -> Path | None:
+    norm_sha = (sha256 or "").strip().lower()
+    if not _SHA256_RE.match(norm_sha):
+        return None
+    raw_type = (preferred_server_type or "default").strip().lower()
+    slug = _SERVER_TYPE_SLUG_RE.sub("_", raw_type).strip("_") or "default"
+    return layout.root / "jar-meta-cache" / norm_sha[:2] / f"{norm_sha}_{slug}.json"
+
+
+def _read_disk_jar_metadata(
+    layout: HostStateLayout | None,
+    sha256: str,
+    preferred_server_type: str | None,
+) -> ModMetadata | None:
+    if layout is None:
+        return None
+    path = _disk_jar_meta_path(layout, sha256, preferred_server_type)
+    if path is None:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        return ModMetadata(
+            mod_id=payload.get("mod_id"),
+            name=payload.get("name"),
+            version=payload.get("version"),
+            description=payload.get("description"),
+            authors=list(payload.get("authors") or []),
+            website=payload.get("website"),
+            dependencies=list(payload.get("dependencies") or []),
+            loader=payload.get("loader"),
+            warning=payload.get("warning"),
+            icon_data_url=payload.get("icon_data_url"),
+            required_java_version=payload.get("required_java_version"),
+        )
+    except Exception:
+        return None
+
+
+def _write_disk_jar_metadata(
+    layout: HostStateLayout | None,
+    sha256: str,
+    preferred_server_type: str | None,
+    meta: ModMetadata,
+) -> None:
+    if layout is None:
+        return
+    path = _disk_jar_meta_path(layout, sha256, preferred_server_type)
+    if path is None:
+        return
+    try:
+        cache_root = layout.root / "jar-meta-cache"
+        check_not_symlink_or_reparse(cache_root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        check_not_symlink_or_reparse(path.parent)
+        raw = json.dumps(
+            {
+                "mod_id": meta.mod_id,
+                "name": meta.name,
+                "version": meta.version,
+                "description": meta.description,
+                "authors": list(meta.authors),
+                "website": meta.website,
+                "dependencies": list(meta.dependencies),
+                "loader": meta.loader,
+                "warning": meta.warning,
+                "icon_data_url": meta.icon_data_url,
+                "required_java_version": meta.required_java_version,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        atomic_write_private(path, raw)
+    except Exception:
+        pass
+
+
+def _read_branch_head_sha_fast(
+    layout: HostStateLayout,
+    server_id: str,
+    branch_name: str,
+) -> str | None:
+    """Resolve branch HEAD commit SHA directly from git ref files without spawning git."""
+    if not branch_name or ".." in branch_name or branch_name.startswith("/"):
+        return None
+    repo_git = layout.repo_dir(server_id) / "repo.git"
+    if not repo_git.is_dir():
+        return None
+    ref_rel = f"refs/heads/{branch_name}"
+    ref_file = repo_git / ref_rel
+    try:
+        if ref_file.is_file() and not ref_file.is_symlink():
+            sha = ref_file.read_text(encoding="utf-8").strip()
+            if sha:
+                return sha
+    except OSError:
+        pass
+    packed = repo_git / "packed-refs"
+    try:
+        if packed.is_file() and not packed.is_symlink():
+            suffix = f" {ref_rel}"
+            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.endswith(suffix) and not line.startswith("#") and not line.startswith("^"):
+                    parts = line.split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref_rel:
+                        return parts[0].strip()
+    except OSError:
+        pass
+    return None
+
+
+def _compute_branch_list_signature(
+    layout: HostStateLayout,
+    server_id: str,
+    branch_name: str,
+    worktree: Path,
+    addon_dir_name: str,
+) -> tuple[Any, ...] | None:
+    if not worktree.is_dir() or worktree.is_symlink():
+        return None
+    head_sha = _read_branch_head_sha_fast(layout, server_id, branch_name)
+    if head_sha is None:
+        return None
+    lock_path = worktree / LOCKFILE_RELPATH
+    try:
+        lst = lock_path.stat()
+        lock_sig: tuple[int, int] | None = (lst.st_mtime_ns, lst.st_size)
+    except OSError:
+        lock_sig = None
+
+    addon_dir = worktree / addon_dir_name
+    jar_entries: list[tuple[str, int, int]] = []
+    if addon_dir.is_dir() and not addon_dir.is_symlink():
+        try:
+            with os.scandir(addon_dir) as it:
+                for entry in it:
+                    low = entry.name.lower()
+                    if not (low.endswith(".jar") or low.endswith(".jar.disabled")):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        jar_entries.append((entry.name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+    jar_entries.sort()
+    return (str(worktree), head_sha, lock_sig, addon_dir_name, tuple(jar_entries))
+
+
+def _clone_cached_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cloned: list[dict[str, Any]] = []
+    for item in items:
+        copy = dict(item)
+        deps = copy.get("dependencies")
+        if isinstance(deps, list):
+            copy["dependencies"] = list(deps)
+        cloned.append(copy)
+    return cloned
 
 
 def _get_cached_jar_metadata(key: tuple[str, str]) -> ModMetadata | None:
@@ -421,38 +619,39 @@ def _parse_jar_from_cas_or_worktree(
     sha256: str,
     *,
     preferred_server_type: str | None = None,
+    layout: HostStateLayout | None = None,
 ) -> ModMetadata | None:
     cache_key = (sha256, preferred_server_type or "")
     cached = _get_cached_jar_metadata(cache_key)
     if cached is not None:
         return cached
 
+    disk_cached = _read_disk_jar_metadata(layout, sha256, preferred_server_type)
+    if disk_cached is not None:
+        _set_cached_jar_metadata(cache_key, disk_cached)
+        return disk_cached
+
     meta: ModMetadata | None = None
     if cas.has(sha256):
-        with contextlib.suppress(Exception), cas.open_blob(sha256) as fh:
+        with contextlib.suppress(Exception), cas.open_blob(sha256, verify=False) as fh:
             meta = parse_jar_metadata(
-                fh.read(),
+                fh,
                 preferred_server_type=preferred_server_type,
+                include_java_version=False,
             )
     if meta is None:
         with contextlib.suppress(Exception):
             fd = open_safe_path_fd(str(worktree), relpath, flags=os.O_RDONLY)
-            try:
-                chunks: list[bytes] = []
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
+            with os.fdopen(fd, "rb") as fh:
                 meta = parse_jar_metadata(
-                    b"".join(chunks),
+                    fh,
                     preferred_server_type=preferred_server_type,
+                    include_java_version=False,
                 )
-            finally:
-                os.close(fd)
 
     if meta is not None:
         _set_cached_jar_metadata(cache_key, meta)
+        _write_disk_jar_metadata(layout, sha256, preferred_server_type, meta)
     return meta
 
 
@@ -501,8 +700,25 @@ def list_branch_plugins(
     layout: HostStateLayout | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """List plugins/mods from the branch worktree's ``onx-jars.lock.json`` + CAS."""
+    eff_layout = layout or resolve_host_state_layout()
+    cache_key = (str(eff_layout.root), str(server.id), branch_name)
+    with _BRANCH_LIST_CACHE_LOCK:
+        cached_entry = _BRANCH_LIST_CACHE.get(cache_key)
+        if cached_entry is not None:
+            _BRANCH_LIST_CACHE.move_to_end(cache_key)
+
+    if cached_entry is not None:
+        cached_sig, cached_items, cached_has_uncommitted = cached_entry
+        cached_worktree = Path(cached_sig[0])
+        cached_addon_dir = str(cached_sig[3])
+        current_sig = _compute_branch_list_signature(
+            eff_layout, str(server.id), branch_name, cached_worktree, cached_addon_dir
+        )
+        if current_sig is not None and current_sig == cached_sig:
+            return _clone_cached_items(cached_items), cached_has_uncommitted
+
     eff_layout, _server_root, worktree, lockfile = _resolve_worktree_and_lockfile(
-        server, branch_name, layout=layout, require_writable=False
+        server, branch_name, layout=eff_layout, require_writable=False
     )
     branch_loader = _effective_branch_loader(lockfile, server)
     addon_dir_name = get_addon_dir_name(branch_loader)
@@ -541,6 +757,7 @@ def list_branch_plugins(
             entry.path,
             entry.sha256,
             preferred_server_type=branch_loader,
+            layout=eff_layout,
         )
         display_name = (meta.name if meta and meta.name else None) or (
             meta.mod_id if meta and meta.mod_id else None
@@ -609,6 +826,7 @@ def list_branch_plugins(
                 meta = parse_jar_metadata(
                     raw_bytes,
                     preferred_server_type=branch_loader,
+                    include_java_version=False,
                 )
             if meta is not None:
                 _set_cached_jar_metadata(cache_key, meta)
@@ -653,6 +871,20 @@ def list_branch_plugins(
             }
         )
 
+    sig = _compute_branch_list_signature(
+        eff_layout, str(server.id), branch_name, worktree, addon_dir_name
+    )
+    if sig is not None:
+        with _BRANCH_LIST_CACHE_LOCK:
+            _BRANCH_LIST_CACHE[cache_key] = (
+                sig,
+                _clone_cached_items(results),
+                has_uncommitted,
+            )
+            _BRANCH_LIST_CACHE.move_to_end(cache_key)
+            while len(_BRANCH_LIST_CACHE) > _BRANCH_LIST_CACHE_MAX:
+                _BRANCH_LIST_CACHE.popitem(last=False)
+
     return results, has_uncommitted
 
 
@@ -678,7 +910,12 @@ def _branch_mutation(operation):
                     )
                     if row and (row.status == "archived" or row.is_protected):
                         raise BranchProtectedError(f"Branch '{branch_name}' is read-only")
-            return await operation(server=server, branch_name=branch_name, layout=layout, **kwargs)
+            try:
+                return await operation(
+                    server=server, branch_name=branch_name, layout=layout, **kwargs
+                )
+            finally:
+                invalidate_branch_plugin_cache(str(server.id), branch_name)
 
     return run
 

@@ -280,8 +280,14 @@ class ArtifactCas:
         finally:
             os.close(fd)
 
-    def open_blob(self, digest: str) -> BinaryIO:
-        """Open and verify the integrity of a stored blob, returning a readable handle."""
+    def open_blob(self, digest: str, *, verify: bool = True) -> BinaryIO:
+        """Open a stored blob, returning a readable handle.
+
+        When ``verify=True`` (the default), streams and verifies the full SHA-256
+        digest before seeking back to offset 0. Callers that only read display
+        metadata (e.g., ZIP central directory headers) may pass ``verify=False``
+        while still enforcing full containment and symlink checks.
+        """
         _validate_digest(digest)
         self._check_platform()
         _check_ancestors_no_symlinks(self._root)
@@ -316,23 +322,24 @@ class ArtifactCas:
             if not stat.S_ISREG(st.st_mode):
                 raise CasCorruptionError("Blob is not a regular file", digest=digest[:128])
 
-            h = hashlib.sha256()
-            while True:
+            if verify:
+                h = hashlib.sha256()
+                while True:
+                    try:
+                        chunk = os.read(fd, _CHUNK_SIZE)
+                    except OSError as exc:
+                        raise CasError(f"Failed reading blob (errno={exc.errno})") from exc
+                    if not chunk:
+                        break
+                    h.update(chunk)
+
+                if h.hexdigest() != digest:
+                    raise CasCorruptionError("CAS blob hash mismatch", digest=digest[:128])
+
                 try:
-                    chunk = os.read(fd, _CHUNK_SIZE)
+                    os.lseek(fd, 0, os.SEEK_SET)
                 except OSError as exc:
-                    raise CasError(f"Failed reading blob (errno={exc.errno})") from exc
-                if not chunk:
-                    break
-                h.update(chunk)
-
-            if h.hexdigest() != digest:
-                raise CasCorruptionError("CAS blob hash mismatch", digest=digest[:128])
-
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-            except OSError as exc:
-                raise CasError(f"Failed seeking blob (errno={exc.errno})") from exc
+                    raise CasError(f"Failed seeking blob (errno={exc.errno})") from exc
             return os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
