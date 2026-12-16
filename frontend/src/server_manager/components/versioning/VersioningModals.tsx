@@ -10,6 +10,8 @@ import {
 } from "@/server_manager/utils/versioningFormat";
 import type {
   DiffResponse,
+  EnvironmentSummary,
+  MergeCommitsResponse,
   ServerBranch,
   ServerCommit,
 } from "@/server_manager/types";
@@ -441,8 +443,8 @@ export function DeployLiveModal({
 
   const confirmLabel = conflictMode
     ? serverRunning
-      ? "Apply & Restart"
-      : runHealthGate ? "Apply & Start" : "Apply Resolution"
+      ? "Apply changes and restart server"
+      : runHealthGate ? "Apply changes and start server" : "Apply changes"
     : isRestore
       ? "Restore"
       : "Sync";
@@ -581,6 +583,57 @@ export function DeployLiveModal({
   );
 }
 
+type SetupChoice = "source" | "target";
+type SetupComparison = {
+  source: EnvironmentSummary;
+  target: EnvironmentSummary;
+  online_mode_warning?: boolean;
+};
+type SyncState = NonNullable<MergeCommitsResponse["live_sync"]> | null;
+
+function SetupPicker({ setup, choice, onChoose, disabled }: {
+  setup: SetupComparison;
+  choice: SetupChoice | null;
+  onChoose: (side: SetupChoice) => void;
+  disabled: boolean;
+}) {
+  return (
+    <fieldset disabled={disabled} className="min-w-0 space-y-3 text-sm text-text-primary">
+      <legend className="font-semibold">Which server setup should {setup.target.branch} use?</legend>
+      <p className="text-text-secondary">These branches use different Minecraft versions or loaders. Choose one complete setup.</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {(["source", "target"] as const).map((side) => {
+          const summary = setup[side];
+          const source = side === "source";
+          const label = (source ? "Use " : "Keep ") + summary.branch;
+          return (
+            <label key={side} className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 break-words focus-within:ring-2 focus-within:ring-accent-primary ${choice === side ? "border-accent-primary bg-surface-card" : "border-border-default bg-surface-page"}`}>
+              <input type="radio" name="server-setup" aria-label={label} checked={choice === side}
+                onChange={() => onChoose(side)} className="mt-1 shrink-0 accent-accent-primary" />
+              <span className="min-w-0 space-y-1 block">
+                <strong className="block">{label}</strong>
+                <span className="block font-medium">{formatServerTypeLabel(summary.loader)} {summary.minecraft_version} · build {summary.loader_version}</span>
+                <span className="block">{summary.plugins_count} plugins/mods</span>
+                {!!summary.added_plugins_sample?.length && (
+                  <span className="block text-xs text-text-secondary">Includes {summary.added_plugins_sample.join(", ")}</span>
+                )}
+                <span className="block text-xs text-text-secondary">
+                  {source ? `Use all settings, plugins/mods, and configs from ${summary.branch}.`
+                    : `Keep ${summary.branch}'s current Minecraft version, plugins/mods, and settings.`}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <p className="text-xs text-text-secondary">Your worlds and player data will be kept. A backup will be created before applying changes.</p>
+      {choice === "source" && setup.online_mode_warning && (
+        <p role="alert" className="notice-warning">Review: {setup.source.branch} turns off Minecraft account verification (online-mode=false).</p>
+      )}
+    </fieldset>
+  );
+}
+
 interface MergeConflictItem {
   path?: string;
   key_path?: string;
@@ -650,7 +703,9 @@ export function MergeBranchModal({
   const [pending, setPending] = useState(false);
   const [mergeCompleted, setMergeCompleted] = useState(false);
   const [deleteAfterMerge, setDeleteAfterMerge] = useState(true);
-  const [liveSync, setLiveSync] = useState<"applied" | "pending" | null>(null);
+  const [liveSync, setLiveSync] = useState<SyncState>(null);
+  const [setup, setSetup] = useState<SetupComparison | null>(null);
+  const [choice, setChoice] = useState<SetupChoice | null>(null);
   const [liveSyncReason, setLiveSyncReason] = useState<string | null>(null);
   const [branchDeleteNotice, setBranchDeleteNotice] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -667,7 +722,7 @@ export function MergeBranchModal({
   const [completedSnapshot, setCompletedSnapshot] = useState<{
     sourceBranch: string;
     targetBranch: string;
-    liveSync: "applied" | "pending" | null;
+    liveSync: SyncState;
     liveSyncReason: string | null;
     deleted: boolean;
   } | null>(null);
@@ -697,6 +752,8 @@ export function MergeBranchModal({
       setMergeCompleted(false);
       setDeleteAfterMerge(true);
       setLiveSync(null);
+      setSetup(null);
+      setChoice(null);
       setLiveSyncReason(null);
       setBranchDeleteNotice(null);
       setWarnings([]);
@@ -752,12 +809,18 @@ export function MergeBranchModal({
       .then((res) => {
         if (alive) {
           setRawPreviewDiff(res);
+          setChoice(null);
+          setSetup(res?.requires_environment_choice && res.source_summary && res.target_summary
+            ? { source: res.source_summary, target: res.target_summary, online_mode_warning: res.online_mode_disabled_warning }
+            : null);
           setPreviewError(null);
         }
       })
       .catch(() => {
         if (alive) {
           setRawPreviewDiff(null);
+          setSetup(null);
+          setChoice(null);
           setPreviewError("Could not load the change preview.");
         }
       })
@@ -888,7 +951,7 @@ export function MergeBranchModal({
         commitsAhead > 0),
   );
 
-  const isUpToDate = Boolean(previewDiff && !previewLoading && !hasAnyChanges);
+  const isUpToDate = Boolean(!setup && previewDiff && !previewLoading && !hasAnyChanges);
 
   // The source can already be merged into main's history while the live
   // main server still runs an older version (for example when the
@@ -913,6 +976,7 @@ export function MergeBranchModal({
   );
 
   const canSubmit =
+    (!setup || choice !== null) &&
     !pending &&
     !isUpToDate &&
     !previewLoading &&
@@ -942,7 +1006,7 @@ export function MergeBranchModal({
   };
 
   const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
-    if (pending) return;
+    if (pending || (setup && !choice)) return;
     if (onDirty === "reject") {
       if (!canSubmit) return;
     } else if (
@@ -970,6 +1034,11 @@ export function MergeBranchModal({
       const res = await api.mergeServerCommits(serverId, {
         target_branch_name: targetBranch,
         source_branch_name: sourceBranch,
+        ...(setup && choice ? {
+          environment_choice: choice,
+          expected_target_sha: setup.target.sha,
+          expected_source_sha: setup.source.sha,
+        } : {}),
         message: message.trim() || `Merge branch '${sourceBranch}' into ${targetBranch}`,
         force: forceBypass,
         force_reason: forceBypass ? forceReason.trim() || null : null,
@@ -986,7 +1055,7 @@ export function MergeBranchModal({
         ? res.warnings.map((w) => String(w))
         : [];
       const nextLiveSync =
-        res?.live_sync === "applied" || res?.live_sync === "pending"
+        res?.live_sync === "applied" || res?.live_sync === "pending" || res?.live_sync === "syncing"
           ? res.live_sync
           : null;
       setLiveSync(nextLiveSync);
@@ -998,14 +1067,20 @@ export function MergeBranchModal({
       setWarnings(nextWarnings);
 
       let deleteFailed = false;
+      let deleted = false;
+      const waiting = targetBranch === "main" && nextLiveSync !== "applied";
+      if (waiting && deleteAfterMerge && sourceBranch !== "main") {
+        setBranchDeleteNotice(`${sourceBranch} was kept until changes finish applying safely.`);
+      }
       if (
-        deleteAfterMerge &&
+        deleteAfterMerge && !waiting &&
         sourceBranch &&
         sourceBranch !== "main" &&
         typeof api.deleteServerBranch === "function"
       ) {
         try {
           await api.deleteServerBranch(serverId, sourceBranch);
+          deleted = true;
           onSourceBranchDeleted?.(sourceBranch);
         } catch {
           deleteFailed = true;
@@ -1022,9 +1097,7 @@ export function MergeBranchModal({
           typeof res?.live_sync_reason === "string" && res.live_sync_reason.trim()
             ? res.live_sync_reason
             : null,
-        deleted: Boolean(
-          deleteAfterMerge && sourceBranch && sourceBranch !== "main" && !deleteFailed,
-        ),
+        deleted,
       });
       onMerged?.();
 
@@ -1036,6 +1109,18 @@ export function MergeBranchModal({
     } catch (e: unknown) {
       const errObj = e as { code?: string; detail?: unknown; message?: string } | null;
       const detail = errObj?.detail ?? null;
+      if (errObj?.code === "BRANCH_MOVED") {
+        setChoice(null);
+        setPreviewNonce((n) => n + 1);
+        setError("A branch changed. Review the latest setup and choose again.");
+        return;
+      }
+      if (errObj?.code === "ENVIRONMENT_CHOICE_REQUIRED" && detail && typeof detail === "object"
+        && "source" in detail && "target" in detail) {
+        setSetup(detail as SetupComparison);
+        setChoice(null);
+        return;
+      }
       let handledDirty = false;
       if (detail && typeof detail === "object" && !Array.isArray(detail)) {
         const detailRec = detail as {
@@ -1087,7 +1172,10 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            {completedTargetBranch === "main" && completedLiveSync !== "applied" && serverRunning ? (
+            {completedTargetBranch === "main" &&
+            completedLiveSync !== "applied" &&
+            completedLiveSync !== "syncing" &&
+            serverRunning ? (
               <>
                 <button
                   type="button"
@@ -1137,7 +1225,8 @@ export function MergeBranchModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
               <Icon name="version-branch" size={13} />
-              {pending ? "Merging..." : "Merge Branch"}
+              {pending ? "Merging..." : !setup ? "Merge Branch" : choice === "target"
+                ? `Keep ${targetBranch} setup` : `Apply ${sourceBranch} to ${targetBranch}`}
             </button>
           </div>
         )
@@ -1153,6 +1242,9 @@ export function MergeBranchModal({
                 <code className="font-mono">{completedTargetBranch}</code>
               </span>
             </div>
+            {completedLiveSync === "syncing" && (
+              <p role="status">Applying changes to your server. Check progress in the Operation Inbox.</p>
+            )}
             {completedTargetBranch === "main" && completedLiveSync === "applied" && (
               <p className="text-text-secondary">
                 These changes are now live on your server. The next time you press Start, the
@@ -1220,6 +1312,8 @@ export function MergeBranchModal({
                 onChange={(e) => {
                   setSourceSelectionTouched(true);
                   setSourceBranch(e.target.value);
+                  setSetup(null);
+                  setChoice(null);
                   setDirtyState(null);
                   setConfirmDiscardOpen(false);
                   if (e.target.value === "main") {
@@ -1250,6 +1344,8 @@ export function MergeBranchModal({
                 value={targetBranch}
                 onChange={(e) => {
                   setTargetBranch(e.target.value);
+                  setSetup(null);
+                  setChoice(null);
                 }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
@@ -1290,8 +1386,10 @@ export function MergeBranchModal({
             </div>
           )}
 
-          {/* Pre-merge Diff Preview */}
-          {sourceBranch && targetBranch && sourceBranch !== targetBranch && (
+          {setup && !previewLoading && !previewError && (
+            <SetupPicker setup={setup} choice={choice} onChoose={setChoice} disabled={pending} />
+          )}
+          {(!setup || previewLoading || previewError) && sourceBranch && targetBranch && sourceBranch !== targetBranch && (
             <div className="min-h-[72px] rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
               <div className="font-semibold text-text-secondary flex items-center justify-between">
                 <span>
@@ -1491,7 +1589,7 @@ export function MergeBranchModal({
               htmlFor="merge-message-input"
               className="block text-xs font-medium text-text-secondary mb-1"
             >
-              Merge Commit Message (optional)
+              Optional description
             </label>
             <input
               id="merge-message-input"
@@ -1548,18 +1646,18 @@ export function MergeBranchModal({
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
                       <div className="rounded bg-surface-page p-1.5 text-text-muted">
-                        <span className="block text-[10px] uppercase">Base</span>
+                        <span className="block text-[10px] uppercase">Previous shared version</span>
                         {c.base ?? "—"}
                       </div>
                       <div className="rounded bg-surface-page p-1.5 text-text-primary">
                         <span className="block text-[10px] uppercase text-text-muted">
-                          Target ({targetBranch})
+                          Current {targetBranch}
                         </span>
                         {c.ours ?? "—"}
                       </div>
                       <div className="rounded bg-surface-page p-1.5 text-accent-primary">
                         <span className="block text-[10px] uppercase text-text-muted">
-                          Incoming ({sourceBranch})
+                          From {sourceBranch}
                         </span>
                         {c.theirs ?? "—"}
                       </div>
@@ -1639,8 +1737,8 @@ export function MergeBranchModal({
               {dirtyState.branch === "main" ? (
                 <div className="space-y-2 pt-1">
                   <p className="text-text-secondary">
-                    Production branch <code className="font-mono">main</code> has uncommitted
-                    changes in its worktree that must be resolved before merging. Automatic
+                    Production branch <code className="font-mono">main</code> has unsaved
+                    changes that must be resolved before merging. Automatic
                     discard is disabled for <code className="font-mono">main</code>.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">

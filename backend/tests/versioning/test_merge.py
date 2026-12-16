@@ -8,6 +8,7 @@ import os
 import subprocess
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.domain.entities import BranchProtectionPolicy, ServerBranch
 from app.modules.versioning.domain.lockfile import (
     EnvServer,
+    LecRef,
     LoaderRef,
     LockfileFile,
     LockfileV21,
@@ -435,6 +437,106 @@ def _commit_branch_upgrade(
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["source", "target"])
+async def test_atomic_environment_selection(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]], choice: str,
+) -> None:
+    client, root, _, headers = advanced_http_env
+    await _set_server_fields(SERVER_ID, status="RUNNING", minecraft_version="1.21.1")
+    main = root / ".onx" / "worktrees" / "main"
+    lock = "onx-jars.lock.json"
+
+    def setup(mc: str, build: str, digest: str, count: int) -> bytes:
+        snapshot = _purpur_lockfile(
+            mc=mc, loader_version=build, core_sha=digest * 64, plugin_sha="c" * 64,
+        )
+        core, plugin = snapshot.files
+        names = ["Chunky", "Despawn", f"WorldEdit-{mc}", f"VeinMiner-{mc}",
+                 "TAB", "Geyser", "ViaVersion", "ViaBackwards", "SkinsRestorer"]
+        files = (core, *(replace(plugin, path=f"plugins/{name}.jar") for name in names[:count]))
+        return dump_lockfile(replace(snapshot, files=files, lec=LecRef(f"purpur/{mc}/{build}")))
+
+    _commit_file(main, "server.properties", "online-mode=true\n", "Account verification")
+    _commit_bytes(main, lock, setup("1.21.11", "2568", "a", 4), "Shared setup")
+    GitBranchService(ensure_host_state_layout()).create_branch(SERVER_ID, root, "test")
+    source = main.parent / "test"
+    _commit_file(main, "plugins/Old/config.yml", "legacy: true\n", "Old config")
+    old = setup("1.21.1", "2329", "b", 4)
+    target_sha = _commit_bytes(main, lock, old, "Change main version")
+    _commit_file(source, "server.properties", "online-mode=false\n", "Change verification")
+    new = setup("1.21.11", "2568", "a", 9) + b"\n"
+    source_sha = _commit_bytes(source, lock, new, "Add plugins")
+    url = f"/api/v1/servers/{SERVER_ID}/versioning/commits"
+    preview = await client.get(
+        url + "/diff", params={"from": "main", "to": "test"}, headers=headers
+    )
+    assert preview.status_code == 200, preview.text
+    diff = preview.json()
+    assert diff["requires_environment_choice"] is True
+    assert diff["online_mode_disabled_warning"] is True
+    for side, branch, sha, mc, build, count in (
+        ("target", "main", target_sha, "1.21.1", "2329", 4),
+        ("source", "test", source_sha, "1.21.11", "2568", 9),
+    ):
+        summary = diff[f"{side}_summary"]
+        assert summary == {
+            "branch": branch, "sha": sha, "minecraft_version": mc,
+            "loader": "purpur", "loader_version": build, "plugins_count": count,
+            "added_plugins_sample": summary["added_plugins_sample"],
+        }
+        assert summary["added_plugins_sample"]
+    body = {"target_branch_name": "main", "source_branch_name": "test", "message": "Apply setup"}
+    blocked = await client.post(url + "/merge", json=body, headers=headers)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["code"] == "ENVIRONMENT_CHOICE_REQUIRED"
+    details = blocked.json()["details"]
+    assert details["online_mode_warning"] is True
+    assert details["source"] == diff["source_summary"]
+    assert details["target"] == diff["target_summary"]
+    body.update(
+        environment_choice=choice,
+        expected_source_sha=source_sha,
+        expected_target_sha=target_sha,
+    )
+    for key in ("expected_source_sha", "expected_target_sha"):
+        stale = await client.post(url + "/merge", json={**body, key: "0" * 40}, headers=headers)
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["code"] == "BRANCH_MOVED"
+    assert _wt_git(main, "rev-parse", "HEAD").stdout.strip() == target_sha
+    assert (main / lock).read_bytes() == old
+    result = await client.post(url + "/merge", json=body, headers=headers)
+    assert result.status_code == 201, result.text
+    assert result.json()["parent_commit_ids"] == [target_sha, source_sha]
+    expected = new if choice == "source" else old
+    assert (main / lock).read_bytes() == expected
+    assert (main / "plugins/Old/config.yml").exists() == (choice == "target")
+    assert (main / "server.properties").read_text() == (
+        "online-mode=false\n" if choice == "source" else "online-mode=true\n"
+    )
+    assert (await _read_server_row(SERVER_ID)).minecraft_version == parse_lockfile(expected).mc
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("loader", [LoaderRef("purpur", "499"), LoaderRef("paper", "500")])
+def test_runtime_choice_before_fast_forward(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path], loader: LoaderRef,
+) -> None:
+    layout, root, repo, main, _, feature = git_env
+    lock = "onx-jars.lock.json"
+    changed = dump_lockfile(replace(_lockfile(), loader=loader))
+    _commit_bytes(feature, lock, changed, "Change loader")
+    with pytest.raises(ConflictError) as exc:
+        GitMergeService(layout).merge("srv-1", root, "main", [main, "feature"], "Apply")
+    assert exc.value.code == "ENVIRONMENT_CHOICE_REQUIRED"
+    assert _git(repo, "rev-parse", "main").stdout.strip() == main
+    for ours, theirs in ((_lockfile_bytes(), changed), (changed, _lockfile_bytes())):
+        outcome = merge_lockfile_bytes(lock, _lockfile_bytes(), ours, theirs)
+        assert outcome.content is None
+        assert outcome.conflicts[0].reason == "environment-choice-required"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
 async def test_branch_compare_reports_version_lockfile_plugins_and_settings(
     versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
 ) -> None:
@@ -579,13 +681,14 @@ async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
         json={
             "target_branch_name": "main",
             "source_branch_name": "test",
+            "environment_choice": "source",
             "message": "Merge upgraded test into main",
         },
         headers=header,
     )
     assert res.status_code in (200, 201), res.text
     body = res.json()
-    assert body["live_sync"] == "applied", body
+    assert body["live_sync"] == "syncing", body
 
     # DB identity synced from the merged main lockfile.
     async with database.session_factory() as session:
@@ -858,11 +961,14 @@ def test_lockfile_three_way_merge_conflict_and_corrupt_fallback() -> None:
     assert corrupt_outcome.conflicts[0].reason == "lockfile-parse-failed"
     assert corrupt_outcome.used_strategy == "lockfile"
 
+    shared = _lockfile(mc="1.20.5", version="500")
+    left = replace(shared.files[0], path="plugins/left.jar")
+    right = replace(shared.files[0], path="plugins/right.jar")
     clean = merge_lockfile_bytes(
         "onx-jars.lock.json",
         base,
-        _lockfile_bytes(mc="1.20.5"),
-        _lockfile_bytes(version="500"),
+        dump_lockfile(replace(shared, files=(*shared.files, left))),
+        dump_lockfile(replace(shared, files=(*shared.files, right))),
     )
     assert clean.conflicts == ()
     assert clean.warnings == ()
@@ -870,6 +976,7 @@ def test_lockfile_three_way_merge_conflict_and_corrupt_fallback() -> None:
     merged = parse_lockfile(clean.content)
     assert merged.mc == "1.20.5"
     assert merged.loader.version == "500"
+    assert set(merged.files) == {*shared.files, left, right}
 
     conflict = merge_lockfile_bytes(
         "onx-jars.lock.json",
@@ -878,8 +985,8 @@ def test_lockfile_three_way_merge_conflict_and_corrupt_fallback() -> None:
         _lockfile_bytes(mc="1.20.6"),
     )
     assert len(conflict.conflicts) == 1
-    assert conflict.conflicts[0].key_path == "mc"
-    assert conflict.conflicts[0].reason == "lockfile-conflict"
+    assert conflict.conflicts[0].key_path == ""
+    assert conflict.conflicts[0].reason == "environment-choice-required"
 
 
 def test_multi_document_yaml_merge_fallback_and_invalid_utf8() -> None:
@@ -1652,11 +1759,13 @@ def test_lockfile_serialization_failure_fails_closed(monkeypatch: pytest.MonkeyP
         raise ValueError("cannot serialize")
 
     monkeypatch.setattr(merge_engine_mod, "dump_lockfile", _boom)
+    shared = _lockfile()
+    extra = replace(shared.files[0], path="plugins/other.jar")
     outcome = merge_lockfile_bytes(
         "onx-jars.lock.json",
         _lockfile_bytes(),
-        _lockfile_bytes(mc="1.20.5"),
-        _lockfile_bytes(version="500"),
+        dump_lockfile(_empty_lockfile()),
+        dump_lockfile(replace(shared, files=(*shared.files, extra))),
     )
     assert outcome.content is None
     assert len(outcome.conflicts) == 1
@@ -2472,6 +2581,7 @@ async def test_merge_into_main_syncs_icon_and_server_identity(
         json={
             "target_branch_name": "main",
             "source_branch_name": "feat",
+            "environment_choice": "source",
             "message": "merge feat identity",
         },
         headers=header,
@@ -2508,6 +2618,7 @@ async def test_merge_commit_manifest_uses_merged_lockfile_version(
         json={
             "target_branch_name": "main",
             "source_branch_name": "feat",
+            "environment_choice": "source",
             "message": "merge feat newer version",
         },
         headers=header,
@@ -2555,7 +2666,7 @@ async def test_merge_into_main_while_stopped_applies_live_sync(
     )
     assert res.status_code in (200, 201), res.text
     body = res.json()
-    assert body["live_sync"] == "applied"
+    assert body["live_sync"] == "syncing"
     assert body["server_running"] is False
     assert body["operation_id"] == "op-live-1"
 
@@ -2945,7 +3056,7 @@ async def test_merge_into_main_stopped_with_only_non_conflicting_entries_applies
     )
     assert res.status_code in (200, 201), res.text
     body = res.json()
-    assert body["live_sync"] == "applied"
+    assert body["live_sync"] == "syncing"
     assert "live_sync_reason" not in body
     fake_refresh.assert_awaited_once()
 
@@ -2961,7 +3072,7 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
     Mirrors the Create Server wizard's Advanced-mode initial add-ons flow:
     a plugin is ingested into CAS and recorded in the setup branch worktree
     lockfile, the setup branch is committed, then merged into ``main``. The
-    merge must report ``live_sync == "applied"`` and the JAR must be present
+    merge must report ``live_sync == "syncing"`` and the JAR must be present
     in the live ``plugins/`` directory with no pending-sync warning state.
     """
     from dataclasses import replace as _dc_replace
@@ -3052,7 +3163,7 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
     )
     assert res.status_code in (200, 201), res.text
     body = res.json()
-    assert body["live_sync"] == "applied", body
+    assert body["live_sync"] == "syncing", body
     assert body["server_running"] is False
 
     live_jar = root / "plugins" / "InitialPlugin.jar"
@@ -3099,7 +3210,7 @@ async def test_handler_created_server_addons_merge_always_applies_live_sync(
     Uses the actual ``CreateServerHandler`` provisioning path (including
     every file it writes on disk) with async provisioning, then installs an
     initial plugin on a setup branch, commits, and merges into ``main``.
-    The merge must report ``live_sync == "applied"``.
+    The merge must report ``live_sync == "syncing"``.
     """
     from dataclasses import replace as _dc_replace
 
@@ -3242,7 +3353,7 @@ async def test_handler_created_server_addons_merge_always_applies_live_sync(
     )
     assert res.status_code in (200, 201), res.text
     body = res.json()
-    assert body["live_sync"] == "applied", body
+    assert body["live_sync"] == "syncing", body
 
     live_jar = server_root / "plugins" / "HandlerPlugin.jar"
     deadline = asyncio.get_running_loop().time() + 30.0

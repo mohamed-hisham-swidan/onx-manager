@@ -18,6 +18,12 @@ from app.core.exceptions import (
     OversizedGitTrackedFileError,
 )
 from app.core.host_state import HostStateLayout
+from app.modules.versioning.domain.diff import (
+    disables_online_mode,
+    environment_summary,
+    runtime_identity,
+)
+from app.modules.versioning.domain.lockfile import parse_lockfile
 from app.modules.versioning.infrastructure.git_branches import GitBranchService
 from app.modules.versioning.infrastructure.git_repository import (
     MAX_GIT_TRACKED_FILE_BYTES,
@@ -456,6 +462,8 @@ class GitMergeService:
         *,
         dynamic_class_c=None,
         set_mergeable_array_keys=SET_MERGEABLE_ARRAY_KEYS,
+        environment_choice=None,
+        source_branch_name=None,
     ):
         server_root = Path(os.path.abspath(str(server_root)))
         runner = self._open_runner(server_id)
@@ -558,9 +566,12 @@ class GitMergeService:
             )
 
         # source worktree if branch with worktree
+        requested_source_branch = source_branch_name
         source_wt = None
         source_branch_name = None
-        if (
+        if requested_source_branch and requested_source_branch in worktrees_by_branch:
+            source_branch_name = requested_source_branch
+        elif (
             runner.run(
                 "rev-parse", "--verify", "--quiet", f"refs/heads/{p1}", check=False
             ).returncode
@@ -672,6 +683,47 @@ class GitMergeService:
         def oid_of(tree, path):
             return tree.get(path, (None, None))[1]
 
+        lock_path = "onx-jars.lock.json"
+        target_oid = oid_of(ours_tree, lock_path)
+        source_oid = oid_of(theirs_tree, lock_path)
+        selected_tree = None
+        if environment_choice not in (None, "source", "target"):
+            raise ConflictError("Unknown server setup")
+        if target_oid and source_oid and (target_oid != source_oid or environment_choice):
+            target = parse_lockfile(cat_blob(target_oid))
+            source = parse_lockfile(cat_blob(source_oid))
+            if runtime_identity(target) != runtime_identity(source):
+                if not environment_choice:
+                    def properties(tree):
+                        data = cat_blob(oid_of(tree, "server.properties"))
+                        return (data or b"").decode("utf-8", "replace")
+
+                    error = ConflictError("Choose which server setup to use.")
+                    error.code = "ENVIRONMENT_CHOICE_REQUIRED"
+                    error.details = {
+                        "target": environment_summary(target_branch_name, ours_sha, target, source),
+                        "source": environment_summary(
+                            requested_source_branch or source_branch_name or p1,
+                            theirs_sha,
+                            source,
+                            target,
+                        ),
+                        "online_mode_warning": disables_online_mode(
+                            properties(ours_tree), properties(theirs_tree)
+                        ),
+                    }
+                    raise error
+                selected_tree = theirs_tree if environment_choice == "source" else ours_tree
+        elif environment_choice:
+            raise ConflictError("Both branches need a valid server setup")
+
+        def check_content(path, content):
+            if len(content) > MAX_GIT_TRACKED_FILE_BYTES:
+                raise OversizedGitTrackedFileError(path, len(content), MAX_GIT_TRACKED_FILE_BYTES)
+            if _find_conflict_markers(content):
+                raise ConflictError("conflict markers found")
+            assert_no_secrets(path, content)
+
         conflicts = []
         warnings = []
         merged_blobs = {}  # path -> bytes or None
@@ -699,6 +751,13 @@ class GitMergeService:
             theirs_oid = oid_of(theirs_tree, relpath)
 
             is_lockfile = relpath == "onx-jars.lock.json"
+            if selected_tree is not None:
+                selected_oid = oid_of(selected_tree, relpath)
+                if selected_oid is not None:
+                    if is_lockfile or cls == "B":
+                        check_content(relpath, cat_blob(selected_oid))
+                    merged_oids[relpath] = selected_oid
+                continue
             if not is_lockfile and ours_oid == theirs_oid:
                 if ours_oid is not None:
                     merged_oids[relpath] = ours_oid
@@ -860,13 +919,7 @@ class GitMergeService:
                 if cls == "B" or relpath == "onx-jars.lock.json":
                     content = outcome.content
                     if content is not None:
-                        if len(content) > MAX_GIT_TRACKED_FILE_BYTES:
-                            raise OversizedGitTrackedFileError(
-                                relpath, len(content), MAX_GIT_TRACKED_FILE_BYTES
-                            )
-                        if _find_conflict_markers(content):
-                            raise ConflictError("conflict markers found")
-                        assert_no_secrets(relpath, content)
+                        check_content(relpath, content)
                 if outcome.content is None:
                     # deleted
                     pass
@@ -939,15 +992,16 @@ class GitMergeService:
                     env=env,
                     check=True,
                 )
+            trees = (
+                (selected_tree,)
+                if selected_tree is not None
+                else (ours_tree, theirs_tree, base_tree)
+            )
             for path, oid in merged_oids.items():
-                if path in ours_tree and ours_tree[path][1] == oid:
+                entry = next(tree[path] for tree in trees if oid_of(tree, path) == oid)
+                if ours_tree.get(path) == entry:
                     continue
-                mode = "100644"
-                for tree in (ours_tree, theirs_tree, base_tree):
-                    entry = tree.get(path)
-                    if entry is not None and entry[1] == oid:
-                        mode = entry[0]
-                        break
+                mode = entry[0]
                 self._run_git(
                     [
                         self._git_executable,
@@ -993,6 +1047,11 @@ class GitMergeService:
                 check=True,
             )
             new_commit = ct.stdout.decode().strip()
+            if selected_tree is not None:
+                # Blob equality also verifies every runtime field and managed artifact.
+                actual = runner.run("rev-parse", "--verify", f"{new_commit}:{lock_path}")
+                if actual.stdout.strip() != oid_of(selected_tree, lock_path):
+                    raise ConflictError("Merged setup differs from the selected branch")
 
             # update-ref CAS
             ur = self._run_git(

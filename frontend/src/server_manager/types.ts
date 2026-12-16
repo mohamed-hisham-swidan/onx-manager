@@ -679,7 +679,21 @@ export interface ModDiff {
   modified?: (string | ModDiffEntry)[];
 }
 
+export interface EnvironmentSummary {
+  branch: string;
+  sha: string;
+  minecraft_version: string;
+  loader: string;
+  loader_version: string;
+  plugins_count: number;
+  added_plugins_sample?: string[];
+}
+
 export interface DiffResponse {
+  requires_environment_choice?: boolean;
+  target_summary?: EnvironmentSummary | null;
+  source_summary?: EnvironmentSummary | null;
+  online_mode_disabled_warning?: boolean;
   from_commit_id: string;
   to_commit_id: string;
   has_changes: boolean;
@@ -771,6 +785,9 @@ export interface GetActivityParams {
 // Live refresh, snapshots & secret vault types
 
 export interface MergeCommitsRequest {
+  environment_choice?: "source" | "target";
+  expected_target_sha?: string;
+  expected_source_sha?: string;
   target_branch_name: string;
   source_branch_name?: string | null;
   parent_commit_ids?: string[];
@@ -794,7 +811,7 @@ export interface MergeCommitsResponse {
   source_branch?: string | null;
   restored_from_sha?: string | null;
   /** Whether a merge into main was also applied to the live server directory. */
-  live_sync?: "applied" | "pending";
+  live_sync?: "applied" | "pending" | "syncing";
   live_sync_reason?: string;
   conflicting_files?: string[];
   server_running?: boolean;

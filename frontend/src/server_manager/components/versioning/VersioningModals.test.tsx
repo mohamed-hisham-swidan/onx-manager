@@ -575,6 +575,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(
         await screen.findByText(/Changes merged to main\. Restart to sync them now\./),
       ).toBeInTheDocument();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+      expect(screen.getByText(/add_plugin was kept/)).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Restart" }));
       expect(onRestartMain).toHaveBeenCalledTimes(1);
@@ -790,6 +792,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       const deployBtn = await screen.findByRole("button", { name: "Sync" });
       await waitFor(() => expect(deployBtn).toBeDisabled());
       expect(screen.getByText("0 of 1 resolved")).toBeInTheDocument();
+      expect(screen.getByText(/does not change your selected Minecraft version/)).toBeInTheDocument();
 
       const details = dialog.querySelector("details");
       expect(details).not.toBeNull();
@@ -799,7 +802,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(within(details as HTMLElement).getByText(/bukkit\.yml/)).toBeInTheDocument();
       expect(within(dialog).getByText(/plugins\/new\.jar/)).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Use All Branch" }));
+      await user.click(screen.getByRole("button", { name: "Use all saved settings from main" }));
       expect(screen.getByText("1 of 1 resolved")).toBeInTheDocument();
       await waitFor(() => expect(deployBtn).not.toBeDisabled());
       await user.click(deployBtn);
@@ -951,6 +954,51 @@ describe("VersioningModals accessibility and migration contracts", () => {
         is_protected: false,
       },
     ];
+
+    it.each(["source", "target"] as const)("applies the pinned %s setup and keeps the branch while syncing", async (side) => {
+      const user = userEvent.setup();
+      const target = { branch: "main", sha: "a".repeat(40), loader: "purpur", loader_version: "2329", minecraft_version: "1.21.1", plugins_count: 4 };
+      const source = { branch: "test", sha: "b".repeat(40), loader: "purpur", loader_version: "2568", minecraft_version: "1.21.11", plugins_count: 9, added_plugins_sample: ["TAB"] };
+      mockDiffCommits.mockResolvedValueOnce({ has_changes: true, requires_environment_choice: true,
+        target_summary: target, source_summary: source, online_mode_disabled_warning: true });
+      mockMergeServerCommits.mockResolvedValueOnce({ live_sync: "syncing", operation_id: "apply" });
+      render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
+      expect(await screen.findByText("Which server setup should main use?")).toBeInTheDocument();
+      const use = screen.getByRole("radio", { name: "Use test" });
+      const keep = screen.getByRole("radio", { name: "Keep main" });
+      expect(use).not.toBeChecked();
+      expect(keep).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
+      expect(screen.getByText("Includes TAB")).toBeInTheDocument();
+      expect(screen.getByText("9 plugins/mods")).toBeInTheDocument();
+      expect(screen.getByText("4 plugins/mods")).toBeInTheDocument();
+      expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
+      await user.click(use);
+      expect(screen.getByText(/test turns off Minecraft account verification/)).toBeInTheDocument();
+      if (side === "target") {
+        await user.click(keep);
+        expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
+      }
+      await user.click(screen.getByRole("button", { name: side === "source" ? "Apply test to main" : "Keep main setup" }));
+      expect(mockMergeServerCommits).toHaveBeenCalledWith("srv-1", expect.objectContaining({
+        environment_choice: side, expected_source_sha: source.sha, expected_target_sha: target.sha,
+      }));
+      expect(await screen.findByText(/Applying changes to your server/)).toBeInTheDocument();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+    });
+
+    it("offers the server's setup choice when the preview was outdated", async () => {
+      const user = userEvent.setup();
+      const summary = { loader: "purpur", minecraft_version: "1.21.1", loader_version: "2329", plugins_count: 4 };
+      mockMergeServerCommits.mockRejectedValueOnce({ code: "ENVIRONMENT_CHOICE_REQUIRED", detail: {
+        target: { ...summary, branch: "main", sha: "a" }, source: { ...summary, branch: "test", sha: "b", loader_version: "2330" },
+      } });
+      render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(await screen.findByRole("radio", { name: "Keep main" })).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+    });
 
     it("checks delete-after-merge by default for main and deletes after a clean merge", async () => {
       const user = userEvent.setup();

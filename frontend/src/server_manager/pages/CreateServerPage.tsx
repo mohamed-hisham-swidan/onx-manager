@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateServerMutationQueries } from "@/services/queryClient";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
+import { isOperationTerminalStatus } from "@/operations/types";
 import { useCreateServer } from "@/server_manager/hooks/useServers";
 import { SoftwareStep } from "@/server_manager/components/wizard/SoftwareStep";
 import { ModpackStep } from "@/server_manager/components/wizard/ModpackStep";
@@ -43,6 +44,7 @@ interface FinalizeJob {
   statusLabel: string;
   titles: string[];
   liveSync?: string;
+  syncOperationId?: string;
   liveSyncReason?: string;
 }
 
@@ -275,7 +277,7 @@ export function CreateServerPage() {
         }
         job.stage = "merge";
       }
-      if (job.stage === "merge") {
+      if (job.stage === "merge" && !job.syncOperationId) {
         if (typeof api.mergeServerCommits !== "function") {
           throw new Error(
             "Merging into main is unavailable right now. Use Retry finalize to try again.",
@@ -285,6 +287,7 @@ export function CreateServerPage() {
           target_branch_name: "main",
           source_branch_name: job.branchName,
           message: job.mergeMessage,
+          environment_choice: "source",
           force: true,
           force_bypass_protection: true,
           force_reason: job.forceReason,
@@ -301,7 +304,28 @@ export function CreateServerPage() {
               : "Merged into main, but the changes are not live yet. Use Retry finalize to apply them before opening the server.",
           );
         }
-        job.stage = "delete";
+        if (job.liveSync === "syncing") {
+          if (!mergeRes.operation_id) throw new Error("Cannot track setup. Check the Operation Inbox.");
+          job.syncOperationId = mergeRes.operation_id;
+        } else {
+          job.stage = "delete";
+        }
+      }
+      if (job.stage === "merge" && job.syncOperationId) {
+        const deadline = Date.now() + 120_000;
+        while (job.syncOperationId) {
+          const operation = await api.getOperation(job.syncOperationId);
+          if (isOperationTerminalStatus(operation.status)) {
+            job.syncOperationId = undefined;
+            if (operation.status !== "COMPLETED") {
+              throw new Error("Setup did not finish. Your branch was kept. Use Retry finalize to try again.");
+            }
+            job.stage = "delete";
+            break;
+          }
+          if (Date.now() >= deadline) throw new Error("Still applying changes. Use Retry finalize to check progress.");
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
       }
       if (job.stage === "delete") {
         if (typeof api.deleteServerBranch === "function") {

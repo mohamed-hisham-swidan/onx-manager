@@ -1107,6 +1107,6 @@ describe("ServerShell", () => {
     expect(
       await screen.findByRole("dialog", { name: "Resolve conflicts" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeInTheDocument();
   });
 });

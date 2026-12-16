@@ -4,7 +4,51 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.modules.versioning.domain.entities import ServerCommit
+from app.modules.versioning.domain.lockfile import LockfileV21
 from app.modules.versioning.domain.value_objects import Tree
+
+
+def runtime_identity(lock: LockfileV21) -> tuple[Any, ...]:
+    core = next((entry.sha256 for entry in lock.files if entry.path == "server.jar"), None)
+    return (
+        lock.mc, lock.loader.id, lock.loader.version,
+        lock.lec.key if lock.lec else None, core, lock.modpack,
+    )
+
+
+def environment_summary(
+    branch: str, sha: str, lock: LockfileV21, other: LockfileV21,
+) -> dict[str, Any]:
+    def addons(snapshot: LockfileV21) -> set[str]:
+        return {
+            entry.path for entry in snapshot.files
+            if entry.path.startswith(("plugins/", "mods/")) and entry.path.endswith(".jar")
+        }
+
+    paths = addons(lock)
+    return {
+        "branch": branch,
+        "sha": sha,
+        "minecraft_version": lock.mc,
+        "loader": lock.loader.id,
+        "loader_version": lock.loader.version,
+        "plugins_count": len(paths),
+        "added_plugins_sample": [
+            path.split("/")[-1].removesuffix(".jar") for path in sorted(paths - addons(other))[:3]
+        ],
+    }
+
+
+def disables_online_mode(target: str, source: str) -> bool:
+    def setting(text: str) -> str | None:
+        value = None
+        for line in text.splitlines():
+            key, sep, raw = line.partition("=")
+            if sep and key.strip() == "online-mode":
+                value = raw.strip().lower()
+        return value
+
+    return setting(target) == "true" and setting(source) == "false"
 
 
 @dataclass(frozen=True)

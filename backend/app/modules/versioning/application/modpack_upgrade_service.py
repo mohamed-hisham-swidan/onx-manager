@@ -2485,6 +2485,8 @@ class ModpackUpgradeService:
                 "main",
                 [previous_main_sha, upgrade.upgrade_branch],
                 f"Apply upgrade {upgrade.id} ({upgrade.target_mc})",
+                environment_choice="source",
+                source_branch_name=upgrade.upgrade_branch,
             )
             return merge_res.commit_id
 

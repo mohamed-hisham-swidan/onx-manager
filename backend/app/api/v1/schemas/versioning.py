@@ -104,6 +104,9 @@ class MergeCommitsRequest(BaseModel):
     target_branch_name: str = Field(..., min_length=1, max_length=100)
     parent_commit_ids: list[str] = Field(default_factory=list)
     source_branch_name: str | None = Field(default=None, min_length=1, max_length=100)
+    environment_choice: Literal["source", "target"] | None = None
+    expected_target_sha: str | None = None
+    expected_source_sha: str | None = None
     message: str = Field(..., min_length=1, max_length=500)
     author_id: str | None = None
     manifest: dict[str, Any] | None = None
@@ -121,7 +124,21 @@ class MergeCommitsRequest(BaseModel):
         return self
 
 
+class EnvironmentSummary(BaseModel):
+    branch: str
+    sha: str
+    minecraft_version: str
+    loader: str
+    loader_version: str
+    plugins_count: int
+    added_plugins_sample: list[str]
+
+
 class DiffResponse(BaseResponse):
+    requires_environment_choice: bool = False
+    target_summary: EnvironmentSummary | None = None
+    source_summary: EnvironmentSummary | None = None
+    online_mode_disabled_warning: bool = False
     from_commit_id: str
     to_commit_id: str
     has_changes: bool

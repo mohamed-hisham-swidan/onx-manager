@@ -1072,7 +1072,7 @@ async def _dispatch_live_sync_after_main_merge(
             event_bus,
         )
         return {
-            "live_sync": "applied",
+            "live_sync": "syncing",
             "server_running": False,
             "operation_id": resp.operation_id,
         }
@@ -1143,6 +1143,9 @@ async def merge_commits_endpoint(
         caller_permissions=_effective_commit_permissions(_current_user),
         on_dirty=body.on_dirty,
         source_branch_name=body.source_branch_name,
+        environment_choice=body.environment_choice,
+        expected_target_sha=body.expected_target_sha,
+        expected_source_sha=body.expected_source_sha,
     )
     try:
         res = await command_bus.send(cmd)

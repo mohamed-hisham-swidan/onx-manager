@@ -102,19 +102,22 @@ export function EditPreviewReview({ review, disabled, isRestore = false }: {
     <section aria-label="Saved, deployed, and live source review" className="space-y-3 text-xs">
       {conflicts.length > 0 && (
         <div data-testid="edit-preview-conflicts" className="space-y-3">
+            {branch && (
+              <p className="text-text-secondary">Choosing settings below only resolves conflicting config files — it does not change your selected Minecraft version.</p>
+            )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p role="status" className="font-semibold tabular-nums text-text-primary">
               {resolved} of {conflicts.length} resolved
             </p>
             <div className="flex gap-1.5">
-              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("live")}>Keep All Live</button>
-              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("saved")}>{branch ? "Use All Branch" : "Use All Saved"}</button>
+              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("live")}>Keep all current server settings</button>
+              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("saved")}>{branch ? "Use all saved settings from main" : "Use All Saved"}</button>
             </div>
           </div>
           <ul className="space-y-3">
             {conflicts.map((entry) => (
               <li key={entry.path} className="space-y-2">
-                <code className="block break-all font-medium text-text-primary">{entry.path}</code>
+                <code className="block break-all font-medium text-text-primary">{entry.path === "server.properties" ? "Server settings (server.properties)" : entry.path}</code>
                 <div role="group" aria-label={entry.path} className="grid gap-2 sm:grid-cols-2">
                   {(["saved", "live"] as const).map((choice) => {
                     const saved = choice === "saved";
@@ -130,7 +133,7 @@ export function EditPreviewReview({ review, disabled, isRestore = false }: {
                         <span aria-hidden="true" className={`mt-0.5 size-3 shrink-0 rounded-full ${selected ? "border-4 border-accent-primary" : "border border-border-default"}`} />
                         <span>
                           <span className="block font-semibold text-text-primary">
-                            {saved ? (branch ? "Use Branch Version" : "Use Saved Version") : "Keep Current Live File"}
+                            {saved ? (branch ? "Use main's file" : "Use Saved Version") : "Keep current server file"}
                           </span>
                           <span className="mt-1 block leading-relaxed text-text-secondary">
                             {change === "delete" ? `Removed on ${source}. Delete this file.`

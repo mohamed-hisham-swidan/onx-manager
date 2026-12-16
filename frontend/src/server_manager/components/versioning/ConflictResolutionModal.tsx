@@ -58,7 +58,7 @@ export function ConflictResolutionModal({ serverId, serverRunning, onClose }: Pr
           background: true,
           start_after_apply: options.startAfterApply,
         });
-        if (!result.operation_id) throw new Error(result.error || "The server did not confirm the sync. Check the Operation Inbox.");
+        if (!result.operation_id) throw new Error(result.error || "The server did not confirm the changes. Check the Operation Inbox.");
         setOperationId(result.operation_id);
       }}
       onClose={onClose}

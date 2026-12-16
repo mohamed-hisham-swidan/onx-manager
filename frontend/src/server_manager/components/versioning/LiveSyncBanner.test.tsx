@@ -179,7 +179,7 @@ describe("LiveSyncBanner", () => {
       await screen.findByRole("dialog", { name: "Resolve conflicts" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Apply & Restart" }),
+      screen.getByRole("button", { name: "Apply changes and restart server" }),
     ).toBeInTheDocument();
   });
 
@@ -199,7 +199,7 @@ describe("LiveSyncBanner", () => {
     expect(
       await screen.findByRole("dialog", { name: "Resolve conflicts" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply Resolution" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply changes" })).toBeInTheDocument();
   });
 
   it("shows diverged copy instead of pending when live diverged", () => {
@@ -289,14 +289,14 @@ describe("LiveSyncBanner", () => {
       ),
     ).toBeInTheDocument();
     expect(await screen.findByText("0 of 2 resolved")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeDisabled();
 
     // Hash identifiers stay in the closed technical disclosure, not the subtitle.
     const technicalDetails = screen.getByText("Saved Git SHA").closest("details");
     expect(technicalDetails).not.toBeNull();
     expect(technicalDetails).not.toHaveAttribute("open");
 
-    await user.click(screen.getByRole("button", { name: "Keep All Live" }));
+    await user.click(screen.getByRole("button", { name: "Keep all current server settings" }));
     expect(screen.getByText("2 of 2 resolved")).toBeInTheDocument();
 
     const propertiesGroup = screen.getByRole("group", { name: "config/server.properties" });
@@ -304,37 +304,37 @@ describe("LiveSyncBanner", () => {
       name: "plugins/Essentials/config.yml",
     });
     expect(
-      within(propertiesGroup).getByRole("button", { name: /Keep Current Live File/ }),
+      within(propertiesGroup).getByRole("button", { name: /Keep current server file/ }),
     ).toHaveAttribute("aria-pressed", "true");
     expect(
-      within(propertiesGroup).getByRole("button", { name: /Use Branch Version/ }),
+      within(propertiesGroup).getByRole("button", { name: /Use main's file/ }),
     ).toHaveAttribute("aria-pressed", "false");
     expect(
-      within(essentialsGroup).getByRole("button", { name: /Keep Current Live File/ }),
+      within(essentialsGroup).getByRole("button", { name: /Keep current server file/ }),
     ).toHaveAttribute("aria-pressed", "true");
     expect(
-      within(essentialsGroup).getByRole("button", { name: /Use Branch Version/ }),
+      within(essentialsGroup).getByRole("button", { name: /Use main's file/ }),
     ).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeEnabled();
 
     await user.click(
-      within(propertiesGroup).getByRole("button", { name: /Use Branch Version/ }),
+      within(propertiesGroup).getByRole("button", { name: /Use main's file/ }),
     );
 
     expect(
-      within(propertiesGroup).getByRole("button", { name: /Use Branch Version/ }),
+      within(propertiesGroup).getByRole("button", { name: /Use main's file/ }),
     ).toHaveAttribute("aria-pressed", "true");
     expect(
-      within(propertiesGroup).getByRole("button", { name: /Keep Current Live File/ }),
+      within(propertiesGroup).getByRole("button", { name: /Keep current server file/ }),
     ).toHaveAttribute("aria-pressed", "false");
     expect(
-      within(essentialsGroup).getByRole("button", { name: /Keep Current Live File/ }),
+      within(essentialsGroup).getByRole("button", { name: /Keep current server file/ }),
     ).toHaveAttribute("aria-pressed", "true");
     expect(
-      within(essentialsGroup).getByRole("button", { name: /Use Branch Version/ }),
+      within(essentialsGroup).getByRole("button", { name: /Use main's file/ }),
     ).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("2 of 2 resolved")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeEnabled();
   });
 
   it("submits the chosen payload for a running server and shows the async failure reason from getOperation in the modal", async () => {
@@ -363,14 +363,14 @@ describe("LiveSyncBanner", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("0 of 2 resolved")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Keep All Live" }));
+    await user.click(screen.getByRole("button", { name: "Keep all current server settings" }));
     await user.click(
       within(screen.getByRole("group", { name: "config/server.properties" })).getByRole(
         "button",
-        { name: /Use Branch Version/ },
+        { name: /Use main's file/ },
       ),
     );
-    await user.click(screen.getByRole("button", { name: "Apply & Restart" }));
+    await user.click(screen.getByRole("button", { name: "Apply changes and restart server" }));
 
     expect(mockApiRefreshServer).toHaveBeenCalledTimes(1);
     expect(mockApiRefreshServer).toHaveBeenCalledWith("srv-1", {
@@ -394,10 +394,10 @@ describe("LiveSyncBanner", () => {
     expect(within(alert).getByRole("button", { name: "Reload preview" })).toBeInTheDocument();
     expect(mockGetOperation).toHaveBeenCalledWith("op-live-sync-1");
     expect(screen.getByRole("dialog", { name: "Resolve conflicts" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeEnabled();
   });
 
-  it("stopped Apply Resolution submits start_after_apply false from a neutral accessible banner", async () => {
+  it("stopped Apply changes submits start_after_apply false from a neutral accessible banner", async () => {
     mockPreviewRefresh.mockResolvedValue(twoFileConflictPreview());
     mockGetOperation.mockResolvedValue(
       operationDetail({
@@ -433,9 +433,9 @@ describe("LiveSyncBanner", () => {
     const bootCheck = screen.getByLabelText(/Start the server and verify startup/);
     expect(bootCheck).not.toBeChecked();
 
-    await user.click(screen.getByRole("button", { name: "Keep All Live" }));
+    await user.click(screen.getByRole("button", { name: "Keep all current server settings" }));
     expect(screen.getByText("2 of 2 resolved")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Apply Resolution" }));
+    await user.click(screen.getByRole("button", { name: "Apply changes" }));
 
     expect(mockApiRefreshServer).toHaveBeenCalledTimes(1);
     expect(mockApiRefreshServer).toHaveBeenCalledWith("srv-1", {

@@ -79,6 +79,7 @@ const mutateAsyncMock = vi.fn().mockResolvedValue({ server_id: "new-srv" });
 const createServerBranchMock = vi.fn().mockResolvedValue({ name: "setup-initial-addons" });
 const createServerCommitMock = vi.fn().mockResolvedValue({ commit_id: "c1" });
 const mergeServerCommitsMock = vi.fn().mockResolvedValue({ commit_id: "m1" });
+const getSetupOperation = vi.fn();
 const deleteServerBranchMock = vi.fn().mockResolvedValue({ status: "deleted" });
 
 vi.mock("@/services/api", async () => {
@@ -98,6 +99,7 @@ vi.mock("@/services/api", async () => {
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
       mergeServerCommits: mergeServerCommitsMock,
+    getOperation: getSetupOperation,
       deleteServerBranch: deleteServerBranchMock,
       health: healthMock,
       getSetupStatus: getSetupStatusMock,
@@ -888,6 +890,7 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
         expect.objectContaining({
           target_branch_name: "main",
           source_branch_name: "modpack-setup",
+          environment_choice: "source",
           force: true,
           force_bypass_protection: true,
         }),
@@ -1296,9 +1299,14 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     );
     expect(deleteServerBranchMock).not.toHaveBeenCalled();
 
+    let finish!: (value: unknown) => void;
+    getSetupOperation.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     await act(async () => {
-      resolveMerge?.({ commit_id: "m1", live_sync: "applied" });
+      resolveMerge?.({ commit_id: "m1", live_sync: "syncing", operation_id: "apply-1" });
     });
+    await waitFor(() => expect(getSetupOperation).toHaveBeenCalledWith("apply-1"));
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+    await act(async () => finish({ status: "COMPLETED" }));
 
     await waitFor(() => {
       expect(deleteServerBranchMock).toHaveBeenCalledWith(
