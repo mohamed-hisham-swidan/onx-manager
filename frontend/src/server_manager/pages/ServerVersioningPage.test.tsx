@@ -7,9 +7,9 @@ import { ServerBranchContext } from "@/server_manager/context/ServerBranchContex
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { ServerVersioningPage } from "./ServerVersioningPage";
 import type {
-  GitHubConnectionStatusResponse,
   ServerMode,
 } from "@/server_manager/types";
+import { useToastStore } from "@/stores/toastStore";
 
 const mockAuthState = {
   canViewVersioning: true,
@@ -197,54 +197,10 @@ const mockVersioningSettings = {
   previous_tree_retention: "until_confirm",
 };
 
-function buildGitHubStatus(
-  overrides: Partial<GitHubConnectionStatusResponse> = {},
-): GitHubConnectionStatusResponse {
-  return {
-    server_id: "srv-vers-1",
-    connected: true,
-    remote_url: "https://github.com/owner/repo.git",
-    auth_method: "pat",
-    credential_hint: "…abcd",
-    deploy_public_key: null,
-    webhook_enabled: true,
-    webhook_path: "/api/v1/webhooks/github/srv-vers-1",
-    sync_status: "synced",
-    needs_reauth: false,
-    last_error_code: null,
-    last_error_message: null,
-    last_fetch_at: "2026-09-14T10:00:00Z",
-    last_push_at: "2026-09-14T10:05:00Z",
-    remote_default_branch: "main",
-    remote_head_sha: "cccc3333dddd4444",
-    branches: [
-      {
-        branch: "main",
-        status: "synced",
-        local_sha: "aaaa1111bbbb2222",
-        remote_sha: "aaaa1111bbbb2222",
-        ahead_count: 0,
-        behind_count: 0,
-      },
-      {
-        branch: "feat-trial",
-        status: "ahead",
-        local_sha: "eeee5555ffff6666",
-        remote_sha: null,
-        ahead_count: 2,
-        behind_count: 0,
-      },
-    ],
-    created_at: "2026-09-14T09:00:00Z",
-    updated_at: "2026-09-14T10:05:00Z",
-    generated_webhook_secret: null,
-    ...overrides,
-  };
-}
-
 describe("ServerVersioningPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useToastStore.getState().clear();
     useOperationStore.getState().reset();
     mockAuthState.canViewVersioning = true;
     mockAuthState.canVersioning = true;
@@ -337,19 +293,6 @@ describe("ServerVersioningPage", () => {
       container_name: "onx-feat-trial",
       lines: ["[INFO] Branch container ready"],
     });
-    mockApi.getGitHubStatus.mockResolvedValue(
-      buildGitHubStatus({
-        connected: false,
-        remote_url: null,
-        auth_method: null,
-        credential_hint: null,
-        webhook_enabled: false,
-        webhook_path: null,
-        sync_status: "disconnected",
-        branches: [],
-      }),
-    );
-    mockApi.listGitHubWebhookDeliveries.mockResolvedValue([]);
     mockApi.listClassCSnapshots.mockResolvedValue([
       {
         snapshot_id: "snap1",
@@ -466,6 +409,7 @@ describe("ServerVersioningPage", () => {
     expect(screen.queryByRole("button", { name: "New Branch" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Merge to main" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Data Templates" })).not.toBeInTheDocument();
   });
 
   it("restarts directly to sync pending main and supports Undo Last Deploy", async () => {
@@ -766,19 +710,15 @@ describe("ServerVersioningPage", () => {
     });
   });
 
-  it("exposes Retention Policy, GitHub Sync, and formatted Vault in Sync & Vault tab", async () => {
+  it("saves Keep Previous Server Files from Snapshots & Rollback", async () => {
     const user = userEvent.setup();
-    mockApi.getGitHubStatus.mockResolvedValue(buildGitHubStatus());
     mockApi.updateVersioningSettings.mockResolvedValue({
       ...mockVersioningSettings,
       previous_tree_retention: "24h",
     });
 
-    renderPage("/servers/srv-vers-1/versioning?tab=sync");
-
-    expect(await screen.findByTestId("sync-and-vault-tab")).toBeInTheDocument();
-    expect(await screen.findByText("https://github.com/owner/repo.git")).toBeInTheDocument();
-    expect(await screen.findByText(/2\.0 KB/)).toBeInTheDocument();
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
+    expect(await screen.findByText("Keep Previous Server Files")).toBeInTheDocument();
 
     await user.click(screen.getByLabelText(/Keep for 24 hours/i));
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
@@ -788,9 +728,6 @@ describe("ServerVersioningPage", () => {
         previous_tree_retention: "24h",
       });
     });
-
-    await user.click(screen.getByRole("button", { name: /Saved Secrets/i }));
-    expect(await screen.findByText("${ONX_SECRET_DB_PASSWORD}")).toBeInTheDocument();
   });
 
   it("validates branch names client-side in CreateBranchModal", async () => {
@@ -1174,12 +1111,144 @@ describe("ServerVersioningPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("routes ?openVault=true deep links to the Sync & Vault tab", async () => {
-    renderPage("/servers/srv-vers-1/versioning?openVault=true");
-    expect(
-      await screen.findByTestId("sync-and-vault-tab"),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("vault-section")).toBeInTheDocument();
+  it("defaults to health checks and reports a failed policy save", async () => {
+    const user = userEvent.setup();
+    mockApi.getVersioningSettings.mockResolvedValue({});
+    mockApi.updateVersioningSettings.mockRejectedValueOnce(new Error("Save failed"));
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
+    expect(await screen.findByLabelText(/Delete immediately after health checks/)).toBeChecked();
+    await user.click(screen.getByLabelText(/Keep for 72 hours/));
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+    await waitFor(() => expect(useToastStore.getState().toasts.at(-1)).toMatchObject({
+      type: "error", title: "Could not save the retention policy.",
+    }));
+    expect(screen.getByLabelText(/Keep for 72 hours/)).toBeChecked();
+  });
+
+  it("opens Data Templates from Branches & Sandboxes", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Data Templates" }));
+    expect(await screen.findByRole("dialog", { name: "Data Templates" })).toBeInTheDocument();
+  });
+
+  it("keeps both branch cards and all tabs free of GitHub UI and requests", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      renderPage();
+      expect(await screen.findByTestId("branch-card-feat-trial")).toBeInTheDocument();
+      expect(screen.getByTestId("production-branch-card")).toBeInTheDocument();
+      expect(screen.queryByText(/github/i)).not.toBeInTheDocument();
+      await user.click(screen.getByRole("tab", { name: "Snapshots & Rollback" }));
+      expect(screen.queryByText(/github/i)).not.toBeInTheDocument();
+      await user.click(screen.getByRole("tab", { name: "Vault" }));
+      expect(await screen.findByText("DB_PASSWORD")).toBeInTheDocument();
+      expect(screen.queryByText(/github/i)).not.toBeInTheDocument();
+      for (const [name, method] of Object.entries(mockApi)) {
+        if (/github/i.test(name)) expect(method).not.toHaveBeenCalled();
+      }
+      for (const [input] of fetchSpy.mock.calls) {
+        expect(input instanceof Request ? input.url : String(input)).not.toContain("/github");
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it.each(["openVault=true", "tab=vault", "tab=sync"])("opens Secrets directly for %s", async (params) => {
+    mockApi.listDynamicClassC.mockResolvedValue([]);
+    renderPage(`/servers/srv-vers-1/versioning?${params}`);
+    expect(await screen.findByText("${ONX_SECRET_DB_PASSWORD}")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Vault" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Secrets" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Live Data Snapshots" })).toBeInTheDocument();
+    expect(screen.queryByText("Live-only Files")).not.toBeInTheDocument();
+    expect(screen.queryByText("Keep Previous Server Files")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Data Templates/)).not.toBeInTheDocument();
+    expect(mockApi.listClassCSnapshots).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Branches & Sandboxes" }));
+    expect(await screen.findByTestId("branch-cockpit-tab")).toBeInTheDocument();
+  });
+
+  it.each(["replaced_occurrences", "replacements_count", "replaced_count"])("allows main alone and warns on zero %s", async (field) => {
+    const user = userEvent.setup();
+    mockApi.getServerBranches.mockResolvedValue([{ ...mockBranches[0], is_protected: false }]);
+    mockApi.extractSecret.mockResolvedValueOnce({ [field]: 0 });
+    renderPage("/servers/srv-vers-1/versioning?tab=vault");
+    expect(screen.queryByLabelText("Secret target branch")).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Extract Secret" }));
+    await user.selectOptions(screen.getByLabelText("Secret target branch"), "main");
+    await user.type(screen.getByLabelText("Config file path"), "config.yml");
+    await user.type(screen.getByLabelText("Secret key name"), "TEST");
+    await user.type(screen.getByLabelText("Secret value"), "sample");
+    await user.click(screen.getByRole("button", { name: "Extract" }));
+    expect(mockApi.extractSecret).toHaveBeenCalledWith("srv-vers-1", expect.objectContaining({ branch: "main" }));
+    expect(useToastStore.getState().toasts.at(-1)).toMatchObject({ type: "warning", title: "No occurrences replaced" });
+    expect(screen.getByLabelText("Secret value")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Secret target branch")).not.toBeInTheDocument();
+  });
+
+  it("excludes protected main and confirms the placeholder impact before deleting a secret", async () => {
+    const user = userEvent.setup();
+    renderPage("/servers/srv-vers-1/versioning?tab=vault");
+    await user.click(await screen.findByRole("button", { name: "Extract Secret" }));
+    expect(await screen.findByRole("option", { name: "test" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "main" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(/placeholder .* will no longer resolve/);
+    expect(mockApi.deleteSecret).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Delete Secret" }));
+    expect(mockApi.deleteSecret).toHaveBeenCalledWith("srv-vers-1", "DB_PASSWORD");
+  });
+
+  it.each([false, true])("reports the actual result when resuming Git tracking (reset: %s)", async (reset) => {
+    const user = userEvent.setup();
+    mockApi.resetDynamicClassC.mockResolvedValueOnce({ reset });
+    renderPage("/servers/srv-vers-1/versioning?tab=vault");
+    await user.click(await screen.findByRole("button", { name: "Live-only Files" }));
+    await user.click(screen.getByRole("button", { name: "Resume Git tracking" }));
+    const dialog = await screen.findByRole("dialog", { name: "Resume Git tracking" });
+    expect(dialog).toHaveTextContent(/future deploys track this file in Git/);
+    expect(dialog).toHaveTextContent(/does not change the live file now/);
+    expect(mockApi.resetDynamicClassC).not.toHaveBeenCalled();
+    mockApi.listDynamicClassC.mockResolvedValue([]);
+    await user.click(within(dialog).getByRole("button", { name: "Resume Git tracking" }));
+    expect(mockApi.resetDynamicClassC).toHaveBeenCalledWith("srv-vers-1", "whitelist.json");
+    await waitFor(() => expect(screen.queryByText("Live-only Files")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Secrets" })).toHaveAttribute("aria-pressed", "true");
+    expect(useToastStore.getState().toasts.at(-1)?.type).toBe(reset ? "success" : "warning");
+  });
+
+  it("retries failed snapshot loads without presenting the list as empty", async () => {
+    const user = userEvent.setup();
+    mockApi.listClassCSnapshots.mockRejectedValueOnce(new Error("Forbidden"));
+    renderPage("/servers/srv-vers-1/versioning?tab=vault");
+    await user.click(await screen.findByRole("button", { name: "Live Data Snapshots" }));
+    expect(await screen.findByText(/Could not load live data snapshots/)).toBeInTheDocument();
+    expect(screen.queryByText(/No live data snapshots/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("snap1")).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load/)).not.toBeInTheDocument();
+  });
+
+  it("creates pinned snapshots and confirms restore and deletion", async () => {
+    const user = userEvent.setup();
+    renderPage("/servers/srv-vers-1/versioning?tab=vault");
+    await user.click(await screen.findByRole("button", { name: "Live Data Snapshots" }));
+    expect(await screen.findByText(/2\.0 KB/)).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Pin snapshot"));
+    await user.click(screen.getByRole("button", { name: "Create Snapshot" }));
+    expect(mockApi.createClassCSnapshot).toHaveBeenCalledWith("srv-vers-1", { pinned: true });
+    for (const [action, method] of [["Restore", mockApi.restoreClassCSnapshot], ["Delete", mockApi.deleteClassCSnapshot]] as const) {
+      await user.click(screen.getByRole("button", { name: action }));
+      expect(method).not.toHaveBeenCalled();
+      const dialog = await screen.findByRole("dialog");
+      await user.click(within(dialog).getByRole("button", { name: `${action} Snapshot` }));
+      expect(method).toHaveBeenCalledWith("srv-vers-1", "snap1");
+    }
   });
 
   it("unpins a pinned vault snapshot via unpinOnly", async () => {
@@ -1201,7 +1270,9 @@ describe("ServerVersioningPage", () => {
       snapshot_id: "snap-pinned-1",
     });
     renderPage("/servers/srv-vers-1/versioning?tab=sync");
+    await user.click(await screen.findByRole("button", { name: "Live Data Snapshots" }));
     const unpin = await screen.findByRole("button", { name: "Unpin" });
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
     await user.click(unpin);
     await waitFor(() => {
       expect(mockApi.deleteClassCSnapshot).toHaveBeenCalledWith(

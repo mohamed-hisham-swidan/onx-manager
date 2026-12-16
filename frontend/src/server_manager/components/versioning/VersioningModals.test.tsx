@@ -3,7 +3,6 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import {
-  ClassCVaultModal,
   CreateBranchModal,
   CreateCommitModal,
   DeployLiveModal,
@@ -16,9 +15,6 @@ const mockMergeServerCommits = vi.fn();
 const mockDiffCommits = vi.fn();
 const mockGetLiveChanges = vi.fn();
 const mockDeleteServerBranch = vi.fn();
-const mockListClassCSnapshots = vi.fn();
-const mockListDynamicClassC = vi.fn();
-const mockListSecrets = vi.fn();
 const mockPreviewVersioningRefresh = vi.fn((serverId: string, target?: string) =>
   Promise.resolve({
     server_id: serverId,
@@ -37,9 +33,6 @@ vi.mock("@/services/api", () => ({
     getLiveChanges: mockGetLiveChanges,
     deleteServerBranch: mockDeleteServerBranch,
     previewVersioningRefresh: mockPreviewVersioningRefresh,
-    listClassCSnapshots: mockListClassCSnapshots,
-    listDynamicClassC: mockListDynamicClassC,
-    listSecrets: mockListSecrets,
   }),
 }));
 
@@ -76,9 +69,6 @@ describe("VersioningModals accessibility and migration contracts", () => {
     });
     mockDeleteServerBranch.mockResolvedValue({ deleted: true });
     mockGetLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
-    mockListClassCSnapshots.mockResolvedValue([]);
-    mockListDynamicClassC.mockResolvedValue([]);
-    mockListSecrets.mockResolvedValue([]);
   });
 
   describe("CreateBranchModal", () => {
@@ -1246,48 +1236,4 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(onClose).toHaveBeenCalled();
     });
   });
-
-  describe("vault load errors", () => {
-    it("shows an error banner with Retry instead of an empty vault when loading fails", async () => {
-      const user = userEvent.setup();
-      mockListClassCSnapshots.mockRejectedValueOnce(
-        new Error("Forbidden: vault access denied"),
-      );
-
-      render(
-        <ClassCVaultModal isOpen serverId="srv-1" onClose={vi.fn()} />,
-      );
-
-      const banner = await screen.findByTestId("vault-load-error");
-      expect(banner).toHaveTextContent("Forbidden: vault access denied");
-
-      // Retry succeeds and clears the banner, showing loaded data.
-      mockListClassCSnapshots.mockResolvedValueOnce([
-        {
-          snapshot_id: "snap-retry-ok",
-          created_at: "2026-12-01T00:00:00Z",
-          entry_count: 3,
-          archive_size_bytes: 2048,
-          manifest_sha256: null,
-          pinned: false,
-        },
-      ]);
-      await user.click(screen.getByRole("button", { name: "Retry" }));
-
-      expect(await screen.findByText("snap-retry-ok")).toBeInTheDocument();
-      expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
-    });
-
-    it("does not show the load error banner when the vault loads empty", async () => {
-      render(
-        <ClassCVaultModal isOpen serverId="srv-1" onClose={vi.fn()} />,
-      );
-
-      expect(
-        await screen.findByRole("dialog", { name: "Live Data & Secret Vault" }),
-      ).toBeInTheDocument();
-      expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
-    });
-  });
-
 });

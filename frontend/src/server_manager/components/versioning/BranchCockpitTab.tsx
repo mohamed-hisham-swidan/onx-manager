@@ -6,7 +6,6 @@ import { formatDateTime } from "@/server_manager/utils/format";
 import type {
   BranchRuntimeStatus,
   DataTemplate,
-  GitHubConnectionStatusResponse,
   PortSet,
   ServerBranch,
 } from "@/server_manager/types";
@@ -20,7 +19,6 @@ export interface BranchCockpitTabProps {
   liveChangesCount: number;
   liveSha: string | null;
   deploymentKnown: boolean;
-  githubStatus: GitHubConnectionStatusResponse | null;
   dataTemplates: DataTemplate[];
   hasPendingSettings: boolean;
   canEdit: boolean;
@@ -72,7 +70,6 @@ export function BranchCockpitTab({
   branchRuntime,
   liveChangesCount,
   liveSha,
-  githubStatus,
   dataTemplates,
   hasPendingSettings,
   canEdit,
@@ -136,13 +133,6 @@ export function BranchCockpitTab({
     mainSyncState ??
     (mainHeadSha && liveSha ? (mainHeadSha === liveSha ? "current" : "sync") : null);
 
-  const findGitHubBranch = (name: string) =>
-    githubStatus?.connected
-      ? githubStatus.branches.find((gb) => gb.branch === name) ?? null
-      : null;
-
-  const mainGh = findGitHubBranch("main");
-
   return (
     <div className="space-y-5" data-testid="branch-cockpit-tab">
       {/* Pinned Production Branch Card */}
@@ -187,14 +177,6 @@ export function BranchCockpitTab({
                   <span className="inline-flex items-center gap-1 rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[11px] font-semibold text-status-warning">
                     <Icon name="alert" size={10} />
                     Pending Settings
-                  </span>
-                )}
-                {mainGh && (
-                  <span
-                    data-testid="branch-github-sync-pill"
-                    className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] font-medium text-text-secondary"
-                  >
-                    GitHub: {mainGh.status === "synced" ? "Synced" : mainGh.status}
                   </span>
                 )}
               </div>
@@ -369,7 +351,6 @@ export function BranchCockpitTab({
               const worktreeLocked = Boolean(
                 liveRt?.worktree_locked ?? branch.worktree_locked,
               );
-              const ghSync = findGitHubBranch(branch.name);
               const isDestroyingThis = isDestroyingBranch === branch.name;
 
               return (
@@ -459,19 +440,6 @@ export function BranchCockpitTab({
                           >
                             <Icon name="lock" size={10} />
                           Worktree Locked · changes restricted
-                          </span>
-                        )}
-                        {ghSync && (
-                          <span
-                            data-testid={
-                              isSelected ? "branch-github-sync-pill" : undefined
-                            }
-                            className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] font-medium text-text-secondary"
-                          >
-                            GitHub:{" "}
-                            {ghSync.status === "ahead"
-                              ? `${ghSync.ahead_count} ahead`
-                              : ghSync.status}
                           </span>
                         )}
                         {isSelected && liveChangesCount > 0 && (

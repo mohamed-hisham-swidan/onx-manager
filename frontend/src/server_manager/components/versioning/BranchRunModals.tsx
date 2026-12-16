@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/Modal";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -1319,16 +1320,18 @@ function DataTemplatesBody({
                       {template.status}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    aria-label={`Delete template ${template.name}`}
-                    onClick={() => handleDelete(template)}
-                    disabled={deletingId === template.id}
-                    className="inline-flex items-center gap-1 rounded-lg border border-border-default bg-surface-card px-2 py-1 text-[11px] font-medium text-status-danger hover:bg-status-danger-bg transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Icon name="trash" size={11} />
-                    {deletingId === template.id ? "Deleting..." : "Delete"}
-                  </button>
+                  <InlineConfirmButton
+                    label="Delete"
+                    ariaLabel={`Delete template ${template.name}`}
+                    confirmLabel="Confirm deletion"
+                    icon="trash"
+                    variant="ghost"
+                    size="xs"
+                    disabled={deletingId !== null}
+                    isLoading={deletingId === template.id}
+                    loadingLabel="Deleting..."
+                    onConfirm={() => handleDelete(template)}
+                  />
                 </div>
                 {template.description && (
                   <p className="text-xs text-text-secondary">{template.description}</p>

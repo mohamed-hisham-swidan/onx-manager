@@ -21,7 +21,6 @@ import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import {
   invalidateVersioningScope,
   useBranchRuntimeQuery,
-  useGitHubStatusQuery,
   useVersioningBranches,
   useVersioningCommits,
   useVersioningDataTemplates,
@@ -34,16 +33,11 @@ import {
 import { BranchCockpitTab } from "@/server_manager/components/versioning/BranchCockpitTab";
 import { CommitTimeline } from "@/server_manager/components/versioning/CommitTimeline";
 import { SyncAndVaultTab } from "@/server_manager/components/versioning/SyncAndVaultTab";
-import { type GitHubSyncAlertState } from "@/server_manager/components/versioning/GitHubSyncPanel";
+import { toast } from "@/stores/toastStore";
+import { RETENTION_POLICY_OPTIONS } from "@/server_manager/utils/versioningFormat";
 import { BranchProtectionModal } from "@/server_manager/components/BranchProtectionModal";
 import { CreateTagModal } from "@/server_manager/components/CreateTagModal";
 import { CommitDiffModal } from "@/server_manager/components/CommitDiffModal";
-import {
-  ConnectGitHubModal,
-  DisconnectGitHubModal,
-  GitHubWebhookDeliveriesModal,
-  RotateGitHubCredentialsModal,
-} from "@/server_manager/components/versioning/GitHubModals";
 import {
   BranchConsoleActivityModal,
   BranchPortSetModal,
@@ -64,65 +58,11 @@ import type {
   ServerCommit,
 } from "@/server_manager/types";
 
-type VersioningTab = "branches" | "snapshots" | "sync";
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function classifyGitHubSyncError(
-  err: unknown,
-  fallback: string,
-): GitHubSyncAlertState {
-  const rec = isPlainObject(err) ? err : null;
-  const detail = isPlainObject(rec?.detail) ? rec.detail : null;
-  const code =
-    typeof rec?.code === "string"
-      ? rec.code
-      : typeof detail?.code === "string"
-        ? detail.code
-        : null;
-  const detailMessage =
-    detail && typeof detail.message === "string" ? detail.message : null;
-  const message =
-    err instanceof Error && err.message
-      ? err.message
-      : detailMessage ?? fallback;
-
-  if (code === "GITHUB_AUTH_FAILED" || detail?.needs_reauth === true) {
-    return { kind: "auth_failed", code, message };
-  }
-  if (code === "GITHUB_NON_FAST_FORWARD_MAIN") {
-    return {
-      kind: "non_fast_forward_main",
-      code,
-      message,
-      localSha: typeof detail?.local_sha === "string" ? detail.local_sha : null,
-      remoteSha:
-        typeof detail?.remote_sha === "string" ? detail.remote_sha : null,
-    };
-  }
-  if (code === "GITHUB_PUSH_REJECTED") {
-    const forbiddenPaths = Array.isArray(detail?.forbidden_paths)
-      ? detail.forbidden_paths.filter((p): p is string => typeof p === "string")
-      : [];
-    return {
-      kind: "push_rejected",
-      code,
-      message,
-      branch: typeof detail?.branch === "string" ? detail.branch : null,
-      reason: typeof detail?.reason === "string" ? detail.reason : null,
-      forbiddenPaths,
-    };
-  }
-  return { kind: "generic", code, message };
-}
+type VersioningTab = "branches" | "snapshots" | "vault";
 
 function normalizeTab(raw: string | null): VersioningTab {
-  if (raw === "snapshots" || raw === "sync" || raw === "branches") {
-    return raw;
-  }
-  return "branches";
+  if (raw === "sync" || raw === "vault") return "vault";
+  return raw === "snapshots" ? "snapshots" : "branches";
 }
 
 function ServerVersioningPageInner() {
@@ -137,12 +77,13 @@ function ServerVersioningPageInner() {
 
   const activeTab =
     searchParams.get("openVault") === "true"
-      ? "sync"
+      ? "vault"
       : normalizeTab(searchParams.get("tab"));
   const setActiveTab = (tab: VersioningTab) => {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
+        next.delete("openVault");
         next.set("tab", tab);
         return next;
       },
@@ -222,7 +163,6 @@ function ServerVersioningPageInner() {
     selectedBranch,
     queriesEnabled && selectedBranch !== "main",
   );
-  const githubStatusQuery = useGitHubStatusQuery(serverId, queriesEnabled);
 
   const commits = useMemo(
     () => (Array.isArray(commitsQuery.data) ? commitsQuery.data : []),
@@ -233,7 +173,9 @@ function ServerVersioningPageInner() {
     [tagsQuery.data],
   );
   const refreshState = refreshStateQuery.data ?? null;
-  const settings = settingsQuery.data ?? null;
+  const [draftRetention, setDraftRetention] = useState<string | null>(null);
+  const savedRetention = settingsQuery.data?.previous_tree_retention ?? "until_health_gate";
+  const retention = draftRetention ?? savedRetention;
   const liveChanges = liveChangesQuery.data ?? null;
   const dataTemplates = useMemo(
     () =>
@@ -241,42 +183,12 @@ function ServerVersioningPageInner() {
     [dataTemplatesQuery.data],
   );
   const branchRuntime = branchRuntimeQuery.data ?? null;
-  const githubStatus = githubStatusQuery.data ?? null;
 
   const mutations = useVersioningMutations(serverId);
 
   // Page feedback banners
   const [error, setError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
-
-  // Deep-link support for ?openVault=true: land on the Sync & Vault tab.
-  const openVaultParam = searchParams.get("openVault");
-  const vaultScrollDoneRef = useRef(false);
-  useEffect(() => {
-    if (openVaultParam !== "true" || activeTab !== "sync") return;
-    if (!vaultScrollDoneRef.current) {
-      vaultScrollDoneRef.current = true;
-      const raf = requestAnimationFrame(() => {
-        document
-          .getElementById("vault-section")
-          ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-      });
-      return () => cancelAnimationFrame(raf);
-    }
-  }, [openVaultParam, activeTab]);
-  useEffect(() => {
-    if (openVaultParam !== "true") return;
-    setSearchParams(
-      (prev) => {
-        if (!prev.has("openVault")) return prev;
-        const next = new URLSearchParams(prev);
-        next.delete("openVault");
-        next.set("tab", "sync");
-        return next;
-      },
-      { replace: true },
-    );
-  }, [openVaultParam, setSearchParams]);
 
   // Modal & action state
   const [isNewBranchOpen, setIsNewBranchOpen] = useState(false);
@@ -390,16 +302,6 @@ function ServerVersioningPageInner() {
     branchName: string;
     commitSha: string;
   } | null>(null);
-
-  // GitHub Sync modals & transient state
-  const [isGitHubFetching, setIsGitHubFetching] = useState(false);
-  const [isGitHubPushing, setIsGitHubPushing] = useState(false);
-  const [githubSyncAlert, setGithubSyncAlert] =
-    useState<GitHubSyncAlertState | null>(null);
-  const [isConnectGitHubOpen, setIsConnectGitHubOpen] = useState(false);
-  const [isRotateGitHubOpen, setIsRotateGitHubOpen] = useState(false);
-  const [isDisconnectGitHubOpen, setIsDisconnectGitHubOpen] = useState(false);
-  const [isWebhookDeliveriesOpen, setIsWebhookDeliveriesOpen] = useState(false);
 
   const mainBranchObj = branches.find((b) => b.name === "main") ?? null;
   const snapshotBranchObj =
@@ -737,66 +639,6 @@ function ServerVersioningPageInner() {
     });
   };
 
-  const handleGitHubFetch = async () => {
-    if (!serverId || !api.fetchGitHubSync || !canEdit) return;
-    setIsGitHubFetching(true);
-    setGithubSyncAlert(null);
-    try {
-      const res = await api.fetchGitHubSync(serverId);
-      setActionSuccess(
-        res.main_fast_forwarded
-          ? "Fetched from GitHub and fast-forwarded 'main'."
-          : "Fetched from GitHub.",
-      );
-      refreshAll();
-    } catch (err: unknown) {
-      const classified = classifyGitHubSyncError(
-        err,
-        "Failed to fetch from GitHub.",
-      );
-      setGithubSyncAlert(classified);
-      if (
-        classified.kind === "auth_failed" ||
-        classified.kind === "non_fast_forward_main"
-      ) {
-        refreshAll();
-      }
-    } finally {
-      setIsGitHubFetching(false);
-    }
-  };
-
-  const handleGitHubPush = async () => {
-    if (!serverId || !selectedBranch || !api.pushGitHubBranch || !canEdit) {
-      return;
-    }
-    setIsGitHubPushing(true);
-    setGithubSyncAlert(null);
-    try {
-      const res = await api.pushGitHubBranch(serverId, {
-        branch_name: selectedBranch,
-      });
-      setActionSuccess(
-        `Pushed branch '${res.branch_name}' (${res.commit_sha.slice(0, 8)}) to GitHub.`,
-      );
-      refreshAll();
-    } catch (err: unknown) {
-      const classified = classifyGitHubSyncError(
-        err,
-        `Failed to push branch '${selectedBranch}' to GitHub.`,
-      );
-      setGithubSyncAlert(classified);
-      if (
-        classified.kind === "auth_failed" ||
-        classified.kind === "non_fast_forward_main"
-      ) {
-        refreshAll();
-      }
-    } finally {
-      setIsGitHubPushing(false);
-    }
-  };
-
   const activeSandboxBranch =
     sandboxTargetBranch ??
     (startSandboxModal.open
@@ -837,16 +679,6 @@ function ServerVersioningPageInner() {
                 {mainHeadSha === liveCommitSha ? "Synced" : "Unapplied"}
               </span>
             )}
-            {githubStatus?.connected && (
-              <button
-                type="button"
-                onClick={() => setActiveTab("sync")}
-                className="inline-flex items-center gap-1 rounded-full border border-status-info-border bg-status-info-bg px-2.5 py-0.5 text-[11px] font-semibold text-status-info hover:opacity-90 cursor-pointer"
-              >
-                <Icon name="version-branch" size={11} />
-                GitHub: {githubStatus.sync_status}
-              </button>
-            )}
             {!canEdit && (
               <span
                 data-testid="versioning-readonly-badge"
@@ -875,7 +707,13 @@ function ServerVersioningPageInner() {
               <Icon name="plus" size={13} />
               New Branch
             </button>
-
+            <button
+              type="button"
+              onClick={() => setDataTemplatesModalMode("list")}
+              className="rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover"
+            >
+              Data Templates
+            </button>
             {selectedBranchWritable && (
               <button
                 type="button"
@@ -1092,7 +930,7 @@ function ServerVersioningPageInner() {
             [
               ["branches", "Branches & Sandboxes", "version-branch"],
               ["snapshots", "Snapshots & Rollback", "clock"],
-              ["sync", "Sync & Vault", "lock"],
+              ["vault", "Vault", "lock"],
             ] as const
           ).map(([tabId, label, icon]) => (
             <button
@@ -1126,7 +964,6 @@ function ServerVersioningPageInner() {
           liveChangesCount={liveChanges?.changes?.length ?? 0}
           liveSha={liveCommitSha}
           deploymentKnown={refreshState != null}
-          githubStatus={githubStatus}
           dataTemplates={dataTemplates}
           hasPendingSettings={Boolean(serverDetail?.pending_settings_branch)}
           canEdit={canEdit}
@@ -1218,6 +1055,48 @@ function ServerVersioningPageInner() {
       {/* TAB 2: Snapshots & Rollback */}
       {activeTab === "snapshots" && (
         <div className="space-y-4" data-testid="snapshots-rollback-tab">
+          <section aria-label="Rollback retention" className="rounded-xl border border-border-default bg-surface-card p-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-semibold text-text-primary">Keep Previous Server Files</h2>
+              {canEdit && (
+                <button
+                  type="button"
+                  disabled={mutations.updateSettings.isPending || retention === savedRetention}
+                  onClick={async () => {
+                    try {
+                      await mutations.updateSettings.mutateAsync({ previous_tree_retention: retention });
+                      setDraftRetention(null);
+                      toast("success", "Retention policy updated.");
+                    } catch {
+                      toast("error", "Could not save the retention policy.", "Try saving again.");
+                    }
+                  }}
+                  className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50"
+                >
+                  {mutations.updateSettings.isPending ? "Saving..." : "Save Policy"}
+                </button>
+              )}
+            </div>
+            <div className="mt-2 grid gap-2 text-xs text-text-secondary sm:grid-cols-2">
+              {RETENTION_POLICY_OPTIONS.map(({ value, label }) => (
+                <label key={value} className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="previous-tree-retention"
+                    value={value}
+                    checked={retention === value}
+                    disabled={!canEdit || mutations.updateSettings.isPending}
+                    onChange={() => setDraftRetention(value)}
+                    className="accent-accent-primary"
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-text-muted">
+              {RETENTION_POLICY_OPTIONS.find((option) => option.value === retention)?.description}
+            </p>
+          </section>
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-card p-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-semibold text-text-secondary mr-1">
@@ -1285,37 +1164,13 @@ function ServerVersioningPageInner() {
         </div>
       )}
 
-      {/* TAB 3: Sync & Vault */}
-      {activeTab === "sync" && (
+      {activeTab === "vault" && (
         <SyncAndVaultTab
+          key={`${serverId}:${searchParams.get("openVault") === "true"}`}
           serverId={serverId}
           selectedBranch={selectedBranch}
           branches={branches}
           canEdit={canEdit}
-          settings={settings}
-          isSavingRetention={mutations.updateSettings.isPending}
-          onSaveRetention={async (policy) => {
-            await mutations.updateSettings.mutateAsync({
-              previous_tree_retention: policy,
-            });
-          }}
-          githubStatus={githubStatus}
-          isGitHubFetching={isGitHubFetching}
-          isGitHubPushing={isGitHubPushing}
-          githubSyncAlert={githubSyncAlert}
-          onDismissSyncAlert={() => setGithubSyncAlert(null)}
-          onFetchNow={handleGitHubFetch}
-          onPushBranch={handleGitHubPush}
-          onOpenConnectGitHub={() => setIsConnectGitHubOpen(true)}
-          onOpenRotateGitHub={() => setIsRotateGitHubOpen(true)}
-          onOpenDisconnectGitHub={() => setIsDisconnectGitHubOpen(true)}
-          onOpenWebhookDeliveries={() => setIsWebhookDeliveriesOpen(true)}
-          dataTemplates={dataTemplates}
-          onOpenCreateTemplate={() => setDataTemplatesModalMode("list")}
-          onDeleteTemplate={async (templateId) => {
-            await api.deleteDataTemplate(serverId, templateId);
-            refreshAll();
-          }}
         />
       )}
 
@@ -1788,70 +1643,9 @@ function ServerVersioningPageInner() {
           onClose={() => setBranchConsoleModal(null)}
         />
       )}
-
-      {serverId && (
-        <ConnectGitHubModal
-          isOpen={isConnectGitHubOpen}
-          serverId={serverId}
-          onConnected={() => {
-            setGithubSyncAlert(null);
-            setActionSuccess("Connected GitHub repository.");
-            refreshAll();
-          }}
-          onClose={() => setIsConnectGitHubOpen(false)}
-        />
-      )}
-
-      {serverId && (
-        <RotateGitHubCredentialsModal
-          isOpen={isRotateGitHubOpen}
-          serverId={serverId}
-          currentStatus={githubStatus}
-          onRotated={() => {
-            setGithubSyncAlert(null);
-            setActionSuccess("Rotated GitHub credentials.");
-            refreshAll();
-          }}
-          onClose={() => setIsRotateGitHubOpen(false)}
-        />
-      )}
-
-      {serverId && (
-        <DisconnectGitHubModal
-          isOpen={isDisconnectGitHubOpen}
-          serverId={serverId}
-          remoteUrl={githubStatus?.remote_url ?? null}
-          onDisconnected={() => {
-            setGithubSyncAlert(null);
-            setActionSuccess(
-              "Disconnected from GitHub (local Git history preserved).",
-            );
-            refreshAll();
-          }}
-          onClose={() => setIsDisconnectGitHubOpen(false)}
-        />
-      )}
-
-      {serverId && (
-        <GitHubWebhookDeliveriesModal
-          isOpen={isWebhookDeliveriesOpen}
-          serverId={serverId}
-          webhookEnabled={Boolean(githubStatus?.webhook_enabled)}
-          webhookPath={githubStatus?.webhook_path ?? null}
-          canEdit={canEdit}
-          onRedelivered={(res) => {
-            setActionSuccess(
-              `Webhook delivery ${res.delivery_id} (${res.status}).`,
-            );
-            refreshAll();
-          }}
-          onClose={() => setIsWebhookDeliveriesOpen(false)}
-        />
-      )}
     </div>
   );
 }
-
 export function ServerVersioningPage() {
   const existingClient = useContext(QueryClientContext);
   const fallbackClient = useMemo(

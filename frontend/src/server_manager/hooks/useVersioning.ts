@@ -27,7 +27,6 @@ export async function invalidateVersioningScope(
     qc.invalidateQueries({ queryKey: queryKeys.versioning.tags(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.versioning.refresh(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.versioning.dataTemplates(serverId) }),
-    qc.invalidateQueries({ queryKey: queryKeys.versioning.githubStatus(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.servers.all }),
     qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
   ];
@@ -163,22 +162,9 @@ export function useBranchRuntimeQuery(
   });
 }
 
-export function useGitHubStatusQuery(serverId: string, enabled = true) {
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  return useQuery({
-    queryKey: queryKeys.versioning.githubStatus(serverId),
-    queryFn: () =>
-      typeof api.getGitHubStatus === "function"
-        ? api.getGitHubStatus(serverId)
-        : Promise.resolve(null),
-    enabled: Boolean(serverId) && enabled,
-  });
-}
-
 export function useVersioningMutations(serverId: string) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const qc = useQueryClient();
-
   const createBranch = useMutation({
     mutationFn: (body: CreateBranchRequest) =>
       api.createServerBranch(serverId, body),
