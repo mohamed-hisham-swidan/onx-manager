@@ -1834,7 +1834,10 @@ class TestBranchRunsAndActivityAPI:
         assert res.status_code == 200
         assert res.json()["lines"] == ["boot-line", "ready-line"]
         assert any(
-            call[:2] == ["logs", "--tail"] and call[-2:] == ["50", res.json()["container_name"]]
+            call[:3] == ["logs", "--tail", "50"]
+            and "--timestamps" in call
+            and "--since" in call
+            and call[-1] == res.json()["container_name"]
             for call in api.runner.calls
         )
 
