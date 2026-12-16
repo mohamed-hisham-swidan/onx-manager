@@ -13,6 +13,7 @@
 | [Versioning Policy](VERSIONING.md) | SemVer, version propagation and fail-closed database compatibility. |
 | [Roadmap](roadmap/README.md) | [v0.1.1 release notes](roadmap/v0.1.1.md) and planned milestones. |
 | [Bedrock and Voice Chat design](roadmap/v0.1.2-bedrock-voice-chat-blueprint.md) | Planned for v0.1.2, not available in v0.1.1. |
+| [GitHub Sync & Vault design](roadmap/github-sync-and-vault-blueprint.md) | Exploratory architecture for post-v0.1.1 planning; no assigned release. |
 
 ---
 
