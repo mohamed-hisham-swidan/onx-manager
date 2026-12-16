@@ -244,4 +244,51 @@ describe("ServerVitalsRail", () => {
     expect(screen.getByTestId("connection-health-card")).toBe(connectionCard);
     expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8 TPS");
   });
+
+  it("renders CPU and RAM sparklines with clear vertical movement instead of flat bottom lines", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <ServerVitalsRail
+          server={{ ...server, max_memory_mb: 4096 }}
+          serverId="srv-1"
+          isBranchView={false}
+          isRunning
+          runtime={runtime}
+          metrics={[
+            { timestamp: "2026-08-18T19:00:00Z", cpu_percent: 18.0, ram_used_mb: 1200, tps: 20.0, players: 2 },
+            { timestamp: "2026-08-18T19:00:02Z", cpu_percent: 32.0, ram_used_mb: 1450, tps: 19.9, players: 2 },
+            { timestamp: "2026-08-18T19:00:04Z", cpu_percent: 21.0, ram_used_mb: 1320, tps: 20.0, players: 2 },
+            { timestamp: "2026-08-18T19:00:06Z", cpu_percent: 25.4, ram_used_mb: 1540, tps: 19.8, players: 2 },
+          ]}
+          exposure={null}
+          canConsole
+          onOpenRuntimeInfo={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const card = screen.getByTestId("live-performance-card");
+    const svgs = Array.from(card.querySelectorAll("svg")).filter((svg) => svg.querySelector("polyline"));
+    expect(svgs.length).toBe(3);
+
+    const [cpuSvg, ramSvg] = svgs;
+    expect(Number(cpuSvg.getAttribute("height"))).toBeGreaterThanOrEqual(32);
+    expect(Number(ramSvg.getAttribute("height"))).toBeGreaterThanOrEqual(32);
+
+    const getVerticalTravel = (svg: SVGSVGElement) => {
+      const points = (svg.querySelector("polyline")?.getAttribute("points") ?? "")
+        .trim()
+        .split(/\s+/)
+        .map((pair) => Number(pair.split(",")[1]));
+      return Math.max(...points) - Math.min(...points);
+    };
+
+    // Previously ~2px on an 18px-tall [0,100] / [0,4096] chart; now must be clearly visible (>16px)
+    expect(getVerticalTravel(cpuSvg)).toBeGreaterThan(16);
+    expect(getVerticalTravel(ramSvg)).toBeGreaterThan(16);
+    expect(container).toBeTruthy();
+  });
 });

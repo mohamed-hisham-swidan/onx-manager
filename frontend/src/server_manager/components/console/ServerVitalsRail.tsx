@@ -449,10 +449,9 @@ export function ServerVitalsRail({
           <Sparkline
             data={cpuData}
             color={cpuTone.colorVar}
-            fillColor={cpuTone.fillVar}
-            minDomain={0}
-            maxDomain={Math.max(100, ...cpuData, 100)}
-            height={18}
+            clampMin={0}
+            minSpan={10}
+            height={36}
           />
         </div>
 
@@ -474,10 +473,10 @@ export function ServerVitalsRail({
           <Sparkline
             data={ramData}
             color={ramTone.colorVar}
-            fillColor={ramTone.fillVar}
-            minDomain={0}
-            maxDomain={maxMemoryMb}
-            height={18}
+            clampMin={0}
+            clampMax={maxMemoryMb}
+            minSpan={Math.max(64, maxMemoryMb * 0.08)}
+            height={36}
           />
         </div>
 
@@ -512,16 +511,9 @@ export function ServerVitalsRail({
                   ? "var(--status-warning)"
                   : "var(--status-success)"
             }
-            fillColor={
-              hasLiveTps && currentMetric.tps! < 16
-                ? "var(--status-danger-bg)"
-                : hasLiveTps && currentMetric.tps! < 19.5
-                  ? "var(--status-warning-bg)"
-                  : "var(--status-success-bg)"
-            }
             minDomain={0}
             maxDomain={20}
-            height={18}
+            height={36}
           />
         </div>
         </div>

@@ -296,15 +296,19 @@ export function ServerConsole({
     }
   }, [hasActiveHealthGateUpgrade, queryClient, serverId, refetchHistory]);
 
-  // Clear stale crash/offline console lines immediately when server transitions into starting
+  // Clear stale previous-boot console lines immediately when server transitions into starting
   const sessionRequest = useRef(0);
   const prevServerStatusRef = useRef({ scopeKey: consoleScopeKey, status: serverStatus });
   useEffect(() => {
     const { scopeKey, status: prev } = prevServerStatusRef.current;
     prevServerStatusRef.current = { scopeKey: consoleScopeKey, status: serverStatus };
     if (scopeKey !== consoleScopeKey) return;
-    const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
-    if (wasInactive && serverStatus === "starting") {
+    const enteringNewBoot =
+      prev !== undefined &&
+      prev !== "starting" &&
+      prev !== "upgrading" &&
+      serverStatus === "starting";
+    if (enteringNewBoot) {
       sessionRequest.current++;
       resetForBoot(consoleScopeKey);
       queryClient.setQueryData(queryKeys.console.history(serverId, branch), { lines: [] });

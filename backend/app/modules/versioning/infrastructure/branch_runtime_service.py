@@ -272,6 +272,14 @@ async def _check_branch_boot_ready(
         return False
 
 
+def _as_utc(value: Any) -> _dt.datetime | None:
+    if not isinstance(value, _dt.datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_dt.UTC)
+    return value.astimezone(_dt.UTC)
+
+
 async def reconcile_branch_exits(
     event_bus: EventBus | None, *, runtime_id: str | None = None
 ) -> list[str]:
@@ -349,17 +357,20 @@ async def reconcile_stale_branch_runtimes(
         if require_container_id and not raw_cid:
             continue
 
+        sid = str(row["server_id"])
+        if row.get("status") == "starting" and sid in _branch_starts:
+            # A branch start/resume is actively in-flight for this server;
+            # never reap its container while `docker start` is still executing.
+            continue
+
         if not raw_cid and row.get("status") == "starting":
-            started_at = row.get("started_at") or row.get("created_at")
+            started_at = _as_utc(row.get("started_at") or row.get("created_at"))
             if started_at is not None:
-                if started_at.tzinfo is None:
-                    started_at = started_at.replace(tzinfo=_dt.UTC)
                 if (now - started_at).total_seconds() < grace_seconds:
                     # In-flight export/create — do not reap live starting runtime.
                     continue
 
         bname = str(row.get("branch_name") or "").strip()
-        sid = str(row["server_id"])
         rid = str(row["id"])
         target = raw_cid or (build_branch_container_name(sid, bname, rid) if bname else "")
         if not target:
@@ -385,7 +396,19 @@ async def reconcile_stale_branch_runtimes(
                     parse_rfc3339_timestamp,
                 )
 
-                row["finished_at"] = parse_rfc3339_timestamp(fields[4])
+                finished_at = parse_rfc3339_timestamp(fields[4])
+                row["finished_at"] = finished_at
+                row_started_at = _as_utc(row.get("started_at"))
+                if (
+                    row.get("status") == "starting"
+                    and finished_at is not None
+                    and row_started_at is not None
+                    and _as_utc(finished_at) is not None
+                    and _as_utc(finished_at) < row_started_at
+                ):
+                    # Container's FinishedAt predates the current start/resume attempt:
+                    # docker inspect observed the previous boot's exit before `docker start` ran.
+                    continue
                 if stopped_events is not None:
                     with contextlib.suppress(TimeoutError, OSError):
                         rc_logs, logs = await asyncio.wait_for(
@@ -424,6 +447,15 @@ async def reconcile_stale_branch_runtimes(
             db_rt = await db.get(ServerRuntimeModel, rid)
             if db_rt is None or db_rt.status not in _ACTIVE_BRANCH_RECONCILE_STATUSES:
                 continue
+            # Guard against a concurrent restart/resume that happened while we were
+            # inspecting Docker or awaiting exposure teardown: never clobber a newer boot.
+            db_started = _as_utc(db_rt.started_at)
+            row_started = _as_utc(row.get("started_at"))
+            fin_utc = _as_utc(row.get("finished_at"))
+            if db_started is not None and row_started is not None and db_started > row_started:
+                continue
+            if db_started is not None and fin_utc is not None and fin_utc < db_started:
+                continue
             db_rt.status = new_status
             db_rt.stopped_at = row.get("finished_at") or now
             db_rt.exit_code = exit_code
@@ -441,7 +473,10 @@ async def reconcile_stale_branch_runtimes(
                 br_row = br_res.scalars().first()
                 if br_row is not None and (
                     br_row.active_runtime_id == rid
-                    or br_row.runtime_status in _ACTIVE_BRANCH_RECONCILE_STATUSES
+                    or (
+                        br_row.active_runtime_id is None
+                        and br_row.runtime_status in _ACTIVE_BRANCH_RECONCILE_STATUSES
+                    )
                 ):
                     br_row.runtime_status = new_status
                     if br_row.active_runtime_id == rid:
@@ -454,12 +489,15 @@ async def reconcile_stale_branch_runtimes(
             sid = str(row["server_id"])
             bname = str(row.get("branch_name") or "").strip()
 
+            upd_where = [
+                rt_tbl.c.id == rid,
+                rt_tbl.c.status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES),
+            ]
+            if row.get("started_at") is not None:
+                upd_where.append(rt_tbl.c.started_at == row["started_at"])
             res = await db.execute(
                 rt_tbl.update()
-                .where(
-                    rt_tbl.c.id == rid,
-                    rt_tbl.c.status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES),
-                )
+                .where(*upd_where)
                 .values(
                     status=new_status,
                     stopped_at=row.get("finished_at") or now,
@@ -479,7 +517,10 @@ async def reconcile_stale_branch_runtimes(
                         br_tbl.c.server_id == sid,
                         br_tbl.c.name == bname,
                         (br_tbl.c.active_runtime_id == rid)
-                        | (br_tbl.c.runtime_status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES)),
+                        | (
+                            br_tbl.c.active_runtime_id.is_(None)
+                            & br_tbl.c.runtime_status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES)
+                        ),
                     )
                     .values(
                         runtime_status=new_status,
@@ -1791,6 +1832,8 @@ class BranchRuntimeService:
                 if runtime is None or runtime.server_id != server_id:
                     raise InfrastructureError("Branch runtime no longer exists")
                 runtime.status = "starting"
+                runtime.started_at = _dt.datetime.now(_dt.UTC)
+                runtime.stopped_at = None
                 if cid:
                     runtime.container_id = cid
                 await session.commit()
@@ -2341,9 +2384,19 @@ class BranchRuntimeService:
         if getattr(runtime, "port_set_json", None):
             with contextlib.suppress(Exception):
                 previous_ports = HostPortSet.from_dict(runtime.port_set_json)
+        if previous_ports is None and self.session_factory is not None:
+            with contextlib.suppress(Exception):
+                async with self.session_factory() as _ps:
+                    br_res = await _ps.execute(
+                        select(ServerBranchModel).where(
+                            ServerBranchModel.server_id == request.server_id,
+                            ServerBranchModel.name == request.branch_name,
+                        )
+                    )
+                    br_row = br_res.scalars().first()
+                    if br_row is not None and getattr(br_row, "port_set_json", None):
+                        previous_ports = HostPortSet.from_dict(br_row.port_set_json)
         port_set = request.port_set or previous_ports
-        if port_set is None:
-            raise ValidationError("Stopped runtime missing port set", field="port_set")
 
         container_name = build_branch_container_name(
             request.server_id, request.branch_name, runtime_id
@@ -2370,15 +2423,19 @@ class BranchRuntimeService:
             requested_cpu_cores=request.requested_cpu_cores,
             max_concurrent_branch_runs=request.max_concurrent_branch_runs,
             port_set=port_set,
+            allocate_ports=port_set is None,
             check_os_ports=request.check_os_ports,
             data_template_id=runtime.data_template_id,
             allow_public_test_join=request.allow_public_test_join,
             export_path=str(export_root),
             resume=True,
         )
+        if decision.port_set is None:
+            raise ValidationError("Stopped runtime missing port set", field="port_set")
         port_conflict = decision.port_set != port_set
         if port_conflict:
-            release_port_set(port_set)
+            if port_set is not None:
+                release_port_set(port_set)
             port_set = decision.port_set
 
         # Re-lock worktree while container is running.
@@ -2834,6 +2891,24 @@ class BranchRuntimeService:
         saved_template = None
         exit_code = None
         oom_killed = False
+        if not emergency and self.session_factory is not None:
+            with contextlib.suppress(Exception):
+                async with self.session_factory() as session:
+                    rt_stopping = await session.get(ServerRuntimeModel, rid)
+                    if rt_stopping is not None and rt_stopping.status in ("starting", "running"):
+                        rt_stopping.status = "stopping"
+                        from sqlalchemy import update as _upd_stop
+
+                        await session.execute(
+                            _upd_stop(ServerBranchModel)
+                            .where(
+                                ServerBranchModel.server_id == server_id,
+                                ServerBranchModel.name == branch_name,
+                                ServerBranchModel.active_runtime_id == rid,
+                            )
+                            .values(runtime_status="stopping")
+                        )
+                        await session.commit()
         try:
             if not emergency:
                 # docker stop
@@ -3477,22 +3552,40 @@ class BranchRuntimeService:
         runtime_id_val = runtime.id
         container_name = build_branch_container_name(server_id, branch_name, runtime.id)
         args = ["logs", "--tail", str(tail) if tail is not None else "all"]
-        if tail is None and runtime.started_at:
-            started = runtime.started_at
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=_dt.UTC)
-            args.extend(["--since", started.isoformat()])
+        is_active = getattr(runtime, "status", None) in ("starting", "running")
+        since_dt: _dt.datetime | None = None
+        if tail is None or is_active:
+            from app.modules.server.infrastructure.signal_detection import (
+                filter_lines_since,
+                format_rfc3339_utc,
+                parse_rfc3339_timestamp,
+            )
+
+            if is_active:
+                with contextlib.suppress(Exception):
+                    rc_st, out_st = await self.docker_runner(
+                        ["inspect", "-f", "{{.State.StartedAt}}", container_name]
+                    )
+                    if rc_st == 0 and out_st:
+                        since_dt = parse_rfc3339_timestamp(str(out_st).strip())
+            if since_dt is None and runtime.started_at:
+                since_dt = _as_utc(runtime.started_at)
+            if since_dt is not None:
+                args.extend(["--timestamps", "--since", format_rfc3339_utc(since_dt)])
         rc, out = await self.docker_runner([*args, container_name])
         if rc != 0:
             raise InfrastructureError(
                 f"Failed to read container logs for branch '{branch_name}'"
             )
+        lines = out.splitlines() if out else []
+        if since_dt is not None:
+            lines = filter_lines_since(lines, since_dt)
         return {
             "server_id": server_id,
             "branch_name": branch_name,
             "runtime_id": runtime_id_val,
             "container_name": container_name,
-            "lines": out.splitlines() if out else [],
+            "lines": lines,
         }
 
     async def send_branch_console_command(

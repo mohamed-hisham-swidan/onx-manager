@@ -3941,7 +3941,7 @@ async def reconcile_orphan_playit_tunnels(
         resolved_secret = secret_hex
         orphan_exposure_ids: list[str] = []
         orphan_server_ids: set[str] = set()
-        live_target_ids: set[str] = set()
+        live_target_tunnel_ids: dict[str, str | None] = {}
         live_tunnel_ids: set[str] = set()
         live_panel_name: str | None = None
         live_panel_tunnel_id: str | None = None
@@ -3979,7 +3979,7 @@ async def reconcile_orphan_playit_tunnels(
                     continue
                 for target in exp.targets:
                     if target.id:
-                        live_target_ids.add(str(target.id))
+                        live_target_tunnel_ids[str(target.id)] = target.playit_tunnel_id
                     if target.playit_tunnel_id:
                         live_tunnel_ids.add(str(target.playit_tunnel_id))
 
@@ -4000,6 +4000,37 @@ async def reconcile_orphan_playit_tunnels(
                     client, resolved_secret, include_list=True
                 )
                 route_prefix = f"{IDENTITY.temp_prefix_new}route-"
+                agent_tunnels = [
+                    t
+                    for t in inventory.tunnels
+                    if t.id
+                    and not (
+                        t.agent_id
+                        and inventory.agent_id
+                        and t.agent_id != inventory.agent_id
+                    )
+                ]
+                inventory_ids = {t.id for t in agent_tunnels}
+
+                # Compute the exact set of remote tunnel IDs protected by live
+                # targets. When a target's stored tunnel ID is alive in the
+                # inventory, protect ONLY that ID so duplicate tunnels sharing
+                # the same managed name are eligible for cleanup. When the
+                # stored ID is absent/None, protect only the single canonical
+                # newest matching tunnel so reconciliation can adopt it.
+                protected_tunnel_ids: set[str] = set()
+                fallback_protected_by_name: dict[str, str] = {}
+                for target_id, tracked_tid in live_target_tunnel_ids.items():
+                    if tracked_tid and tracked_tid in inventory_ids:
+                        protected_tunnel_ids.add(tracked_tid)
+                    else:
+                        route_name = f"{route_prefix}{target_id}"
+                        candidates = [t for t in agent_tunnels if (t.name or "") == route_name]
+                        if candidates:
+                            chosen = _select_canonical_playit_tunnel(candidates)
+                            protected_tunnel_ids.add(chosen.id)
+                            fallback_protected_by_name[route_name] = chosen.id
+
                 deleted_allocated = 0
                 deleted_pending = 0
                 untracked_left = 0
@@ -4012,15 +4043,14 @@ async def reconcile_orphan_playit_tunnels(
                         and tunnel.agent_id != inventory.agent_id
                     ):
                         continue
-                    if tunnel.id in live_tunnel_ids or tunnel.id == live_panel_tunnel_id:
+                    if (
+                        tunnel.id in protected_tunnel_ids
+                        or tunnel.id in live_tunnel_ids
+                        or tunnel.id == live_panel_tunnel_id
+                    ):
                         continue
                     name = tunnel.name or ""
                     if name and name == live_panel_name:
-                        continue
-                    if (
-                        name.startswith(route_prefix)
-                        and name[len(route_prefix) :] in live_target_ids
-                    ):
                         continue
                     if not _is_managed_playit_name(name):
                         untracked_left += 1
@@ -4041,17 +4071,44 @@ async def reconcile_orphan_playit_tunnels(
                                 panel = await SQLPanelExposureRepository(fresh).get()
                                 existing = await fresh.scalars(_sa_select(ServerModel.id))
                                 owners = {str(sid) for sid in existing}
-                                if any(
-                                    target.playit_tunnel_id == tunnel.id
-                                    or _managed_target_name(target) == name
-                                    for row in rows if str(row.server_id) in owners
-                                    for target in row.targets
-                                ) or (
-                                    panel.method == PanelExposureMethod.PLAYIT_HTTP
-                                    and panel.desired_state == DesiredState.ENABLED
-                                    and (panel.playit_tunnel_id == tunnel.id
-                                         or name == f"{IDENTITY.temp_prefix_new}panel-{panel.id}")
-                                ):
+
+                                def _is_protected_in_fresh(
+                                    tid: str = tunnel.id,
+                                    tname: str = name,
+                                    fresh_rows=rows,
+                                    fresh_owners=owners,
+                                    fresh_panel=panel,
+                                ) -> bool:
+                                    for row in fresh_rows:
+                                        if str(row.server_id) not in fresh_owners:
+                                            continue
+                                        for target in row.targets:
+                                            if target.playit_tunnel_id == tid:
+                                                return True
+                                            if _managed_target_name(target) != tname:
+                                                continue
+                                            # If this target already points to a different
+                                            # verified-alive tunnel in the same inventory,
+                                            # this tunnel is a duplicate and must be swept.
+                                            if (
+                                                target.playit_tunnel_id
+                                                and target.playit_tunnel_id in inventory_ids
+                                            ):
+                                                continue
+                                            chosen_id = fallback_protected_by_name.get(tname)
+                                            if chosen_id is None or chosen_id == tid:
+                                                return True
+                                    return bool(
+                                        fresh_panel.method == PanelExposureMethod.PLAYIT_HTTP
+                                        and fresh_panel.desired_state == DesiredState.ENABLED
+                                        and (
+                                            fresh_panel.playit_tunnel_id == tid
+                                            or tname
+                                            == f"{IDENTITY.temp_prefix_new}panel-{fresh_panel.id}"
+                                        )
+                                    )
+
+                                if _is_protected_in_fresh():
                                     continue
                             deleted_ok = bool(
                                 await client.delete_tunnel(resolved_secret, tunnel.id)
@@ -4157,9 +4214,31 @@ async def reconcile_orphan_playit_tunnels(
 cleanup_orphan_playit_tunnels = reconcile_orphan_playit_tunnels
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _select_canonical_playit_tunnel(candidates: list[PlayitTunnelDto]) -> PlayitTunnelDto:
+    """Pick the single canonical tunnel among matches: allocated first, then newest."""
+    return max(
+        candidates,
+        key=lambda t: (
+            not t.is_pending and not t.is_disabled and bool(t.display_address),
+            not t.is_disabled,
+            t.created_at or "",
+            t.id or "",
+        ),
+    )
+
+
 async def _reconcile_playit_tunnels() -> None:
-    """Periodically check playit.gg for pending tunnels and auto-adopt discovered ones."""
+    """Reconcile playit.gg inventory against persisted targets and heal drift."""
     try:
+        pre_snapshot_targets: dict[
+            str, tuple[str | None, str | None, ExposureStatus, datetime | None]
+        ] = {}
         async with UnitOfWork() as uow:
             agent_repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await agent_repo.get()
@@ -4172,8 +4251,22 @@ async def _reconcile_playit_tunnels() -> None:
             except Exception:
                 return
 
+            for pre_exp in await SQLServerExposureRepository(uow.session).list_playit_enabled():
+                for pre_target in pre_exp.targets:
+                    if pre_target.id:
+                        pre_snapshot_targets[pre_target.id] = (
+                            pre_target.playit_tunnel_id,
+                            pre_target.public_address,
+                            pre_target.status,
+                            _as_utc(pre_target.updated_at),
+                        )
+
         api_client = PlayitApiClient()
-        rundata = await api_client.get_rundata(secret_hex)
+        snapshot_started_at = datetime.now(UTC)
+        inventory = await _fetch_playit_inventory(api_client, secret_hex, include_list=True)
+        tunnels_by_id = {t.id: t for t in inventory.tunnels if t.id}
+        duplicate_tunnel_ids: list[str] = []
+
         async with _credential_transition(), UnitOfWork() as uow:
             current_agent = await SQLHostAgentRepository(uow.session).get()
             if current_agent.secret_ciphertext != agent.secret_ciphertext:
@@ -4186,13 +4279,14 @@ async def _reconcile_playit_tunnels() -> None:
                 and (panel.status != ExposureStatus.ACTIVE or not panel.playit_tunnel_id)
             ):
                 _active_host, internal_port = get_active_panel_bind()
-                for t in rundata.tunnels:
+                for t in inventory.tunnels:
                     if (
                         t.name == f"{IDENTITY.temp_prefix_new}panel-{panel.id}"
                         and t.local_port == internal_port
                         and _playit_port_type_matches(t.port_type, "tcp")
                         and t.id
                         and t.display_address
+                        and not t.is_pending
                         and not t.is_disabled
                     ):
                         addr = t.display_address
@@ -4204,36 +4298,136 @@ async def _reconcile_playit_tunnels() -> None:
                         await panel_repo.save(panel)
                         break
 
-            # Reconcile Server Exposures
+            # Reconcile Server Exposures (including ACTIVE targets for drift healing)
             server_repo = SQLServerExposureRepository(uow.session)
             exposures = await server_repo.list_playit_enabled()
             for exposure in exposures:
                 changed = False
                 for target in exposure.targets:
-                    if target.error_code == PENDING_START_CODE:
-                        continue
-                    if target.status != ExposureStatus.DISABLED and (
-                        target.status != ExposureStatus.ACTIVE or not target.playit_tunnel_id
+                    if (
+                        target.error_code == PENDING_START_CODE
+                        or target.status == ExposureStatus.DISABLED
                     ):
-                        for t in rundata.tunnels:
-                            if (
-                                t.name == _managed_target_name(target)
-                                and t.local_port == target.local_port
-                                and _playit_port_type_matches(t.port_type, target.protocol)
-                                and t.id
-                                and t.display_address
-                                and not t.is_disabled
-                            ):
-                                target.playit_tunnel_id = t.id
-                                target.mark_active(t.display_address)
-                                changed = True
+                        continue
+                    # Never apply a snapshot taken before this target was created or mutated.
+                    target_updated = _as_utc(target.updated_at)
+                    if target_updated is not None and target_updated > snapshot_started_at:
+                        continue
+                    current_state = (
+                        target.playit_tunnel_id,
+                        target.public_address,
+                        target.status,
+                        target_updated,
+                    )
+                    if target.id and pre_snapshot_targets.get(target.id) != current_state:
+                        continue
 
-                                break
+                    owner_name = _managed_target_name(target)
+                    stored_id = target.playit_tunnel_id
+                    if stored_id and stored_id in tunnels_by_id:
+                        live = tunnels_by_id[stored_id]
+                        if not live.is_pending and not live.is_disabled and live.display_address:
+                            if (
+                                target.status != ExposureStatus.ACTIVE
+                                or target.public_address != live.display_address
+                            ):
+                                target.mark_active(live.display_address)
+                                changed = True
+                        elif live.disabled_reason == "over-port-limit":
+                            if (
+                                target.status != ExposureStatus.ERROR
+                                or target.error_code != "PLAYIT_ALLOCATION_FULL"
+                            ):
+                                target.mark_error(
+                                    code="PLAYIT_ALLOCATION_FULL",
+                                    message="playit.gg tunnel allocation limit reached.",
+                                )
+                                changed = True
+                        else:
+                            if target.status == ExposureStatus.ACTIVE or target.public_address:
+                                target.set_public_address(None)
+                                target.mark_starting()
+                                target.set_error(
+                                    "PLAYIT_TUNNEL_CREATION_PENDING",
+                                    "Tunnel exists on playit.gg but is not allocated yet.",
+                                )
+                                changed = True
+                        for other in inventory.tunnels:
+                            if (
+                                other.id
+                                and other.id != stored_id
+                                and other.name == owner_name
+                            ):
+                                duplicate_tunnel_ids.append(other.id)
+                        continue
+
+                    # Stored tunnel ID is None or absent from the fresh inventory.
+                    matching = [
+                        t
+                        for t in inventory.tunnels
+                        if t.name == owner_name
+                        and t.id
+                        and (t.local_port == target.local_port or t.local_port == 0)
+                        and _playit_port_type_matches(t.port_type, target.protocol)
+                    ]
+                    allocated = [
+                        t
+                        for t in matching
+                        if not t.is_pending and not t.is_disabled and t.display_address
+                    ]
+                    if allocated:
+                        chosen = _select_canonical_playit_tunnel(allocated)
+                        target.playit_tunnel_id = chosen.id
+                        target.mark_active(chosen.display_address)
+                        changed = True
+                        for other in matching:
+                            if other.id and other.id != chosen.id:
+                                duplicate_tunnel_ids.append(other.id)
+                    elif matching:
+                        chosen = _select_canonical_playit_tunnel(matching)
+                        target.playit_tunnel_id = chosen.id
+                        if chosen.disabled_reason == "over-port-limit":
+                            target.mark_error(
+                                code="PLAYIT_ALLOCATION_FULL",
+                                message="playit.gg tunnel allocation limit reached.",
+                            )
+                        else:
+                            target.set_public_address(None)
+                            target.mark_starting()
+                            target.set_error(
+                                "PLAYIT_TUNNEL_CREATION_PENDING",
+                                "Tunnel exists on playit.gg but is not allocated yet.",
+                            )
+                        changed = True
+                        for other in matching:
+                            if other.id and other.id != chosen.id:
+                                duplicate_tunnel_ids.append(other.id)
+                    elif (
+                        target.status == ExposureStatus.ACTIVE
+                        or target.playit_tunnel_id
+                        or target.public_address
+                    ):
+                        target.playit_tunnel_id = None
+                        target.set_public_address(None)
+                        target.mark_error(
+                            code="PLAYIT_TUNNEL_MISSING",
+                            message=(
+                                "The playit.gg tunnel for this target was not found remotely. "
+                                "Click Reconcile or re-enable exposure to recreate it."
+                            ),
+                        )
+                        changed = True
+
                 if changed:
                     _fold_aggregate(exposure)
                     await server_repo.save(exposure)
 
             await uow.commit()
+
+        if duplicate_tunnel_ids:
+            unique_dups = list(dict.fromkeys(duplicate_tunnel_ids))
+            await _delete_playit_tunnel_ids(api_client, secret_hex, unique_dups)
+
         await reconcile_orphan_playit_tunnels(secret_hex=secret_hex, api_client=api_client)
     except Exception as exc:
         logger.debug("Playit background tunnel reconciliation skipped/failed: %s", exc)
@@ -4555,6 +4749,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
             agent_repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await agent_repo.get()
 
+            playit_sync_exposures: list[ServerExposure] = []
             exposures = await repo.list()
             for exposure in exposures:
                 is_branch_enabled = exposure.branch_name != "main" and (
@@ -4577,6 +4772,12 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                     ):
                         continue
                 if (
+                    exposure.desired_state == DesiredState.ENABLED
+                    and exposure.method == ExposureMethod.PLAYIT
+                    and not _is_pending_start(exposure)
+                ):
+                    playit_sync_exposures.append(exposure)
+                elif (
                     exposure.desired_state == DesiredState.ENABLED
                     and exposure.method == ExposureMethod.PORT_FORWARD
                 ):
@@ -4651,39 +4852,90 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                 await agent_repo.save(agent)
 
             supervisor = get_playit_supervisor()
-            if (
-                desired_running
-                and agent.is_claimed
-                and agent.secret_ciphertext
-                and not supervisor.is_running
-            ):
+            if desired_running and agent.is_claimed and agent.secret_ciphertext:
+                if not supervisor.is_running:
 
-                def _make_reconcile_playit(ctext=agent.secret_ciphertext):
+                    def _make_reconcile_playit(ctext=agent.secret_ciphertext):
+                        async def _act():
+                            sup = get_playit_supervisor()
+                            if sup.is_running:
+                                return
+                            try:
+                                async with _playit_supervisor_lock():
+                                    async with UnitOfWork() as fresh:
+                                        live = await SQLHostAgentRepository(fresh.session).get()
+                                        if live.secret_ciphertext != ctext or not (
+                                            await compute_desired_agent_running(fresh.session)
+                                        ):
+                                            return
+                                    secret_bytes = _panel_encryption().decrypt(ctext)
+                                    await sup.start(
+                                        secret_bytes,
+                                        on_status=_persist_playit_status,
+                                        on_secret=_handle_playit_claimed_secret,
+                                        on_reconcile=_reconcile_playit_tunnels,
+                                    )
+                            except Exception:
+                                logger.exception("Failed to decrypt secret on reconcile")
+
+                        return _act
+
+                    post_commit.append(_make_reconcile_playit())
+
+                def _make_reconcile_playit_targets(
+                    ctext=agent.secret_ciphertext,
+                    exps=tuple(playit_sync_exposures),
+                ):
                     async def _act():
-                        sup = get_playit_supervisor()
-                        if sup.is_running:
+                        await _reconcile_playit_tunnels()
+                        if not exps:
                             return
                         try:
-                            async with _playit_supervisor_lock():
-                                async with UnitOfWork() as fresh:
-                                    live = await SQLHostAgentRepository(fresh.session).get()
-                                    if live.secret_ciphertext != ctext or not (
-                                        await compute_desired_agent_running(fresh.session)
-                                    ):
-                                        return
-                                secret_bytes = _panel_encryption().decrypt(ctext)
-                                await sup.start(
-                                    secret_bytes,
-                                    on_status=_persist_playit_status,
-                                    on_secret=_handle_playit_claimed_secret,
-                                    on_reconcile=_reconcile_playit_tunnels,
-                                )
+                            secret_bytes = _panel_encryption().decrypt(ctext)
                         except Exception:
-                            logger.exception("Failed to decrypt secret on reconcile")
+                            return
+                        for exp in exps:
+
+                            async def _sync_if_missing(exp_ref=exp, s=secret_bytes):
+                                async with UnitOfWork() as check_uow:
+                                    live_exp = await SQLServerExposureRepository(
+                                        check_uow.session
+                                    ).get(exp_ref.server_id, branch_name=exp_ref.branch_name)
+                                if (
+                                    live_exp is None
+                                    or live_exp.desired_state != DesiredState.ENABLED
+                                    or live_exp.method != ExposureMethod.PLAYIT
+                                    or _is_pending_start(live_exp)
+                                ):
+                                    return
+                                needs_sync = any(
+                                    t.status != ExposureStatus.DISABLED
+                                    and t.error_code != PENDING_START_CODE
+                                    and (
+                                        t.status != ExposureStatus.ACTIVE
+                                        or not t.playit_tunnel_id
+                                        or not t.public_address
+                                    )
+                                    for t in live_exp.targets
+                                )
+                                if not needs_sync:
+                                    return
+                                async with _provider_io(live_exp):
+                                    await _sync_server_playit_targets(
+                                        live_exp.server_id, live_exp, s
+                                    )
+                                _fold_aggregate(live_exp)
+                                async with UnitOfWork() as save_uow:
+                                    await SQLServerExposureRepository(save_uow.session).save(
+                                        live_exp
+                                    )
+                                    await save_uow.commit()
+
+                            await _RouteWork(exp).guard(_sync_if_missing)()
 
                     return _act
 
-                post_commit.append(_make_reconcile_playit())
+                post_commit.append(_make_reconcile_playit_targets())
             elif not desired_running and supervisor.is_running:
                 post_commit.append(lambda: _stop_playit_supervisor_if_idle())
 
@@ -5118,6 +5370,7 @@ def _target_payload(
         "status": target.status.value,
         "error_code": target.error_code,
         "error_message": target.error_message,
+        "updated_at": target.updated_at.isoformat() if target.updated_at else None,
     }
 
 

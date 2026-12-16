@@ -303,6 +303,10 @@ class PlayitAgentSupervisor:
         task.add_done_callback(self._background_tasks.discard)
         return task
 
+    def schedule_reconcile(self) -> None:
+        """Public non-blocking trigger for throttled remote tunnel reconciliation."""
+        self._schedule_reconcile()
+
     def _schedule_reconcile(self) -> None:
         """Run remote reconciliation in the background (single-flight, throttled).
 

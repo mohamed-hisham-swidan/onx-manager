@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import ipaddress
 import socket
 from datetime import UTC, datetime
@@ -262,6 +263,45 @@ async def _java_endpoint(host: str, port: int | None) -> tuple[str, int]:
 
 
 _RUNNING_SERVER_STATUSES = {"running", "online"}
+_PLAYIT_DNS_PENDING_WINDOW_SECONDS = 180.0
+
+
+def _is_within_playit_dns_pending_window(result: dict, now: datetime) -> bool:
+    """Return True while a newly updated PlayIt target is still within DNS propagation grace."""
+    targets = result.get("targets") or []
+    java_target = next(
+        (
+            t
+            for t in targets
+            if t.get("service_type") == "java" and t.get("protocol") == "tcp"
+        ),
+        None,
+    )
+    raw_updated = (java_target or {}).get("updated_at")
+    if raw_updated is None:
+        return True
+    parsed: datetime | None = None
+    if isinstance(raw_updated, datetime):
+        parsed = raw_updated
+    elif isinstance(raw_updated, str) and raw_updated.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_updated.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    if parsed is None:
+        return True
+    parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return (now - parsed).total_seconds() <= _PLAYIT_DNS_PENDING_WINDOW_SECONDS
+
+
+def _trigger_playit_reconcile_nonblocking() -> None:
+    """Schedule a throttled background PlayIt reconcile without blocking the probe response."""
+    with contextlib.suppress(Exception):
+        from app.modules.exposure.infrastructure.playit_agent import get_playit_supervisor
+
+        supervisor = get_playit_supervisor()
+        if supervisor.is_running:
+            supervisor.schedule_reconcile()
 
 
 def _probe_server_running(result: dict) -> bool | None:
@@ -428,12 +468,33 @@ async def get_server_exposure(
                         asyncio.to_thread(_resolve_public_probe_ip, host), timeout=2
                     )
                 except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
-                    observation.update(
-                        state="tunnel_starting", probe_reason="dns_pending",
-                        summary="Waiting for the PlayIt DNS record to propagate.",
-                        detail="Try again after the Minecraft service record is published.",
-                        target_address=handshake_host,
-                    )
+                    now_utc = datetime.now(UTC)
+                    if _is_within_playit_dns_pending_window(result, now_utc):
+                        observation.update(
+                            state="tunnel_starting",
+                            probe_reason="dns_pending",
+                            summary="Waiting for the PlayIt DNS record to propagate.",
+                            detail="Try again after the Minecraft service record is published.",
+                            target_address=handshake_host,
+                        )
+                    else:
+                        _trigger_playit_reconcile_nonblocking()
+                        observation.update(
+                            reachable=False,
+                            state="unreachable",
+                            probe_reason="dns_not_found",
+                            summary=(
+                                "The PlayIt DNS record could not be found. "
+                                "The tunnel may be stale or removed — click Reconcile to re-sync."
+                            ),
+                            detail=(
+                                "DNS lookup for the assigned PlayIt hostname returned no record "
+                                "after the propagation window elapsed. A background reconcile "
+                                "has been triggered."
+                            ),
+                            error="The PlayIt DNS record could not be found.",
+                            target_address=handshake_host,
+                        )
                     return ServerExposureResponse(**{**result, "reachability": observation})
                 except (TimeoutError, dns.exception.Timeout):
                     lookup_error = "DNS lookup timed out. No connection was made."
