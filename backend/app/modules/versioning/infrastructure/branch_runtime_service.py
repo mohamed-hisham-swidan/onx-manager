@@ -365,10 +365,9 @@ async def reconcile_stale_branch_runtimes(
 
         if not raw_cid and row.get("status") == "starting":
             started_at = _as_utc(row.get("started_at") or row.get("created_at"))
-            if started_at is not None:
-                if (now - started_at).total_seconds() < grace_seconds:
-                    # In-flight export/create — do not reap live starting runtime.
-                    continue
+            if started_at is not None and (now - started_at).total_seconds() < grace_seconds:
+                # In-flight export/create — do not reap live starting runtime.
+                continue
 
         bname = str(row.get("branch_name") or "").strip()
         rid = str(row["id"])

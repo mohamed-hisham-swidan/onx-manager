@@ -199,7 +199,7 @@ Use a cancellable watchdog or clear the timeout in `finally` when waiting for a 
 Use the backend environment for `python3 scripts/repo-checks.py` (defaults to `invariants`). The runner checks dependencies against `backend/pyproject.toml` and runs the first seven gates; Compose is separate.
 
 1. **DB Compatibility Floor** (`scripts/check-db-revision`): the sole migration head must equal the startup floor (`b1e2100000039`). No live DB is opened.
-2. **Route/Permission Contract** (`scripts/check-route-contract`): 226/226 routes (225 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
+2. **Route/Permission Contract** (`scripts/check-route-contract`): 227/227 routes (226 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
 3. **Ruff Baseline** (`scripts/check-ruff-baseline`): no new violations and no stale allowances.
 4. **Version Propagation** (`scripts/check-version-propagation`): backend project, npm manifests and lockfile roots, and the real settings API version agree.
 5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): tracked PowerShell scripts start with the expected BOM; this is not a Windows parser test.

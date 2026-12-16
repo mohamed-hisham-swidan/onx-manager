@@ -51,6 +51,7 @@ from app.modules.exposure.application import (
     RemoveCredentialsCommand,
     RemoveServerExposureCommand,
     ResetAgentCommand,
+    RestartAgentCommand,
     SetPanelExposureCommand,
     SetServerExposureCommand,
     StopAllExposuresCommand,
@@ -89,6 +90,15 @@ async def reset_agent(
     current_user: dict = Depends(require_owner()),  # noqa: B008
 ) -> AgentStatusResponse:
     result = await command_bus.send(ResetAgentCommand(actor_id=current_user.get("user_id", "")))
+    return AgentStatusResponse(**check_command_result(result))
+
+
+@router.post("/exposure/agent/restart", response_model=AgentStatusResponse)
+async def restart_agent(
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
+    current_user: dict = Depends(require_permission("exposure.credentials.manage")),  # noqa: B008
+) -> AgentStatusResponse:
+    result = await command_bus.send(RestartAgentCommand(actor_id=current_user.get("user_id", "")))
     return AgentStatusResponse(**check_command_result(result))
 
 

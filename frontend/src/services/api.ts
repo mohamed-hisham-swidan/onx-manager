@@ -1456,6 +1456,10 @@ export function createApiClient(
       request<AgentStatusResponse>("/api/v1/exposure/agent/reset", {
         method: "POST",
       }),
+    restartAgent: () =>
+      request<AgentStatusResponse>("/api/v1/exposure/agent/restart", {
+        method: "POST",
+      }),
 
     // Server Exposure & Targets
     getServerExposure: (

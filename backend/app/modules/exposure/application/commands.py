@@ -2763,6 +2763,56 @@ class ResetAgentCommand(Command):
     force: bool = False
 
 
+class RestartAgentCommand(Command):
+    idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
+    actor_id: str = ""
+
+
+class RestartAgentHandler(CommandHandler[RestartAgentCommand]):
+    """Restart the shared playit.gg host agent without resetting credentials or tunnels."""
+
+    def __init__(self, event_bus: EventBus) -> None:
+        self._event_bus = event_bus
+
+    async def handle(self, _command: RestartAgentCommand) -> CommandResult:
+        async with _playit_supervisor_lock():
+            async with UnitOfWork(self._event_bus) as uow:
+                repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
+                agent = await repo.get()
+                if not agent.is_claimed or not agent.secret_ciphertext:
+                    raise ConflictError(
+                        "playit.gg host agent is not claimed; claim the agent before restarting."
+                    )
+                try:
+                    secret_bytes = _panel_encryption().decrypt(agent.secret_ciphertext)
+                except Exception as exc:
+                    raise ConflictError(
+                        "Stored playit.gg agent credentials could not be decrypted; "
+                        "reset and re-claim the agent."
+                    ) from exc
+
+            supervisor = get_playit_supervisor()
+            await supervisor.restart(
+                secret_bytes,
+                on_status=_persist_playit_status,
+                on_secret=_handle_playit_claimed_secret,
+                on_reconcile=_reconcile_playit_tunnels,
+            )
+
+            async with UnitOfWork(self._event_bus) as uow:
+                repo = SQLHostAgentRepository(uow.session)
+                refreshed = await repo.get()
+                payload = _agent_payload(refreshed)
+                if supervisor.status == ExposureStatus.STARTING:
+                    payload["process_status"] = AgentProcessStatus.STARTING.value
+                elif supervisor.status == ExposureStatus.ACTIVE:
+                    payload["process_status"] = AgentProcessStatus.RUNNING.value
+                elif supervisor.status == ExposureStatus.ERROR:
+                    payload["process_status"] = AgentProcessStatus.ERROR.value
+
+        return CommandResult(success=True, data=payload)
+
+
 class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
     """Reset the host agent (route #3). Clears secret; targets → CLAIM_REQUIRED."""
 

@@ -93,6 +93,7 @@ export function PanelExposureSection() {
   const [isConfirmDisableOpen, setIsConfirmDisableOpen] = useState(false);
   const [isRotatingToken, setIsRotatingToken] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
+  const [isRestartingAgent, setIsRestartingAgent] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
   const [cleanupError, setCleanupError] = useState("");
   const [isCredentialsModalOpen, setIsCredentialsModalOpen] = useState(false);
@@ -178,6 +179,20 @@ export function PanelExposureSection() {
       return;
     }
     await executeGenerateClaim(action);
+  };
+
+  const handleRestartAgent = async () => {
+    try {
+      setIsRestartingAgent(true);
+      await api.restartAgent();
+      await Promise.all([refetch(), refetchAgent?.()]);
+      toast("success", "Agent Restarted", "Playit host agent restarted to re-establish tunnels.");
+    } catch (err: unknown) {
+      const msg = err instanceof Error && err.message.trim() ? err.message : "Failed to restart agent";
+      toast("error", "Restart Failed", msg);
+    } finally {
+      setIsRestartingAgent(false);
+    }
   };
 
   const handleResetAgent = async () => {
@@ -956,6 +971,8 @@ export function PanelExposureSection() {
               cleanupError={cleanupError}
               onGenerateClaim={handleGenerateClaim}
               isGenerating={isGeneratingClaim}
+              onRestartAgent={handleRestartAgent}
+              isRestarting={isRestartingAgent}
               onResetAgent={handleResetAgent}
               isResetting={isResettingAgent}
               title="playit.gg Panel Tunnel"

@@ -289,6 +289,7 @@ route_permissions:
   "GET /api/v1/exposure/agent": {permission: "exposure.credentials.manage", status: enforced, note: "host agent status; never returns secrets"}
   "POST /api/v1/exposure/agent/claim": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); generates claim code"}
   "POST /api/v1/exposure/agent/reset": {permission: "owner", status: enforced, note: "Owner-only via require_owner()"}
+  "POST /api/v1/exposure/agent/restart": {permission: "exposure.credentials.manage", status: enforced, note: "Restart shared playit.gg host agent without clearing credentials or tunnels"}
   "POST /api/v1/exposure/agent/reconcile": {permission: "exposure.credentials.manage", status: enforced}
   "POST /api/v1/exposure/stop-all": {permission: "owner", status: enforced, note: "Owner-only via require_owner()"}
   "POST /api/v1/exposure/credentials/remove": {permission: "owner", status: enforced, note: "Owner-only via require_owner()"}

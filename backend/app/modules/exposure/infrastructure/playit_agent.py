@@ -47,6 +47,7 @@ SIGKILL_WAIT_SECONDS = 3.0
 # exchange wait is bounded so an abandoned claim never waits forever.
 CLAIM_WAIT_SECONDS = 600
 RECONCILE_INTERVAL_SECONDS = 30.0
+SLEEP_RESUME_THRESHOLD_SECONDS = 15.0
 
 # Regex patterns for playit claim links, secret keys, and auth errors.
 # The installed agent prints the claim link line first, then the raw issued
@@ -183,6 +184,57 @@ async def generate_playit_claim_code(*, timeout: float = 10.0) -> tuple[str, str
 
 def is_windows() -> bool:
     return sys.platform == "win32"
+
+
+def _monotonic_boottime() -> float | None:
+    """Return CLOCK_BOOTTIME (includes suspend time) where supported, else None."""
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock_id is None:
+        return None
+    try:
+        return time.clock_gettime(clock_id)
+    except OSError:
+        return None
+
+
+def _wall_clock() -> float | None:
+    """Return wall-clock seconds when available (safe if ``time`` is partially mocked)."""
+    wall_fn = getattr(time, "time", None)
+    if not callable(wall_fn):
+        return None
+    return float(wall_fn())
+
+
+def _detect_suspend_duration(
+    *,
+    prev_mono: float,
+    now_mono: float,
+    prev_boot: float | None,
+    now_boot: float | None,
+    prev_wall: float | None,
+    now_wall: float | None,
+    expected_interval: float,
+    threshold: float = SLEEP_RESUME_THRESHOLD_SECONDS,
+) -> float | None:
+    """Detect system sleep/suspend gaps across a monitor loop sleep interval.
+
+    On Linux, ``CLOCK_BOOTTIME`` advances during suspend while ``CLOCK_MONOTONIC``
+    pauses, giving an NTP-immune suspend duration. On platforms without
+    ``CLOCK_BOOTTIME``, falls back to comparing wall-clock vs monotonic delta
+    and monotonic overshoot beyond ``expected_interval``.
+    """
+    mono_delta = max(0.0, now_mono - prev_mono)
+    if prev_boot is not None and now_boot is not None:
+        suspend_gap = (now_boot - prev_boot) - mono_delta
+        return suspend_gap if suspend_gap >= threshold else None
+    wall_gap = (
+        (now_wall - prev_wall) - mono_delta
+        if prev_wall is not None and now_wall is not None
+        else 0.0
+    )
+    mono_overshoot = mono_delta - max(0.0, expected_interval)
+    gap = max(wall_gap, mono_overshoot)
+    return gap if gap >= threshold else None
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -630,14 +682,40 @@ class PlayitAgentSupervisor:
         on_reconcile: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Restart supervisor with a fresh secret or claim."""
+        effective_secret = secret if secret is not None else self._current_secret_bytes
         await self.stop()
         await self.start(
-            secret=secret,
+            secret=effective_secret,
             claim_code=claim_code,
             on_status=on_status or self._on_status,
             on_secret=on_secret or self._on_secret,
             on_reconcile=on_reconcile or self._on_reconcile,
         )
+
+    async def _restart_after_suspend(self, suspend_seconds: float) -> None:
+        """Respawn playitd in-place after OS sleep/resume to clear stale UDP sessions."""
+        async with self._lifecycle_lock:
+            if self._stop_event.is_set() or self._current_secret_bytes is None:
+                return
+            logger.warning(
+                "System suspend/resume detected (slept ~%.1fs); restarting playit agent "
+                "to re-establish tunnel session",
+                suspend_seconds,
+            )
+            await self._terminate_process()
+            self._cleanup_pid_file()
+            self._cleanup_socket_file()
+            self._healthy_probe_streak = 0
+            self._restart_count = 0
+            self._error_message = None
+            self._error_code = None
+            self._secret_file = self._write_secret_file(self._current_secret_bytes)
+            spawned = await self._spawn_child()
+            if not spawned:
+                return
+            self._last_health_at = time.monotonic()
+            self._set_status(ExposureStatus.STARTING)
+        self._schedule_reconcile()
 
     def _write_secret_file(self, secret: bytes) -> Path:
         """Write secret to a deterministic file with restricted (0600) permissions."""
@@ -828,7 +906,10 @@ class PlayitAgentSupervisor:
             logger.debug("Playit output reader exited: %s", exc)
 
     async def _monitor_loop(self) -> None:
-        """Periodic health monitoring and crash recovery."""
+        """Periodic health monitoring, sleep/resume recovery, and crash recovery."""
+        prev_mono = time.monotonic()
+        prev_boot = _monotonic_boottime()
+        prev_wall = _wall_clock()
         while not self._stop_event.is_set():
             try:
                 interval = (
@@ -839,6 +920,31 @@ class PlayitAgentSupervisor:
                 await asyncio.sleep(interval)
                 if self._stop_event.is_set():
                     break
+
+                now_mono = time.monotonic()
+                now_boot = _monotonic_boottime()
+                now_wall = _wall_clock()
+                suspend_seconds = _detect_suspend_duration(
+                    prev_mono=prev_mono,
+                    now_mono=now_mono,
+                    prev_boot=prev_boot,
+                    now_boot=now_boot,
+                    prev_wall=prev_wall,
+                    now_wall=now_wall,
+                    expected_interval=interval,
+                )
+                prev_mono, prev_boot, prev_wall = now_mono, now_boot, now_wall
+
+                if (
+                    suspend_seconds is not None
+                    and self.is_running
+                    and self._secret_file is not None
+                ):
+                    await self._restart_after_suspend(suspend_seconds)
+                    prev_mono = time.monotonic()
+                    prev_boot = _monotonic_boottime()
+                    prev_wall = _wall_clock()
+                    continue
 
                 if self.is_running:
                     self._last_health_at = time.monotonic()

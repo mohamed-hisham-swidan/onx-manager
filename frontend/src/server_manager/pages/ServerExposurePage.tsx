@@ -43,6 +43,7 @@ export function ServerExposurePage() {
   const [isMethodDirty, setIsMethodDirty] = useState(false);
   const [isConfirmDisableOpen, setIsConfirmDisableOpen] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
+  const [isRestartingAgent, setIsRestartingAgent] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
   const [cleanupError, setCleanupError] = useState("");
   const [isProbingReachability, setIsProbingReachability] = useState(false);
@@ -157,6 +158,19 @@ export function ServerExposurePage() {
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
+    }
+  };
+
+  const handleRestartAgent = async () => {
+    try {
+      setIsRestartingAgent(true);
+      await api.restartAgent();
+      await Promise.all([refetch(), refetchAgent?.()]);
+      toast("success", "Agent Restarted", "Playit host agent restarted to re-establish tunnels.");
+    } catch {
+      toast("error", "Restart Failed", "Could not restart the playit.gg host agent.");
+    } finally {
+      setIsRestartingAgent(false);
     }
   };
 
@@ -501,10 +515,12 @@ export function ServerExposurePage() {
         }}
         onSaveExposure={handleSaveExposure}
         onGenerateClaim={handleGenerateClaim}
+        onRestartAgent={handleRestartAgent}
         onResetAgent={handleResetAgent}
         cleanupError={cleanupError}
         isUpdating={isSettingExposure || isSettingExposureState}
         isGeneratingClaim={isGeneratingClaim}
+        isRestartingAgent={isRestartingAgent}
         isResettingAgent={isResettingAgent}
         isReadOnly={isReadOnly}
         canManageHostAgent={canManageHostAgent}
