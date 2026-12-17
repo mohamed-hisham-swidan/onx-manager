@@ -24,7 +24,6 @@ import {
   useVersioningBranches,
   useVersioningCommits,
   useVersioningDataTemplates,
-  useVersioningLiveChanges,
   useVersioningMutations,
   useVersioningRefreshState,
   useVersioningSettings,
@@ -34,7 +33,8 @@ import { BranchCockpitTab } from "@/server_manager/components/versioning/BranchC
 import { CommitTimeline } from "@/server_manager/components/versioning/CommitTimeline";
 import { SyncAndVaultTab } from "@/server_manager/components/versioning/SyncAndVaultTab";
 import { toast } from "@/stores/toastStore";
-import { RETENTION_POLICY_OPTIONS } from "@/server_manager/utils/versioningFormat";
+import { Button } from "@/components/ui/Button";
+import { formatDateTime } from "@/server_manager/utils/format";
 import { BranchProtectionModal } from "@/server_manager/components/BranchProtectionModal";
 import { CreateTagModal } from "@/server_manager/components/CreateTagModal";
 import { CommitDiffModal } from "@/server_manager/components/CommitDiffModal";
@@ -149,11 +149,6 @@ function ServerVersioningPageInner() {
   const tagsQuery = useVersioningTags(serverId, queriesEnabled);
   const refreshStateQuery = useVersioningRefreshState(serverId, queriesEnabled);
   const settingsQuery = useVersioningSettings(serverId, queriesEnabled);
-  const liveChangesQuery = useVersioningLiveChanges(
-    serverId,
-    selectedBranch,
-    queriesEnabled,
-  );
   const dataTemplatesQuery = useVersioningDataTemplates(
     serverId,
     queriesEnabled,
@@ -173,10 +168,7 @@ function ServerVersioningPageInner() {
     [tagsQuery.data],
   );
   const refreshState = refreshStateQuery.data ?? null;
-  const [draftRetention, setDraftRetention] = useState<string | null>(null);
-  const savedRetention = settingsQuery.data?.previous_tree_retention ?? "until_health_gate";
-  const retention = draftRetention ?? savedRetention;
-  const liveChanges = liveChangesQuery.data ?? null;
+  const savedRetention = settingsQuery.data?.previous_tree_retention ?? "24h";
   const dataTemplates = useMemo(
     () =>
       Array.isArray(dataTemplatesQuery.data) ? dataTemplatesQuery.data : [],
@@ -197,7 +189,7 @@ function ServerVersioningPageInner() {
     useState<CreateBranchSourceCommit | null>(null);
 
   const [snapshotBranch, setSnapshotBranch] = useState<string | null>(null);
-  const [newCommitMessage, setNewCommitMessage] = useState("");
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [commitForceBypass, setCommitForceBypass] = useState(false);
   const [commitForceReason, setCommitForceReason] = useState("");
 
@@ -317,14 +309,6 @@ function ServerVersioningPageInner() {
 
   const latestJournal = refreshState?.latest_journal ?? null;
   const liveCommitSha = refreshState?.live_commit_sha ?? null;
-  const mainHeadSha = mainBranchObj?.head_commit_id ?? null;
-  const selectedBranchObj =
-    branches.find((b) => b.name === selectedBranch) ?? null;
-  const selectedBranchWritable = Boolean(
-    selectedBranchObj &&
-      selectedBranchObj.is_protected !== true &&
-      selectedBranchObj.status !== "archived",
-  );
   const canConfirmUpgrade = Boolean(
     refreshState?.can_confirm_upgrade && latestJournal?.phase === "COMPLETED",
   );
@@ -488,7 +472,7 @@ function ServerVersioningPageInner() {
     }
   };
 
-  const handleCreateCommit = async () => {
+  const handleCreateCommit = async (newCommitMessage: string) => {
     const targetBranch = snapshotBranch ?? selectedBranch;
     if (!serverId || !newCommitMessage.trim() || !canEdit) return;
     setError(null);
@@ -503,7 +487,6 @@ function ServerVersioningPageInner() {
             }
           : {}),
       });
-      setNewCommitMessage("");
       setCommitForceBypass(false);
       setCommitForceReason("");
       setSnapshotBranch(null);
@@ -661,24 +644,6 @@ function ServerVersioningPageInner() {
             <h1 className="text-2xl font-bold text-text-primary">
               Git &amp; Versioning
             </h1>
-            {refreshState && (
-              <div data-testid="live-deployment-pill" className="text-xs text-text-secondary">
-                {liveCommitSha ? (
-                  <details>
-                    <summary className="cursor-pointer">Live snapshot</summary>
-                    <code>Live: {liveCommitSha.slice(0, 8)}</code>
-                  </details>
-                ) : "Not deployed"}
-              </div>
-            )}
-            {mainHeadSha && liveCommitSha && (
-              <span
-                data-testid="sync-state-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 text-[11px] font-semibold text-text-secondary"
-              >
-                {mainHeadSha === liveCommitSha ? "Synced" : "Unapplied"}
-              </span>
-            )}
             {!canEdit && (
               <span
                 data-testid="versioning-readonly-badge"
@@ -714,95 +679,17 @@ function ServerVersioningPageInner() {
             >
               Data Templates
             </button>
-            {selectedBranchWritable && (
-              <button
-                type="button"
-                onClick={() => setSnapshotBranch(selectedBranch)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-              >
-                <Icon name="check" size={13} />
-                Commit changes ({selectedBranch})
-              </button>
-            )}
           </div>
         )}
       </div>
 
-      {/* Contextual Recovery Strip (ONLY rendered when undo or recovery pin release is active) */}
-      {(refreshState?.can_rollback || canReleasePins) && (
-        <div
-          data-testid="contextual-recovery-strip"
-          className="rounded-xl border border-status-info-border bg-status-info-bg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-        >
-          {refreshState?.can_rollback ? (
-            <>
-              <div className="flex items-center gap-2 text-text-primary">
-                <Icon
-                  name="restart"
-                  size={15}
-                  className="text-status-info shrink-0"
-                />
-                <span>
-                  Live server updated to{" "}
-                  <code className="font-mono font-semibold">
-                    {(
-                      liveCommitSha ||
-                      refreshState.active_journal?.target_main_sha ||
-                      "latest"
-                    ).slice(0, 8)}
-                  </code>
-                  . Previous server files are retained for instant undo.
-                </span>
-              </div>
-              {canEdit && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={mutations.rollbackRefresh.isPending}
-                    onClick={() => {
-                      setRunRollbackHealthGate(false);
-                      setShowRollbackConfirm(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-status-warning-border bg-surface-card px-3 py-1.5 font-semibold text-status-warning hover:bg-status-warning-bg disabled:opacity-50 cursor-pointer"
-                  >
-                    <Icon name="restart" size={12} />
-                    {mutations.rollbackRefresh.isPending
-                      ? "Undoing..."
-                      : "Undo Last Deploy"}
-                  </button>
-                  {canConfirmUpgrade && (
-                    <button
-                      type="button"
-                      disabled={mutations.confirmUpgrade.isPending}
-                      onClick={async () => {
-                        try {
-                          await mutations.confirmUpgrade.mutateAsync({
-                            journal_id: latestJournal?.journal_id,
-                          });
-                          setActionSuccess(
-                            "Deployment confirmed and previous backup freed.",
-                          );
-                        } catch (err: unknown) {
-                          setError(
-                            err instanceof Error
-                              ? err.message
-                              : "Failed to confirm deployment.",
-                          );
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer"
-                    >
-                      <Icon name="check" size={12} />
-                      {mutations.confirmUpgrade.isPending
-                        ? "Confirming..."
-                        : "Keep & Free Disk Space"}
-                    </button>
-                  )}
-                </div>
-              )}
-            </>
-          ) : (
-            <>
+      {refreshState?.active_journal?.error_detail && (
+        <div role="alert" className="notice-warning">
+          Deployment needs attention: {refreshState.active_journal.error_detail}
+        </div>
+      )}
+      {canReleasePins && (
+        <div data-testid="contextual-recovery-strip" className="notice-warning flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 text-text-primary">
                 <Icon
                   name="lock"
@@ -839,8 +726,6 @@ function ServerVersioningPageInner() {
                     : "Release Recovery Backup"}
                 </button>
               )}
-            </>
-          )}
         </div>
       )}
 
@@ -930,7 +815,7 @@ function ServerVersioningPageInner() {
             [
               ["branches", "Branches & Sandboxes", "version-branch"],
               ["snapshots", "Snapshots & Rollback", "clock"],
-              ["vault", "Vault", "lock"],
+              ["vault", "Vault & Advanced", "lock"],
             ] as const
           ).map(([tabId, label, icon]) => (
             <button
@@ -961,7 +846,6 @@ function ServerVersioningPageInner() {
           selectedBranch={selectedBranch}
           onSelectBranch={selectBranch}
           branchRuntime={branchRuntime}
-          liveChangesCount={liveChanges?.changes?.length ?? 0}
           liveSha={liveCommitSha}
           deploymentKnown={refreshState != null}
           dataTemplates={dataTemplates}
@@ -1055,48 +939,26 @@ function ServerVersioningPageInner() {
       {/* TAB 2: Snapshots & Rollback */}
       {activeTab === "snapshots" && (
         <div className="space-y-4" data-testid="snapshots-rollback-tab">
-          <section aria-label="Rollback retention" className="rounded-xl border border-border-default bg-surface-card p-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-sm font-semibold text-text-primary">Keep Previous Server Files</h2>
-              {canEdit && (
-                <button
-                  type="button"
-                  disabled={mutations.updateSettings.isPending || retention === savedRetention}
-                  onClick={async () => {
-                    try {
-                      await mutations.updateSettings.mutateAsync({ previous_tree_retention: retention });
-                      setDraftRetention(null);
-                      toast("success", "Retention policy updated.");
-                    } catch {
-                      toast("error", "Could not save the retention policy.", "Try saving again.");
-                    }
-                  }}
-                  className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50"
-                >
-                  {mutations.updateSettings.isPending ? "Saving..." : "Save Policy"}
-                </button>
-              )}
-            </div>
-            <div className="mt-2 grid gap-2 text-xs text-text-secondary sm:grid-cols-2">
-              {RETENTION_POLICY_OPTIONS.map(({ value, label }) => (
-                <label key={value} className="flex items-center gap-2">
-                  <input
-                    type="radio"
-                    name="previous-tree-retention"
-                    value={value}
-                    checked={retention === value}
-                    disabled={!canEdit || mutations.updateSettings.isPending}
-                    onChange={() => setDraftRetention(value)}
-                    className="accent-accent-primary"
-                  />
-                  {label}
-                </label>
-              ))}
-            </div>
-            <p className="mt-2 text-xs text-text-muted">
-              {RETENTION_POLICY_OPTIONS.find((option) => option.value === retention)?.description}
-            </p>
-          </section>
+          {refreshState?.has_retained_previous_tree === true && (
+            <section aria-label="Previous deployment" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-default bg-surface-card p-3 text-xs text-text-secondary">
+              <div className="flex flex-wrap items-center gap-3">
+                <code>Live: {(liveCommitSha ?? latestJournal?.target_main_sha)?.slice(0, 8)}</code>
+                <span>{refreshState.previous_tree_expires_at
+                  ? `Previous server files auto-clean on ${formatDateTime(refreshState.previous_tree_expires_at)}`
+                  : "Retained until confirmed"}</span>
+              </div>
+              {canEdit && <div className="flex flex-wrap gap-2">
+                <Button size="xs" variant="secondary" icon="restart"
+                  disabled={!refreshState.can_rollback || mutations.rollbackRefresh.isPending || mutations.confirmUpgrade.isPending}
+                  onClick={() => {
+                    setRunRollbackHealthGate(false);
+                    setShowRollbackConfirm(true);
+                  }}>Undo Last Deploy</Button>
+                <Button size="xs" variant="ghost" disabled={!canConfirmUpgrade || mutations.confirmUpgrade.isPending || mutations.rollbackRefresh.isPending}
+                  onClick={() => setConfirmCleanup(true)}>Free Disk Space</Button>
+              </div>}
+            </section>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-card p-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-semibold text-text-secondary mr-1">
@@ -1117,17 +979,6 @@ function ServerVersioningPageInner() {
                 </button>
               ))}
             </div>
-
-            {canEdit && selectedBranchWritable && (
-              <button
-                type="button"
-                onClick={() => setSnapshotBranch(selectedBranch)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
-              >
-                <Icon name="plus" size={12} />
-                Commit changes
-              </button>
-            )}
           </div>
 
           <CommitTimeline
@@ -1171,10 +1022,32 @@ function ServerVersioningPageInner() {
           selectedBranch={selectedBranch}
           branches={branches}
           canEdit={canEdit}
+          savedRetention={savedRetention}
+          saving={mutations.updateSettings.isPending}
+          onSaveRetention={async policy => {
+            await mutations.updateSettings.mutateAsync({ previous_tree_retention: policy });
+          }}
         />
       )}
 
-      {/* Confirmation Dialogs */}
+      <ConfirmDialog
+        open={confirmCleanup}
+        title="Free disk space?"
+        description="Confirm this deployment and remove eligible previous server files. Instant undo will no longer be available."
+        confirmLabel="Free Disk Space"
+        variant="danger"
+        isPending={mutations.confirmUpgrade.isPending}
+        onCancel={() => setConfirmCleanup(false)}
+        onConfirm={async () => {
+          try {
+            await mutations.confirmUpgrade.mutateAsync({ journal_id: latestJournal?.journal_id });
+            toast("success", "Deployment confirmed. Eligible previous files cleaned up.");
+            setConfirmCleanup(false);
+          } catch (err) {
+            toast("error", "Could not free disk space.", err instanceof Error ? err.message : "Try again.");
+          }
+        }}
+      />
       <ConfirmDialog
         open={showRollbackConfirm}
         title="Undo Last Live Deployment?"
@@ -1409,8 +1282,7 @@ function ServerVersioningPageInner() {
 
       <CreateCommitModal
         isOpen={Boolean(snapshotBranch)}
-        message={newCommitMessage}
-        onMessageChange={setNewCommitMessage}
+        serverId={serverId}
         forceBypass={commitForceBypass}
         onForceBypassChange={setCommitForceBypass}
         forceReason={commitForceReason}
@@ -1420,7 +1292,11 @@ function ServerVersioningPageInner() {
         isDirectCommitBlocked={isDirectCommitBlocked}
         allowForceBypass={allowForceBypass}
         onSubmit={handleCreateCommit}
-        onClose={() => setSnapshotBranch(null)}
+        onClose={() => {
+          setSnapshotBranch(null);
+          setCommitForceBypass(false);
+          setCommitForceReason("");
+        }}
         isPending={mutations.createCommit.isPending}
       />
 

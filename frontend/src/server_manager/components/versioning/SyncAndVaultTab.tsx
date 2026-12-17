@@ -1,5 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Button } from "@/components/ui/Button";
+import { RETENTION_POLICY_OPTIONS } from "@/server_manager/utils/versioningFormat";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
@@ -13,6 +15,9 @@ interface VaultProps {
   selectedBranch: string;
   branches: ServerBranch[];
   canEdit: boolean;
+  savedRetention: string;
+  saving: boolean;
+  onSaveRetention: (policy: string) => Promise<void>;
 }
 
 interface Confirmation {
@@ -23,16 +28,26 @@ interface Confirmation {
   run: () => Promise<void>;
 }
 
-const views = ["Secrets", "Live Data Snapshots", "Live-only Files"] as const;
+const descriptions = {
+  Secrets: "Store passwords and sensitive values outside Git using encrypted placeholders.",
+  "Live Data Snapshots": "Restore live player and server data that is not stored in Git commits.",
+  "Live-only Files": "Files automatically or manually excluded from Git tracking.",
+  "Deployment Retention": "Choose how long previous server files stay on disk for instant undo after a deploy.",
+};
+const views = Object.keys(descriptions) as (keyof typeof descriptions)[];
 const primary = "inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50";
 const secondary = "rounded-lg border border-border-default px-2.5 py-1.5 hover:bg-surface-hover disabled:opacity-50";
 const field = "min-w-0 rounded-lg border border-border-default bg-surface-page px-2.5 py-2 text-text-primary placeholder:text-text-muted focus:border-accent-primary";
 const row = "flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle py-3 last:pb-0";
 const empty = "border-t border-border-subtle pt-4 text-text-muted";
 
-export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }: VaultProps) {
+export function SyncAndVaultTab({
+  serverId, selectedBranch, branches, canEdit, savedRetention, saving, onSaveRetention,
+}: VaultProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const [view, setView] = useState<(typeof views)[number]>("Secrets");
+  const [active, setView] = useState<(typeof views)[number]>("Secrets");
+  const [draftRetention, setDraftRetention] = useState<string | null>(null);
+  const retention = draftRetention ?? savedRetention;
   const [extracting, setExtracting] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -41,9 +56,9 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
   const dynamic = useQuery({
     queryKey: queryKeys.versioning.dynamicClassC(serverId),
     queryFn: () => api.listDynamicClassC(serverId),
+    enabled: active === "Live-only Files",
   });
   const dynamicEntries = dynamic.data ?? [];
-  const active = view === "Live-only Files" && !dynamicEntries.length ? "Secrets" : view;
   const secrets = useQuery({
     queryKey: queryKeys.versioning.secrets(serverId),
     queryFn: () => api.listSecrets(serverId),
@@ -101,7 +116,7 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
     <section aria-label="Vault" className="space-y-4 rounded-xl border border-border-default bg-surface-card p-4 text-xs text-text-primary">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div role="group" aria-label="Vault views" className="flex flex-wrap gap-1 rounded-lg bg-surface-page p-1">
-          {views.map((name) => name === "Live-only Files" && !dynamicEntries.length ? null : (
+          {views.map((name) => (
             <button
               key={name}
               type="button"
@@ -142,6 +157,29 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
           </div>
         )}
       </div>
+      <p className="text-text-secondary">{descriptions[active]}</p>
+      {active === "Deployment Retention" && (
+        <fieldset disabled={!canEdit || saving} className="space-y-3 border-t border-border-subtle pt-3">
+          <legend className="sr-only">Deployment retention</legend>
+          {RETENTION_POLICY_OPTIONS.map(({ value, label }) => (
+            <label key={value} className="flex items-center gap-2">
+              <input type="radio" name="previous-tree-retention" value={value} checked={retention === value}
+                onChange={() => setDraftRetention(value)} />
+              {label}
+            </label>
+          ))}
+          <p className="text-text-muted">{RETENTION_POLICY_OPTIONS.find(option => option.value === retention)?.description}</p>
+          {canEdit && <Button size="xs" disabled={retention === savedRetention} loading={saving} onClick={async () => {
+            try {
+              await onSaveRetention(retention);
+              setDraftRetention(null);
+              toast("success", "Retention policy updated.");
+            } catch {
+              toast("error", "Could not save the retention policy.", "Try saving again.");
+            }
+          }}>Save Policy</Button>}
+        </fieldset>
+      )}
 
       {canEdit && extracting && active === "Secrets" && (
         <form onSubmit={extract}>
@@ -158,13 +196,13 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
         </form>
       )}
 
-      {[secrets, snapshots, dynamic].map((query) => query.isError && (query === current || query === dynamic) && (
-        <div role="alert" key={query === dynamic ? "dynamic" : active} className="notice-danger flex items-center gap-2">
-          Could not load {query === dynamic ? "live-only files" : active.toLowerCase()}.
-          <button type="button" className="underline" onClick={() => void query.refetch()}>Try again</button>
+      {active !== "Deployment Retention" && current.isError && (
+        <div role="alert" className="notice-danger flex items-center gap-2">
+          Could not load {active.toLowerCase()}.
+          <Button size="xs" variant="ghost" onClick={() => void current.refetch()}>Try again</Button>
         </div>
-      ))}
-      {current.isPending && <p role="status" className={empty}>Loading {active.toLowerCase()}…</p>}
+      )}
+      {active !== "Deployment Retention" && current.isPending && <p role="status" className={empty}>Loading {active.toLowerCase()}…</p>}
       {active === "Secrets" && secrets.data && (
         <div>
           {!secrets.data.length && <p className={empty}>No encrypted secrets extracted yet.</p>}
@@ -198,13 +236,22 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
           {!snapshots.data.length && <p className={empty}>No live data snapshots recorded yet.</p>}
           {snapshots.data.map((snapshot) => (
             <div key={snapshot.snapshot_id} className={row}>
-              <div className="space-y-1">
-                <strong>{formatDateTime(snapshot.created_at)}</strong>
-                {snapshot.pinned && <span className="ml-2 rounded bg-accent-primary/15 px-1.5 py-0.5 text-text-accent">Pinned</span>}
+              <div className="min-w-0 space-y-1">
+                <strong>{snapshot.trigger === "pre_deploy" ? "Before deploy" : snapshot.trigger === "manual" ? "Manual snapshot" : "Live data snapshot"}</strong>
+                {snapshot.created_at && <time dateTime={snapshot.created_at}> · {formatDateTime(snapshot.created_at)}</time>}
                 <p className="text-text-muted">
-                  <code title={snapshot.snapshot_id}>{snapshot.snapshot_id.slice(0, 8)}</code> · {snapshot.entry_count} entries · {formatBytes(snapshot.archive_size_bytes)}
-                  {snapshot.manifest_sha256 && <span title={snapshot.manifest_sha256}> · Manifest {snapshot.manifest_sha256.slice(0, 8)}</span>}
+                  {snapshot.entry_count} {snapshot.entry_count === 1 ? "file" : "files"} · {formatBytes(snapshot.archive_size_bytes)}
+                  {snapshot.pinned && <span className="ml-2 rounded bg-surface-elevated px-1.5 py-0.5 text-text-secondary">Pinned</span>}
                 </p>
+                {snapshot.files_preview?.length > 0 && <details>
+                  <summary className="cursor-pointer text-text-accent">Preview files</summary>
+                  {snapshot.files_preview.map(path => <code key={path} className="block break-all">{path}</code>)}
+                </details>}
+                <details className="text-text-muted">
+                  <summary className="cursor-pointer">Technical details</summary>
+                  <p className="break-all">Snapshot ID: <code>{snapshot.snapshot_id}</code></p>
+                  {snapshot.manifest_sha256 && <p className="break-all">Manifest: <code>{snapshot.manifest_sha256}</code></p>}
+                </details>
               </div>
               {canEdit && (
                 <div className="flex flex-wrap gap-2">
@@ -244,6 +291,7 @@ export function SyncAndVaultTab({ serverId, selectedBranch, branches, canEdit }:
       )}
       {active === "Live-only Files" && (
         <div>
+          {dynamic.isSuccess && !dynamicEntries.length && <p className={empty}>No live-only files. Files excluded from Git tracking appear here.</p>}
           {dynamicEntries.map((entry) => (
             <div key={entry.relpath} className={row}>
               <div className="min-w-0 space-y-1">

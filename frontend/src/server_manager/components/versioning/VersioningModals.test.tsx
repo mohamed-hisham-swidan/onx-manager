@@ -30,7 +30,7 @@ vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => ({
     mergeServerCommits: mockMergeServerCommits,
     diffCommits: mockDiffCommits,
-    getLiveChanges: mockGetLiveChanges,
+    scanLiveChanges: mockGetLiveChanges,
     deleteServerBranch: mockDeleteServerBranch,
     previewVersioningRefresh: mockPreviewVersioningRefresh,
   }),
@@ -124,13 +124,59 @@ describe("VersioningModals accessibility and migration contracts", () => {
   });
 
   describe("CreateCommitModal", () => {
+    function editor(client: QueryClient, branch: string, onSubmit = vi.fn(), open = true) {
+      return <QueryClientProvider client={client}>
+        <CreateCommitModal serverId="srv-1" selectedBranch={branch} isOpen={open}
+          currentBranchObj={null} isDirectCommitBlocked={false} allowForceBypass={false}
+          forceBypass={false} forceReason="" onForceBypassChange={vi.fn()} onForceReasonChange={vi.fn()}
+          onClose={vi.fn()} onSubmit={onSubmit} />
+      </QueryClientProvider>;
+    }
+
+    it("keeps edits across refetches, resets to the latest suggestion and scopes drafts to the open branch", async () => {
+      const client = new QueryClient();
+      const user = userEvent.setup();
+      const submit = vi.fn();
+      const changes = [{ path: "plugins.lock", change: "modified" }];
+      mockGetLiveChanges.mockResolvedValue({ changes, suggested_message: "Add WorldEdit" });
+      const { rerender } = render(editor(client, "test", submit));
+      const input = await screen.findByDisplayValue("Add WorldEdit");
+      expect(screen.getByText("plugins.lock")).toBeInTheDocument();
+      await user.clear(input);
+      await user.type(input, "My edit");
+      mockGetLiveChanges.mockResolvedValue({ changes, suggested_message: "Update plugins" });
+      await client.refetchQueries();
+      expect(input).toHaveValue("My edit");
+      await user.click(screen.getByRole("button", { name: "Reset" }));
+      expect(input).toHaveValue("Update plugins");
+      await user.click(screen.getByRole("button", { name: "Commit changes" }));
+      expect(submit).toHaveBeenCalledWith("Update plugins");
+      await user.type(input, " draft");
+      rerender(editor(client, "other"));
+      await user.type(await screen.findByDisplayValue("Update plugins"), " canceled");
+      rerender(editor(client, "other", submit, false));
+      rerender(editor(client, "other"));
+      expect(await screen.findByDisplayValue("Update plugins")).toBeInTheDocument();
+    });
+
+    it("keeps text entered before the scan resolves and blocks a clean commit", async () => {
+      let resolveScan!: (scan: unknown) => void;
+      mockGetLiveChanges.mockReturnValueOnce(new Promise(resolve => { resolveScan = resolve; }));
+      render(editor(new QueryClient(), "main"));
+      const input = screen.getByPlaceholderText("Describe your changes...");
+      fireEvent.change(input, { target: { value: "My draft" } });
+      resolveScan({ changes: [], suggested_message: "Automatic" });
+      expect(await screen.findByText("No uncommitted changes on this branch.")).toBeInTheDocument();
+      expect(input).toHaveValue("My draft");
+      expect(screen.getByRole("button", { name: "Commit changes" })).toBeDisabled();
+    });
     it("renders role='dialog' with accessible name, locks scroll, and responds to Escape", () => {
       const onClose = vi.fn();
       const { unmount } = render(
+        <QueryClientProvider client={new QueryClient()}>
         <CreateCommitModal
           isOpen={true}
-          message=""
-          onMessageChange={vi.fn()}
+          serverId="srv-1"
           forceBypass={false}
           onForceBypassChange={vi.fn()}
           forceReason=""
@@ -142,9 +188,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
           onSubmit={vi.fn()}
           onClose={onClose}
         />
+        </QueryClientProvider>
       );
 
-      const dialog = screen.getByRole("dialog", { name: "Commit unsaved changes" });
+      const dialog = screen.getByRole("dialog", { name: "Commit changes" });
       expect(dialog).toBeInTheDocument();
       expect(
         within(dialog).getByRole("button", { name: "Commit changes" }),
@@ -164,10 +211,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
     it("ignores Escape and disables cancel button while pending", () => {
       const onClose = vi.fn();
       render(
+        <QueryClientProvider client={new QueryClient()}>
         <CreateCommitModal
           isOpen={true}
-          message="test message"
-          onMessageChange={vi.fn()}
+          serverId="srv-1"
           forceBypass={false}
           onForceBypassChange={vi.fn()}
           forceReason=""
@@ -180,6 +227,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
           onClose={onClose}
           isPending={true}
         />
+        </QueryClientProvider>
       );
 
       const cancelBtn = screen.getByRole("button", { name: "Cancel" });

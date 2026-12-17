@@ -1,8 +1,9 @@
-import React, { useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
+import { CommitEditor } from "../versioning/WorktreePreview";
 
 export interface CommitBranchModalProps {
+  serverId: string;
   open: boolean;
   activeBranch?: string;
   isPending: boolean;
@@ -10,82 +11,30 @@ export interface CommitBranchModalProps {
   onCommit: (message: string) => void;
 }
 
-export const CommitBranchModal: React.FC<CommitBranchModalProps> = ({
-  open,
-  activeBranch,
-  isPending,
-  onClose,
-  onCommit,
-}) => {
-  const [commitMessage, setCommitMessage] = useState("");
-
-  const handleClose = () => {
-    if (isPending) return;
-    setCommitMessage("");
-    onClose();
-  };
-
+export function CommitBranchModal({
+  serverId, open, activeBranch = "main", isPending, onClose, onCommit,
+}: CommitBranchModalProps) {
   return (
     <Modal
       open={open}
-      onClose={handleClose}
+      onClose={onClose}
       title="Save & Commit"
-      description={
-        activeBranch
-          ? `Commit validated config changes on branch "${activeBranch}".`
-          : "Commit validated config changes."
-      }
-      size="sm"
+      description={`Review changes on ${activeBranch}.`}
+      size="lg"
       closeOnBackdrop={!isPending}
       closeOnEscape={!isPending}
       disableClose={isPending}
     >
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (commitMessage.trim() && !isPending) {
-            onCommit(commitMessage.trim());
-          }
-        }}
-      >
-        <label
-          htmlFor="commit-message"
-          className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-text-muted"
-        >
-          Commit message
-        </label>
-        <input
-          id="commit-message"
-          type="text"
-          aria-label="Commit message"
-          placeholder="Describe this change"
-          value={commitMessage}
-          onChange={(e) => setCommitMessage(e.target.value)}
-          autoFocus
-          maxLength={500}
-          disabled={isPending}
-          className="w-full rounded-lg border border-border-subtle hover:border-border-hover bg-surface-page px-3 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-hidden focus:ring-1 focus:ring-border-focus transition-colors"
-        />
-        <div className="mt-4 flex justify-end gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            onClick={handleClose}
-            disabled={isPending}
-          >
-            Cancel
-          </Button>
-          <Button
-            type="submit"
-            variant="primary"
-            icon="save"
-            loading={isPending}
-            disabled={!commitMessage.trim()}
-          >
-            Commit
-          </Button>
-        </div>
-      </form>
+      {open && <CommitEditor key={`${serverId}:${activeBranch}`} serverId={serverId} branch={activeBranch} disabled={isPending} onSubmit={onCommit}>
+        {ready => (
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="ghost" onClick={onClose} disabled={isPending}>Cancel</Button>
+            <Button type="submit" size="sm" icon="save" loading={isPending} disabled={!ready}>
+              Commit
+            </Button>
+          </div>
+        )}
+      </CommitEditor>}
     </Modal>
   );
-};
+}

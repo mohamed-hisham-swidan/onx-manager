@@ -19,7 +19,7 @@ const mockApi = vi.hoisted(() => ({
   getSetupStatus: vi.fn(),
   getServer: vi.fn(),
   getServerBranches: vi.fn(),
-  getLiveChanges: vi.fn(),
+  scanLiveChanges: vi.fn(),
   getBranchRuntime: vi.fn(),
   startBranchRun: vi.fn(),
   stopBranchRun: vi.fn(),
@@ -191,7 +191,7 @@ describe("Multi-Tab Branch Isolation", () => {
     mockApi.getSetupStatus.mockResolvedValue({ deployment_mode: "vps", password_configured: true });
     mockApi.getServer.mockResolvedValue(baseServer);
     mockApi.getServerBranches.mockResolvedValue(branches);
-    mockApi.getLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
+    mockApi.scanLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
     mockApi.getServerConsole.mockResolvedValue({ lines: ["[INFO] Done (1.2s)! For help, type \"help\""] });
     mockApi.getServerCrashReports.mockResolvedValue([]);
     mockApi.listDataTemplates.mockResolvedValue([
@@ -282,8 +282,8 @@ describe("Multi-Tab Branch Isolation", () => {
     expect(invalidate).toHaveBeenCalledWith({
       queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-a"),
     });
-    expect(mockApi.getLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a");
-    expect(mockApi.getLiveChanges).not.toHaveBeenCalledWith("srv-1", "main");
+    expect(mockApi.scanLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a");
+    expect(mockApi.scanLiveChanges).not.toHaveBeenCalledWith("srv-1", "main");
     expect(mainPowerMocks.start).not.toHaveBeenCalled();
   });
 
@@ -599,6 +599,15 @@ describe("Multi-Tab Branch Isolation", () => {
     expect(screen.getByTestId("plugins-commit-btn")).toHaveTextContent("Commit changes");
     expect(screen.queryByRole("button", { name: /Save & Commit/i })).not.toBeInTheDocument();
     expect(screen.getByTestId("plugin-commit-badge-bp-1")).toHaveTextContent("Uncommitted");
+    mockApi.scanLiveChanges.mockResolvedValueOnce({ suggested_message: "Add WorldEdit" });
+    await user.click(screen.getByTestId("plugins-commit-btn"));
+    await waitFor(() => expect(mockApi.createServerCommit).toHaveBeenCalledWith("srv-1", {
+      branch_name: "feat-a",
+      message: "Add WorldEdit",
+    }));
+    expect(mockApi.scanLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a", { includeDiff: true });
+    mockApi.scanLiveChanges.mockRejectedValueOnce(new Error("Scan unavailable"));
+    await waitFor(() => expect(screen.getByTestId("plugins-commit-btn")).toBeEnabled());
     await user.click(screen.getByTestId("plugins-commit-btn"));
     await waitFor(() =>
       expect(mockApi.createServerCommit).toHaveBeenCalledWith("srv-1", {

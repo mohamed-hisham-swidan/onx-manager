@@ -1009,12 +1009,16 @@ export function createApiClient(
           body: { path, content },
         },
       ),
-    getLiveChanges: (serverId: string, source: string = "main") =>
+    scanLiveChanges: (
+      serverId: string,
+      source = "main",
+      { includeDiff = false, path }: { includeDiff?: boolean; path?: string } = {},
+    ) =>
       request<ScanLiveChangesResponse>(
         `/api/v1/servers/${serverId}/versioning/import-review/scan`,
         {
           method: "POST",
-          body: { source },
+          body: { source, include_diff: includeDiff, path },
         },
       ),
     // Branch Management, Tags & Diffing

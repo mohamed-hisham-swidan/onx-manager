@@ -530,7 +530,7 @@ export function ServerFilesPage() {
         onCreate={c.createFolder}
       />
       <CommitBranchModal
-        key={c.showCommitDialog ? "commit-open" : "commit-closed"}
+        serverId={c.serverId!}
         open={c.showCommitDialog}
         activeBranch={c.activeBranch}
         isPending={c.commitMutation.isPending}

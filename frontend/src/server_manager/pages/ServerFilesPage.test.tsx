@@ -79,6 +79,10 @@ vi.mock("@/services/api", async (importOriginal) => {
       uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
       downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
       createServerCommit: createServerCommitMock,
+      scanLiveChanges: async () => ({
+        changes: [{ path: "server.properties", change: "modified" }],
+        suggested_message: "Change server properties",
+      }),
     }),
   };
 });
@@ -636,6 +640,9 @@ describe("ServerFilesPage", () => {
     await user.click(screen.getByRole("button", { name: /save & commit/i }));
 
     const dialog = await screen.findByRole("dialog");
+    const message = await within(dialog).findByDisplayValue("Change server properties");
+    expect(within(dialog).getByText("server.properties")).toBeInTheDocument();
+    await user.clear(message);
     await user.type(within(dialog).getByLabelText("Commit message"), "Update properties");
     await user.click(within(dialog).getByRole("button", { name: /^commit$/i }));
 

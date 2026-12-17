@@ -355,7 +355,7 @@ export function ServerShell() {
 
   const changesQuery = useQuery({
     queryKey: queryKeys.versioning.liveChanges(serverId ?? "", selectedBranch),
-    queryFn: () => api.getLiveChanges(serverId!, selectedBranch),
+    queryFn: () => api.scanLiveChanges(serverId!, selectedBranch),
     enabled: !!serverId && gitBacked && (isNonMainBranch || !mainIsProtected),
   });
   const dirty = gitBacked && (isNonMainBranch || !mainIsProtected) &&

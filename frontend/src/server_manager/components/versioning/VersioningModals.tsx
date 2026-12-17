@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
+import { Button } from "@/components/ui/Button";
+import { CommitEditor } from "./WorktreePreview";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
@@ -160,8 +162,7 @@ export function CreateBranchModal({
 // ==========================================
 interface CreateCommitModalProps {
   isOpen: boolean;
-  message: string;
-  onMessageChange: (val: string) => void;
+  serverId: string;
   forceBypass: boolean;
   onForceBypassChange: (val: boolean) => void;
   forceReason: string;
@@ -170,15 +171,14 @@ interface CreateCommitModalProps {
   currentBranchObj: ServerBranch | null;
   isDirectCommitBlocked: boolean;
   allowForceBypass: boolean;
-  onSubmit: () => void;
+  onSubmit: (message: string) => void;
   onClose: () => void;
   isPending?: boolean;
 }
 
 export function CreateCommitModal({
   isOpen,
-  message,
-  onMessageChange,
+  serverId,
   forceBypass,
   onForceBypassChange,
   forceReason,
@@ -196,7 +196,6 @@ export function CreateCommitModal({
   const submitDisabled =
     isPending ||
     isArchived ||
-    !message.trim() ||
     (isDirectCommitBlocked &&
       (!allowForceBypass || !forceBypass || !forceReason.trim()));
 
@@ -204,36 +203,12 @@ export function CreateCommitModal({
     <Modal
       open={isOpen}
       onClose={onClose}
-      title="Commit unsaved changes"
-      description={`Captures configs and addon lockfile changes into branch '${selectedBranch}'.`}
-      size="md"
+      title="Commit changes"
+      description={`Review changes on ${selectedBranch}.`}
+      size="lg"
       showCloseButton={false}
       closeOnBackdrop={false}
       closeOnEscape={!isPending}
-      footer={
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={isPending}
-            className="rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onSubmit}
-            disabled={submitDisabled}
-            className="rounded-lg bg-accent-primary px-3.5 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-xs"
-          >
-            {isPending
-              ? "Saving..."
-              : forceBypass
-                ? "Force commit changes"
-                : "Commit changes"}
-          </button>
-        </div>
-      }
     >
       <div className="space-y-4">
         {isBranchProtected && isDirectCommitBlocked && (
@@ -304,23 +279,18 @@ export function CreateCommitModal({
           </div>
         )}
 
-        <div>
-          <label
-            htmlFor="commit-message-input"
-            className="block text-xs font-medium text-text-secondary mb-1"
-          >
-            Commit Message
-          </label>
-          <input
-            id="commit-message-input"
-            type="text"
-            value={message}
-            onChange={(e) => onMessageChange(e.target.value)}
-            placeholder="e.g. Pre-WorldEdit update snapshot"
-            disabled={isPending || isArchived}
-            className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary disabled:opacity-50"
-          />
-        </div>
+        {isOpen && <CommitEditor key={`${serverId}:${selectedBranch}`} serverId={serverId}
+          branch={selectedBranch} serverType={currentBranchObj?.server_type ?? undefined}
+          disabled={isPending || isArchived} onSubmit={submitDisabled ? undefined : onSubmit}>
+          {ready => (
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="ghost" onClick={onClose} disabled={isPending}>Cancel</Button>
+              <Button type="submit" size="sm" disabled={!ready || submitDisabled} loading={isPending}>
+                {forceBypass ? "Force commit changes" : "Commit changes"}
+              </Button>
+            </div>
+          )}
+        </CommitEditor>}
       </div>
     </Modal>
   );
@@ -839,7 +809,7 @@ export function MergeBranchModal({
     if (!isOpen || !serverId) {
       return;
     }
-    if (typeof api.getLiveChanges !== "function") {
+    if (typeof api.scanLiveChanges !== "function") {
       return;
     }
     const branchesToScan = [sourceBranch, targetBranch].filter(
@@ -854,7 +824,7 @@ export function MergeBranchModal({
       for (const branch of branchesToScan) {
         if (!alive) return;
         try {
-          const res = await api.getLiveChanges(serverId, branch);
+          const res = await api.scanLiveChanges(serverId, branch);
           if (!alive) return;
           const paths = Array.isArray(res?.changes)
             ? res.changes

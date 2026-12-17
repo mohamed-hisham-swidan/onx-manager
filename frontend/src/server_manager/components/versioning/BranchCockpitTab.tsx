@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { Button } from "@/components/ui/Button";
+import { BranchChanges } from "./WorktreePreview";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { useClipboard } from "@/hooks/useClipboard";
@@ -16,7 +18,6 @@ export interface BranchCockpitTabProps {
   selectedBranch: string;
   onSelectBranch: (branchName: string) => void;
   branchRuntime: BranchRuntimeStatus | null;
-  liveChangesCount: number;
   liveSha: string | null;
   deploymentKnown: boolean;
   dataTemplates: DataTemplate[];
@@ -64,11 +65,12 @@ function capitalize(value: string): string {
 }
 
 export function BranchCockpitTab({
+  serverId,
   branches,
   selectedBranch,
   onSelectBranch,
   branchRuntime,
-  liveChangesCount,
+  deploymentKnown,
   liveSha,
   dataTemplates,
   hasPendingSettings,
@@ -132,6 +134,7 @@ export function BranchCockpitTab({
   const syncState =
     mainSyncState ??
     (mainHeadSha && liveSha ? (mainHeadSha === liveSha ? "current" : "sync") : null);
+  const dirtyMain = Boolean(mainBranch?.has_uncommitted_changes || mainBranch?.uncommitted_changes_count || syncState === "dirty_main");
 
   return (
     <div className="space-y-5" data-testid="branch-cockpit-tab">
@@ -181,40 +184,17 @@ export function BranchCockpitTab({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
-                {!liveSha && <span>Not deployed</span>}
-                {(liveSha || mainHeadSha) && (
-                  <details>
-                    <summary className="cursor-pointer">Snapshot details</summary>
-                    {liveSha && <code className="block">Live: {liveSha.slice(0, 8)}</code>}
-                    {mainHeadSha && <code className="block">Main: {mainHeadSha.slice(0, 8)}</code>}
-                  </details>
-                )}
-                {syncState === "sync" && (
-                  <span className="font-medium text-status-warning">Pending changes on main.</span>
-                )}
-                {syncState === "conflict" && (
-                  <span className="font-medium text-status-warning">Live file conflict with main.</span>
-                )}
-                {syncState === "diverged" && (
-                  <span className="font-medium text-status-warning">Live diverged from main.</span>
-                )}
-                {syncState === "dirty_main" && (
-                  <span className="font-medium text-status-warning">Uncommitted changes on main.</span>
-                )}
+                {liveSha ? <code>Live: {liveSha.slice(0, 8)}</code> : deploymentKnown && <span>Not deployed</span>}
+                {mainHeadSha && mainHeadSha !== liveSha && <code>Main: {mainHeadSha.slice(0, 8)}</code>}
+                {!dirtyMain && syncState === "current" && <span>Up to date</span>}
+                {!dirtyMain && syncState === "sync" && <span>Ready to deploy</span>}
+                {syncState === "conflict" && !canEdit && <span className="text-status-warning">Review conflicts</span>}
+                {syncState === "diverged" && <span className="text-status-warning">Live version differs</span>}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {canEdit && syncState === "current" && (
-                <button
-                  type="button"
-                  disabled
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted opacity-60 cursor-not-allowed"
-                >
-                  Up to date
-                </button>
-              )}
-              {canEdit && syncState === "sync" && serverRunning && (
+              {canEdit && !dirtyMain && syncState === "sync" && serverRunning && (
                 <button
                   type="button"
                   onClick={() => (onRestartMain ?? onDeployMainToLive)()}
@@ -224,7 +204,7 @@ export function BranchCockpitTab({
                   Restart
                 </button>
               )}
-              {canEdit && syncState === "sync" && !serverRunning && (
+              {canEdit && !dirtyMain && syncState === "sync" && !serverRunning && (
                 <span
                   data-testid="main-syncs-on-start"
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted"
@@ -238,32 +218,9 @@ export function BranchCockpitTab({
                   onClick={onResolveLiveConflict}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
                 >
-                  Resolve
+                  Review conflicts
                 </button>
               )}
-              {syncState === "diverged" && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-page px-2.5 py-1 text-xs font-semibold text-text-muted">
-                  Diverged
-                </span>
-              )}
-              {syncState === "dirty_main" && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-1 text-xs font-semibold text-status-warning">
-                  Pending
-                </span>
-              )}
-              {canEdit &&
-                mainBranch.is_protected !== true &&
-                selectedBranch === "main" &&
-                liveChangesCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenSnapshotModal("main")}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                  >
-                    <Icon name="check" size={13} />
-                    Commit changes
-                  </button>
-                )}
               <button
                 type="button"
                 onClick={() => onBrowseFiles("main")}
@@ -272,26 +229,32 @@ export function BranchCockpitTab({
                 <Icon name="folder" size={13} />
                 Browse Live Files
               </button>
-              <button
-                type="button"
-                onClick={() => onViewBranchSnapshots("main")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-              >
-                <Icon name="clock" size={13} />
-                Snapshots
-              </button>
               {canEdit && (
-                <button
-                  type="button"
-                  onClick={() => onOpenProtection(mainBranch)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                >
-                  <Icon name="lock" size={13} />
-                  Protection
-                </button>
+                <div className="relative" data-branch-overflow-menu>
+                  <Button size="xs" variant="secondary" aria-label="More actions for main"
+                    aria-expanded={openMenuBranch === "main"}
+                    onClick={() => setOpenMenuBranch(openMenuBranch === "main" ? null : "main")}>•••</Button>
+                  {openMenuBranch === "main" && (
+                    <div className="absolute right-0 z-30 mt-1 grid min-w-40 rounded-lg border border-border-default bg-surface-card p-1 shadow-md">
+                      <Button size="xs" variant="ghost" icon="lock" onClick={() => {
+                        setOpenMenuBranch(null);
+                        onOpenProtection(mainBranch);
+                      }}>Protection</Button>
+                      {dirtyMain && mainBranch.is_protected && mainBranch.protection_policy?.allow_force_bypass && (
+                        <Button size="xs" variant="ghost" onClick={() => {
+                          setOpenMenuBranch(null);
+                          onOpenSnapshotModal("main");
+                        }}>Emergency commit</Button>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>
+          {dirtyMain && <BranchChanges serverId={serverId} branch={mainBranch}
+            writable={canEdit && !mainBranch.is_protected && !mainBranch.worktree_locked && mainBranch.status !== "archived"}
+            onCommit={onOpenSnapshotModal} />}
         </section>
       )}
 
@@ -442,12 +405,6 @@ export function BranchCockpitTab({
                           Worktree Locked · changes restricted
                           </span>
                         )}
-                        {isSelected && liveChangesCount > 0 && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[11px] font-semibold text-status-warning">
-                            {liveChangesCount} unsaved change
-                            {liveChangesCount === 1 ? "" : "s"}
-                          </span>
-                        )}
                       </div>
 
                       {/* Sandbox Ports & Commit Strip */}
@@ -529,34 +486,20 @@ export function BranchCockpitTab({
                           </button>
                         ))}
 
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenSnapshotModal(branch.name)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-                        >
-                          <Icon name="plus" size={12} />
-                          Commit changes
-                        </button>
-                      )}
-
                       <button
                         type="button"
                         onClick={() => onBrowseFiles(branch.name)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                       >
                         <Icon name="folder" size={12} />
-                        Browse Files
+                        Files
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => onOpenConsole(branch.name)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                      >
-                        <Icon name="terminal" size={12} />
-                        Open Console
-                      </button>
+                      {runtimeStatus === "running" && (
+                        <Button size="xs" variant="secondary" icon="terminal" onClick={() => onOpenConsole(branch.name)}>
+                          Open Console
+                        </Button>
+                      )}
 
                       <button
                         type="button"
@@ -564,7 +507,7 @@ export function BranchCockpitTab({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                       >
                         <Icon name="activity" size={12} />
-                        Compare vs main
+                        Compare
                       </button>
 
                       {canEdit && (
@@ -575,7 +518,7 @@ export function BranchCockpitTab({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-text-accent hover:bg-accent-primary/20 transition-colors cursor-pointer"
                         >
                           <Icon name="version-branch" size={12} />
-                          Merge to main
+                          Merge
                         </button>
                       )}
                     </div>
@@ -746,6 +689,12 @@ export function BranchCockpitTab({
                       )}
                     </div>
                   </div>
+                  {(branch.has_uncommitted_changes || Boolean(branch.uncommitted_changes_count)) && (
+                    <BranchChanges serverId={serverId} branch={branch} onCommit={onOpenSnapshotModal}
+                      writable={canEdit && !worktreeLocked && (!branch.is_protected || Boolean(
+                        branch.protection_policy?.allow_direct_commit || branch.protection_policy?.allow_force_bypass,
+                      ))} />
+                  )}
                 </div>
               );
             })}
