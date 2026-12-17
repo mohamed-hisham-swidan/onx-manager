@@ -77,7 +77,6 @@ from app.modules.operations.domain.enums import OperationStatus, StepStatus
 from app.modules.operations.domain.events import OperationStepEvent
 from app.modules.operations.infrastructure.models import OperationModel, OperationStepModel
 from app.modules.plugin.application.commands import reconcile_plugins
-from app.modules.plugin.application.services import modrinth_enrichment
 from app.modules.plugin.application.services.version_selector import select_best_version
 from app.modules.plugin.infrastructure.models import PluginModel
 from app.modules.plugin.infrastructure.providers.base import (
@@ -931,17 +930,6 @@ class _UpgradeEnv:
     repo_lease: RepoLeaseManager
     cas: ArtifactCas
     lec_store: LecStore
-
-
-@pytest.fixture
-def offline_addon_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Upgrade and rollback still reconcile disk add-ons; these synthetic jars
-    # do not exist in the public catalog.
-    catalog = SimpleNamespace(
-        lookup_version_files_by_hashes=AsyncMock(return_value={}),
-        get_projects_by_ids=AsyncMock(return_value={}),
-    )
-    monkeypatch.setattr(modrinth_enrichment, "ModrinthProvider", lambda: catalog)
 
 
 @pytest.fixture

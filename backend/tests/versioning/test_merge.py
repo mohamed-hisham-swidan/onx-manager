@@ -33,6 +33,8 @@ from app.core.exceptions import (
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
 from app.core.persistence.base import Base
 from app.core.persistence.db import create_async_engine, create_engine, database
+from app.modules.operations.application.services.operation_service import get_operation_service
+from app.modules.operations.infrastructure.models import OperationModel
 from app.modules.server.infrastructure import providers as provmod
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application.commands import merge_commits as merge_commits_mod
@@ -622,8 +624,25 @@ async def test_branch_compare_version_only_change_still_reports_changes(
     assert body["commits_ahead"] >= 1
 
 
+async def _wait_for_live_sync(operation_id: str) -> None:
+    # The live tree becomes visible before the refresh finishes writing it.
+    executor = get_operation_service().executor
+    assert await executor.wait_for_task(operation_id, timeout_seconds=30), (
+        f"Live sync {operation_id} did not finish"
+    )
+    async with database.session_factory() as session:
+        operation = await session.get(OperationModel, operation_id)
+    assert operation is not None
+    assert operation.status == "COMPLETED", (
+        operation_id,
+        operation.failure_code,
+        operation.error_message,
+    )
+
+
 @POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_addon_catalog")
 async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
     versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -689,6 +708,7 @@ async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
     assert res.status_code in (200, 201), res.text
     body = res.json()
     assert body["live_sync"] == "syncing", body
+    await _wait_for_live_sync(body["operation_id"])
 
     # DB identity synced from the merged main lockfile.
     async with database.session_factory() as session:
@@ -699,21 +719,8 @@ async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
 
     # Deployed lockfile and live files carry the new core JAR and plugins.
     layout = ensure_host_state_layout()
-    deadline = asyncio.get_event_loop().time() + 30.0
     live_core = root / "server.jar"
     live_plugin = root / "plugins" / "Essentials.jar"
-    while asyncio.get_event_loop().time() < deadline:
-        deployed = LockfileService(layout).read(SERVER_ID)
-        if (
-            deployed is not None
-            and deployed.mc == "1.21.11"
-            and live_core.is_file()
-            and live_core.read_bytes() == _CORE_B
-            and live_plugin.is_file()
-            and live_plugin.read_bytes() == _PLUGIN_B
-        ):
-            break
-        await asyncio.sleep(0.05)
     deployed = LockfileService(layout).read(SERVER_ID)
     assert deployed is not None and deployed.mc == "1.21.11"
     assert live_core.is_file() and live_core.read_bytes() == _CORE_B
@@ -3068,6 +3075,7 @@ async def test_merge_into_main_stopped_with_only_non_conflicting_entries_applies
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_addon_catalog")
 async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
     advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -3171,26 +3179,13 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
     assert body["live_sync"] == "syncing", body
     assert body["server_running"] is False
 
+    await _wait_for_live_sync(body["operation_id"])
     live_jar = root / "plugins" / "InitialPlugin.jar"
-    import time as _time
-
-    deadline = _time.monotonic() + 30.0
-    while _time.monotonic() < deadline:
-        if live_jar.is_file() and live_jar.read_bytes() == jar:
-            break
-        await asyncio.sleep(0.05)
     assert live_jar.is_file(), "initial plugin JAR never landed in live plugins/"
     assert live_jar.read_bytes() == jar
 
     main_lock = LockfileService(layout).read(SERVER_ID)
     assert main_lock is not None
-    _lock_deadline = _time.monotonic() + 30.0
-    while _time.monotonic() < _lock_deadline and not any(
-        f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
-    ):
-        await asyncio.sleep(0.05)
-        main_lock = LockfileService(layout).read(SERVER_ID)
-        assert main_lock is not None
     assert any(
         f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
     )
@@ -3206,6 +3201,7 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_addon_catalog")
 async def test_handler_created_server_addons_merge_always_applies_live_sync(
     advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -3360,12 +3356,8 @@ async def test_handler_created_server_addons_merge_always_applies_live_sync(
     body = res.json()
     assert body["live_sync"] == "syncing", body
 
+    await _wait_for_live_sync(body["operation_id"])
     live_jar = server_root / "plugins" / "HandlerPlugin.jar"
-    deadline = asyncio.get_running_loop().time() + 30.0
-    while asyncio.get_running_loop().time() < deadline:
-        if live_jar.is_file() and live_jar.read_bytes() == jar:
-            break
-        await asyncio.sleep(0.05)
     assert live_jar.is_file(), "handler-created server plugin JAR never landed live"
     assert live_jar.read_bytes() == jar
 
