@@ -20,10 +20,10 @@ import {
 } from "./serverSettingsModel";
 
 function viewDistanceHint(chunks: number): string {
-  if (chunks <= 8) return `${chunks} chunks · Light`;
-  if (chunks <= 12) return `${chunks} chunks · Balanced`;
-  if (chunks <= 16) return `${chunks} chunks · Heavy`;
-  return `${chunks} chunks · High RAM/CPU`;
+  if (chunks <= 8) return "Light";
+  if (chunks <= 12) return "Balanced";
+  if (chunks <= 16) return "Heavy";
+  return "High RAM/CPU";
 }
 
 export interface GameplayWorldTabProps {

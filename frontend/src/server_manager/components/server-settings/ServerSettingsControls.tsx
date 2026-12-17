@@ -19,7 +19,7 @@ export function SettingsCard({
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-text-primary">{title}</h3>
             {description && (
-              <p className="text-xs text-text-muted mt-0.5">{description}</p>
+              <p className="text-[.90625rem] leading-[1.35rem] text-text-secondary mt-0.5">{description}</p>
             )}
           </div>
           {headerRight}
@@ -49,15 +49,15 @@ export function SettingsRow({
 }) {
   return (
     <div
-      className={`flex flex-col sm:flex-row ${
-        alignTop ? "sm:items-start" : "sm:items-center"
+      className={`flex flex-col @lg/form:flex-row ${
+        alignTop ? "@lg/form:items-start" : "@lg/form:items-center"
       } justify-between gap-4 px-5 py-4`}
     >
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2">
           <label
             htmlFor={id}
-            className="text-sm font-medium text-text-primary cursor-pointer"
+            className="text-[.9722rem] font-medium text-text-primary cursor-pointer"
           >
             {label}
           </label>
@@ -74,12 +74,12 @@ export function SettingsRow({
           )}
         </div>
         {description && (
-          <p id={`${id}-help`} className="text-xs text-text-muted leading-relaxed">
+          <p id={`${id}-help`} className="text-[.90625rem] leading-[1.35rem] text-text-secondary leading-relaxed">
             {description}
           </p>
         )}
       </div>
-      <div className="w-full sm:w-auto sm:min-w-[240px] sm:max-w-[360px] flex flex-col items-start sm:items-end gap-1.5 shrink-0">
+      <div className="w-full @lg/form:w-auto @lg/form:min-w-[240px] @lg/form:max-w-[360px] flex flex-col items-start @lg/form:items-end gap-1.5 shrink-0">
         {children}
       </div>
     </div>
@@ -116,7 +116,7 @@ export function ServerSwitchRow({
           )}
           <label
             htmlFor={id}
-            className={`text-sm font-medium text-text-primary ${
+            className={`text-[.9722rem] font-medium text-text-primary ${
               disabled ? "opacity-70" : "cursor-pointer"
             }`}
           >
@@ -129,7 +129,7 @@ export function ServerSwitchRow({
           )}
         </div>
         {description && (
-          <p className="text-xs text-text-muted leading-relaxed">{description}</p>
+          <p className="text-[.90625rem] leading-[1.35rem] text-text-secondary leading-relaxed">{description}</p>
         )}
         {hint && (
           <p className="text-xs font-medium text-status-warning pt-0.5">{hint}</p>
@@ -204,18 +204,18 @@ export function NumberStepper({
   };
 
   return (
-    <div className="inline-flex items-center gap-1.5 w-full sm:w-auto justify-start sm:justify-end">
+    <div className="inline-flex items-center gap-1.5 w-full @lg/form:w-auto justify-start @lg/form:justify-end">
       <button
         type="button"
         aria-label={`Decrease ${label}`}
         onClick={() => onStep(-step)}
         disabled={disabled || (min !== undefined && value <= min)}
-        className="h-9 w-9 flex items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-base select-none shrink-0"
+        className="h-9 w-9 flex items-center justify-center rounded-lg border border-border-default bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-base select-none shrink-0"
       >
         −
       </button>
 
-      <div className="relative inline-flex items-center flex-1 sm:flex-initial">
+      <div className="relative inline-flex items-center flex-1 @lg/form:flex-initial">
         <input
           id={id}
           name={name}
@@ -229,7 +229,7 @@ export function NumberStepper({
           onChange={(e) => onChange(e.target.value)}
           onBlur={onBlur}
           aria-describedby={`${id}-help`}
-          className={`w-full sm:w-32 text-center px-2.5 py-1.5 font-mono text-sm rounded-lg border border-border-subtle bg-surface-page text-text-primary focus:ring-2 focus:ring-border-focus focus:outline-hidden disabled:opacity-50 transition-shadow ${
+          className={`w-full @lg/form:w-32 text-center px-2.5 py-1.5 font-mono text-sm rounded-lg border border-border-default bg-surface-page text-text-primary focus:ring-2 focus:ring-border-focus focus:outline-hidden disabled:opacity-50 transition-shadow ${
             unit ? "pr-11" : ""
           }`}
         />
@@ -245,7 +245,7 @@ export function NumberStepper({
         aria-label={`Increase ${label}`}
         onClick={() => onStep(step)}
         disabled={disabled || (max !== undefined && value >= max)}
-        className="h-9 w-9 flex items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-base select-none shrink-0"
+        className="h-9 w-9 flex items-center justify-center rounded-lg border border-border-default bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-base select-none shrink-0"
       >
         +
       </button>
@@ -283,8 +283,8 @@ export function DistanceSliderControl({
   const displayVal = draftValue !== undefined ? draftValue : String(value);
 
   return (
-    <div className="flex flex-col items-start sm:items-end gap-1.5 w-full">
-      <div className="inline-flex flex-col sm:flex-row items-start sm:items-center gap-2.5 w-full sm:justify-end">
+    <div className="flex flex-col items-start @lg/form:items-end gap-1.5 w-full">
+      <div className="inline-flex flex-col @lg/form:flex-row items-start @lg/form:items-center gap-2.5 w-full @lg/form:justify-end">
         <input
           type="range"
           min={min}
@@ -294,7 +294,7 @@ export function DistanceSliderControl({
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
           aria-label={`${label} slider`}
-          className="w-full sm:w-32 accent-accent-primary cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+          className="w-full @lg/form:w-32 onx-distance cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
         />
 
         <div className="inline-flex items-center gap-1.5">
@@ -303,7 +303,7 @@ export function DistanceSliderControl({
             aria-label={`Decrease ${label}`}
             onClick={() => onStep(-1)}
             disabled={disabled || value <= min}
-            className="h-8 w-8 flex items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-sm select-none shrink-0"
+            className="h-8 w-8 flex items-center justify-center rounded-lg border border-border-default bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-sm select-none shrink-0"
           >
             −
           </button>
@@ -320,7 +320,7 @@ export function DistanceSliderControl({
               onChange={(e) => onChange(e.target.value)}
               onBlur={onBlur}
               aria-describedby={`${id}-help`}
-              className="w-20 text-center px-1.5 py-1 font-mono text-sm rounded-lg border border-border-subtle bg-surface-page text-text-primary focus:ring-2 focus:ring-border-focus focus:outline-hidden disabled:opacity-50"
+              className="w-20 text-center px-1.5 py-1 font-mono text-sm rounded-lg border border-border-default bg-surface-page text-text-primary focus:ring-2 focus:ring-border-focus focus:outline-hidden disabled:opacity-50"
             />
             <span className="text-xs font-mono text-text-muted shrink-0">
               {unit}
@@ -332,7 +332,7 @@ export function DistanceSliderControl({
             aria-label={`Increase ${label}`}
             onClick={() => onStep(1)}
             disabled={disabled || value >= max}
-            className="h-8 w-8 flex items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-sm select-none shrink-0"
+            className="h-8 w-8 flex items-center justify-center rounded-lg border border-border-default bg-surface-page text-text-secondary hover:text-text-primary hover:bg-surface-hover active:scale-95 disabled:opacity-35 disabled:pointer-events-none transition-all cursor-pointer font-semibold text-sm select-none shrink-0"
           >
             +
           </button>

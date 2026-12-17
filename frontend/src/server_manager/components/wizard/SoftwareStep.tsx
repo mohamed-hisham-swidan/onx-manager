@@ -30,10 +30,11 @@ export function SoftwareStep({
               type="button"
               key={sw.type}
               onClick={() => onSelect(sw.type)}
-              className={`text-left p-4 rounded-xl border-2 transition-all cursor-pointer ${
+              aria-pressed={isSelected}
+              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
                 isSelected
                   ? "border-accent-primary bg-accent-primary/15 shadow-xs"
-                  : "border-border-default hover:border-accent-primary bg-surface-card"
+                  : "border-border-subtle hover:border-border-hover bg-surface-card"
               }`}
             >
               <div className="flex items-start gap-3">
@@ -46,16 +47,9 @@ export function SoftwareStep({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-text-primary">{sw.name}</span>
-                    {platform.kind && (
-                      <span
-                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
-                        style={{ backgroundColor: `${platform.color}22`, color: platform.color }}
-                      >
-                        {platform.kind}
-                      </span>
-                    )}
+                  {isSelected && <Icon name="check" size={16} className="text-text-accent" />} 
                   </div>
-                  <div className="text-xs text-text-muted mt-1">
+                  <div className="text-[.90625rem] text-text-secondary mt-1">
                     {platform.description ?? sw.description}
                   </div>
                 </div>
@@ -69,24 +63,23 @@ export function SoftwareStep({
             type="button"
             data-testid="software-card-modpack"
             onClick={onSelectModpack}
-            className={`text-left p-4 rounded-xl border-2 transition-all cursor-pointer ${
+            aria-pressed={modpackSelected}
+            className={`sm:col-span-2 text-left p-4 rounded-xl border transition-colors cursor-pointer ${
               modpackSelected
                 ? "border-accent-primary bg-accent-primary/15 shadow-xs"
-                : "border-border-default hover:border-accent-primary bg-surface-card"
+                : "border-border-subtle hover:border-border-hover bg-surface-card"
             }`}
           >
             <div className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-accent-primary/15 text-accent-primary">
+              <span className="mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-accent-primary/15 text-text-accent">
                 <Icon name="modrinth" size={24} />
               </span>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-text-primary">Modpack</span>
-                  <span className="rounded-full bg-accent-primary/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-accent-primary">
-                    Modpack
-                  </span>
+                {modpackSelected && <Icon name="check" size={16} className="text-text-accent" />}
                 </div>
-                <div className="text-xs text-text-muted mt-1">
+                <div className="text-[.90625rem] text-text-secondary mt-1">
                   Pick a Modrinth modpack or upload a local .mrpack / CurseForge .zip.
                 </div>
               </div>

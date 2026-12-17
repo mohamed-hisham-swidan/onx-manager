@@ -11,7 +11,7 @@ import {
   useServerDetail,
   useUpdateServer,
 } from "@/server_manager/hooks/useServers";
-import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useBranchDraft, useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { ServerSettingsShell } from "@/server_manager/components/server-settings/ServerSettingsShell";
 import { GeneralServerTab } from "@/server_manager/components/server-settings/GeneralServerTab";
@@ -110,29 +110,16 @@ export function ServerSettingsPage() {
   ]);
   const urlTabParam = searchParams.get("tab") as ServerSettingsTabId | null;
   const urlActionParam = searchParams.get("action");
-  const initialTabFromUrl: ServerSettingsTabId =
+  const activeTab: ServerSettingsTabId =
     urlTabParam && validTabIds.has(urlTabParam)
       ? urlTabParam
       : urlActionParam === "change-version"
         ? "lifecycle"
         : "general";
 
-  const [activeTab, setActiveTab] = useState<ServerSettingsTabId>(initialTabFromUrl);
-  const [syncedUrlKey, setSyncedUrlKey] = useState(
-    `${urlTabParam ?? ""}:${urlActionParam ?? ""}`,
-  );
-  const curUrlKey = `${urlTabParam ?? ""}:${urlActionParam ?? ""}`;
-  if (syncedUrlKey !== curUrlKey) {
-    setSyncedUrlKey(curUrlKey);
-    if (urlTabParam && validTabIds.has(urlTabParam)) {
-      setActiveTab(urlTabParam);
-    } else if (urlActionParam === "change-version") {
-      setActiveTab("lifecycle");
-    }
-  }
   const handleTabChange = useCallback(
     (tab: ServerSettingsTabId) => {
-      setActiveTab(tab);
+      document.scrollingElement?.scrollTo?.(0, 0);
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -154,6 +141,7 @@ export function ServerSettingsPage() {
       (prev) => {
         if (!prev.has("action")) return prev;
         const next = new URLSearchParams(prev);
+        if (!next.has("tab")) next.set("tab", "lifecycle");
         next.delete("action");
         return next;
       },
@@ -204,7 +192,9 @@ export function ServerSettingsPage() {
     () => (server ? extractCustomProperties(server) : {}),
     [server],
   );
-
+  useBranchDraft(form && baseline && (Object.keys(rawDrafts).length > 0 || computeDirtyFields(form, baseline).length > 0)
+    ? "server settings"
+    : null);
   if (isLoading) {
     return (
       <div className="mx-auto max-w-6xl space-y-4">
@@ -529,6 +519,7 @@ export function ServerSettingsPage() {
                   isMainBranch={isMainBranch && isMainProtected}
                   isWorkingBranch={isWorkingBranch}
                   activeBranch={activeBranch}
+              branchPort={isWorkingBranch ? branchRuntimeQuery.data?.port_set?.game_port : undefined}
                   onUpdateForm={handleUpdateForm}
                   onNumericChange={handleNumericChange}
                   onNumericBlur={handleNumericBlur}
@@ -591,6 +582,7 @@ export function ServerSettingsPage() {
               {activeTab === "danger" && (
                 <DangerZoneTab
                   serverId={effectiveServerId}
+              serverName={server.name}
                   canIsolate={Boolean(permissions.isOwner || permissions.isAdmin)}
                   canDelete={canDelete}
                   isDeleting={deleteServer.isPending}

@@ -85,6 +85,7 @@ export function ModpackStep({
         }
         selectedFile={selectedModpack?.source === "file" ? selectedModpack.file : null}
         onSelect={handlePickerSelect}
+        onSourceChange={() => onSelectModpack(null)}
       />
 
       {selectedModpack && (
@@ -101,7 +102,7 @@ export function ModpackStep({
                   className="h-10 w-10 shrink-0 rounded-lg object-cover bg-surface-elevated"
                 />
               ) : (
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-accent-primary/15 text-accent-primary">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-accent-primary/15 text-text-accent">
                   <Icon
                     name={selectedModpack.source === "modrinth" ? "modrinth" : "upload"}
                     size={18}
@@ -109,10 +110,10 @@ export function ModpackStep({
                 </div>
               )}
               <div className="min-w-0">
-                <div className="text-sm font-semibold text-text-primary truncate">
+                <div className="text-sm font-semibold text-text-primary wrap-anywhere">
                   {selectedModpack.title}
                 </div>
-                <div className="text-xs text-text-muted truncate">
+                <div className="text-xs text-text-muted wrap-anywhere">
                   {selectedModpack.source === "modrinth"
                     ? `Modrinth · v${selectedModpack.versionNumber}`
                     : `Local file · ${selectedModpack.file.name} (${formatBytes(selectedModpack.file.size)})`}
@@ -185,11 +186,12 @@ export function ModpackStep({
         </div>
       )}
 
+      {!selectedModpack && <p className="text-sm text-text-secondary">Select a pack version or a local archive to continue.</p>}
       <div className="flex items-center justify-between pt-2">
         <button
           type="button"
           onClick={onBack}
-          className="text-sm text-accent-primary hover:underline cursor-pointer"
+          className="text-sm text-text-accent hover:underline cursor-pointer"
         >
           Back
         </button>

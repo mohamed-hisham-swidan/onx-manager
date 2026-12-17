@@ -15,7 +15,7 @@ describe("ServerModeChooser", () => {
     expect(
       screen.getByText("Standard server folders with no extra setup. Recommended for most servers."),
     ).toBeInTheDocument();
-    expect(screen.getByText("Active")).toBeInTheDocument();
+    expect(simpleCard).toHaveAttribute("aria-pressed", "true");
   });
 
   it("does not render Advanced mode option when advancedEnabled is omitted or false", () => {
@@ -64,7 +64,7 @@ describe("ServerModeChooser", () => {
     expect(screen.getByTestId("server-mode-advanced")).toBeDisabled();
   });
 
-  it("renders Advanced card with Preview badge and description when advancedEnabled is true", () => {
+  it("renders Advanced card with Git label and description when advancedEnabled is true", () => {
     const onChange = vi.fn();
     render(
       <ServerModeChooser
@@ -80,11 +80,10 @@ describe("ServerModeChooser", () => {
     expect(screen.getByText("Git & Versioning")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Save server snapshots, test changes safely, and roll back anytime.",
+        "Track configuration changes in Git and test them on separate branches.",
       ),
     ).toBeInTheDocument();
-    // Simple card should show Active badge when value="simple"
-    expect(screen.getByText("Active")).toBeInTheDocument();
+    expect(screen.getByTestId("server-mode-simple")).toHaveAttribute("aria-pressed", "true");
     // Advanced card should not have selected styling
     expect(advancedCard.className).toContain("border-border-default");
   });
@@ -107,7 +106,7 @@ describe("ServerModeChooser", () => {
     expect(onChange).toHaveBeenCalledWith("advanced");
   });
 
-  it("applies selected styling to Advanced card and hides Simple Active badge when value is 'advanced'", () => {
+  it("applies selected styling to Advanced card and deselects Simple when value is 'advanced'", () => {
     const onChange = vi.fn();
     render(
       <ServerModeChooser
@@ -120,8 +119,8 @@ describe("ServerModeChooser", () => {
     const simpleCard = screen.getByTestId("server-mode-simple");
     const advancedCard = screen.getByTestId("server-mode-advanced");
 
-    // Simple Active badge absent when value="advanced"
-    expect(screen.queryByText("Active")).not.toBeInTheDocument();
+    expect(simpleCard).toHaveAttribute("aria-pressed", "false");
+    expect(advancedCard).toHaveAttribute("aria-pressed", "true");
     // Simple card has unselected styling
     expect(simpleCard.className).toContain("border-border-default");
     // Advanced card has selected styling

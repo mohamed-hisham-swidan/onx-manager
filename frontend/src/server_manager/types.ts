@@ -497,6 +497,8 @@ export interface BranchProtectionResponse {
 }
 
 export interface ServerBranch {
+  uncommitted_changes_count?: number;
+  has_uncommitted_changes?: boolean;
   id: string;
   server_id: string;
   name: string;
@@ -630,21 +632,29 @@ export interface SetEditModeResponse {
   mode: string;
 }
 
-export interface LiveChangeEntry {
+export interface WorktreeFileDiffResponse {
   path: string;
-  classification?: string;
-  change?: string;
-  change_type?: string;
-  size_bytes?: number;
+  status: string;
+  is_binary: boolean;
+  truncated: boolean;
+  redacted_lines: number;
+  additions: number;
+  deletions: number;
+  lines: {
+    type: "hunk" | "context" | "add" | "remove";
+    old_line: number | null;
+    new_line: number | null;
+    content: string;
+  }[];
 }
 
 export interface ScanLiveChangesResponse {
-  changes: LiveChangeEntry[];
-  has_changes?: boolean;
-  auto_commit?: string | null;
-  review_id?: string | null;
-  base_commit_id?: string | null;
-  detected_at?: string;
+  changes: { path: string; change: "added" | "modified" | "deleted"; classification: string }[];
+  auto_commit: unknown;
+  base_commit_id: string | null;
+  diff: DiffResponse | null;
+  suggested_message: string | null;
+  file_diff: WorktreeFileDiffResponse | null;
 }
 
 export interface ServerTag {
@@ -679,7 +689,21 @@ export interface ModDiff {
   modified?: (string | ModDiffEntry)[];
 }
 
+export interface EnvironmentSummary {
+  branch: string;
+  sha: string;
+  minecraft_version: string;
+  loader: string;
+  loader_version: string;
+  plugins_count: number;
+  added_plugins_sample?: string[];
+}
+
 export interface DiffResponse {
+  requires_environment_choice?: boolean;
+  target_summary?: EnvironmentSummary | null;
+  source_summary?: EnvironmentSummary | null;
+  online_mode_disabled_warning?: boolean;
   from_commit_id: string;
   to_commit_id: string;
   has_changes: boolean;
@@ -771,6 +795,9 @@ export interface GetActivityParams {
 // Live refresh, snapshots & secret vault types
 
 export interface MergeCommitsRequest {
+  environment_choice?: "source" | "target";
+  expected_target_sha?: string;
+  expected_source_sha?: string;
   target_branch_name: string;
   source_branch_name?: string | null;
   parent_commit_ids?: string[];
@@ -794,7 +821,7 @@ export interface MergeCommitsResponse {
   source_branch?: string | null;
   restored_from_sha?: string | null;
   /** Whether a merge into main was also applied to the live server directory. */
-  live_sync?: "applied" | "pending";
+  live_sync?: "applied" | "pending" | "syncing";
   live_sync_reason?: string;
   conflicting_files?: string[];
   server_running?: boolean;
@@ -819,6 +846,8 @@ export interface RefreshJournalSummary {
 }
 
 export interface RefreshStateResponse {
+  has_retained_previous_tree: boolean;
+  previous_tree_expires_at: string | null;
   server_id: string;
   active_journal: RefreshJournalSummary | null;
   latest_journal: RefreshJournalSummary | null;
@@ -871,6 +900,8 @@ export interface RefreshActionResponse {
 }
 
 export interface ClassCSnapshot {
+  trigger: "pre_deploy" | "manual" | "unknown";
+  files_preview: string[];
   snapshot_id: string;
   server_id: string;
   created_at: string | null;

@@ -9,11 +9,13 @@ import { toast } from "@/stores/toastStore";
 import { setFileDownloadDragData } from "@/utils/fileDrag";
 import { useClipboard } from "@/hooks/useClipboard";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
-import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useBranchDraft, useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import type { FileContentResponse, FileItem, LiveStateWriteResponse } from "@/server_manager/types";
 import type { UploadProgressState } from "./FilesToolbar";
 import {
   clampSplitRatio,
+  canDeleteFile,
+  isPanelManagedPath,
   DEFAULT_FILES_SPLIT_RATIO,
   extractApiErrorMessage,
   isBinaryFile,
@@ -303,7 +305,7 @@ export function useServerFilesController() {
     ? true
     : activeEditorIsLiveState
       ? isNonMainLiveStateReadOnly || isRowReadOnly
-      : readOnlyBranch || isRowReadOnly;
+        : readOnlyBranch || isRowReadOnly || Boolean(editingFile && isPanelManagedPath(editingFile.path));
 
   const isEditingImage = Boolean(
     editingFile && activeFileSource === "branch" && isImageFile(editingFile.name),
@@ -350,6 +352,7 @@ export function useServerFilesController() {
     displayedContentRef.current = displayedContent;
   }, [displayedContent]);
   const isDirty = !activeEditorIsLogs && userEdited && editContent !== savedContent;
+  useBranchDraft(isDirty && editingFile ? editingFile.path : null);
   const isBinary = activeFileSource === "branch" && fileContentQuery.data?.is_binary === true;
 
   const handleMutationError = (title: string, err: unknown) => {
@@ -863,7 +866,10 @@ export function useServerFilesController() {
     return () => window.clearTimeout(timer);
   }, [highlightedFilePath, paginatedRows]);
 
-  const allSelectablePaths = useMemo(() => paginatedRows.map((f) => f.path), [paginatedRows]);
+  const allSelectablePaths = useMemo(
+    () => paginatedRows.filter((row) => canDeleteFile(row, activeBranch)).map((row) => row.path),
+    [paginatedRows, activeBranch],
+  );
   const isAllSelected = allSelectablePaths.length > 0 && allSelectablePaths.every((p) => selectedPaths.has(p));
 
   const pathParts = currentPath.split("/").filter(Boolean);

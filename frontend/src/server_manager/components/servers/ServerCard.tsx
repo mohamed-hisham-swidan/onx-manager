@@ -96,8 +96,8 @@ export function ServerCard({
   return (
     <article
       data-testid={`server-card-${s.server_id}`}
-      onClick={() => {
-        if (isDeleting) return;
+      onClick={(event) => {
+        if (isDeleting || window.getSelection()?.toString() || (event.target instanceof Element && event.target.closest("button, a, details"))) return;
         navigate(`/servers/${s.server_id}/console`);
       }}
       className={`group relative flex flex-col justify-between min-w-0 rounded-xl border border-border-subtle bg-surface-card p-4 transition-colors duration-150 ${
@@ -127,31 +127,92 @@ export function ServerCard({
                     e.stopPropagation();
                     if (isDeleting) e.preventDefault();
                   }}
-                  className="block truncate text-base font-semibold text-text-primary transition-colors group-hover:text-text-accent"
+                  className="block wrap-anywhere text-base font-semibold text-text-primary transition-colors group-hover:text-text-accent"
                 >
                   {s.name}
                 </Link>
               </div>
             </div>
 
-            <div className="shrink-0">
+              <div className="flex shrink-0 items-center gap-1">
               <StatusBadge
                 status={s.status}
                 className={isRunning || isStarting ? "animate-none" : ""}
               />
+                <details className="relative shrink-0" 
+                  onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.currentTarget.open = false;
+                      event.currentTarget.querySelector("summary")?.focus();
+                    }
+                  }}>
+                  <summary className="cursor-pointer list-none rounded-lg px-2 py-1.5 text-sm font-medium text-text-secondary hover:bg-surface-hover" aria-label={`More actions for ${s.name}`}>More</summary>
+                  <div className="absolute right-0 z-20 mt-1 w-44 rounded-lg border border-border-subtle bg-surface-elevated p-1 shadow-lg">
+          {canFiles && (
+            <Link
+              to={`/servers/${s.server_id}/files`}
+              onClick={(e) => {
+                if (isDeleting) e.preventDefault();
+              }}
+              title="Browse Files"
+              aria-label={`Browse Files ${s.name}`}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+            >
+              <Icon name="files" size={15} /> Files
+            </Link>
+          )}
+          {canExpose && <Link to={`/servers/${s.server_id}/network`} title="Exposure" aria-label={`Exposure ${s.name}`}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-text-secondary hover:bg-surface-hover hover:text-text-primary"><Icon name="network" size={15} /> Exposure</Link>}
+          <Link
+            to={`/servers/${s.server_id}/backups`}
+            onClick={(e) => {
+              if (isDeleting) e.preventDefault();
+            }}
+            title="View Backups"
+            aria-label={`View Backups ${s.name}`}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+          >
+            <Icon name="backup" size={15} /> Backups
+          </Link>
+          <Link
+            to={`/servers/${s.server_id}/settings`}
+            onClick={(e) => {
+              if (isDeleting) e.preventDefault();
+            }}
+            title="Server Settings"
+            aria-label={`Server Settings ${s.name}`}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+          >
+            <Icon name="settings" size={15} /> Settings
+          </Link>
+          {canDelete && onDelete && (
+            <button
+              type="button"
+              onClick={(e) => onDelete(s, e)}
+              disabled={isDeleting}
+              aria-label={`Delete ${s.name}`}
+              title="Delete"
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-text-secondary transition-colors border-t border-border-subtle text-status-danger hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+            >
+              <Icon name="trash" size={15} /> Delete server
+            </button>
+          )}
+                  </div>
+                </details>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             <LoaderBadge loader={s.server_type} />
-            <span className="whitespace-nowrap rounded-md border border-border-subtle bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+            <span className="whitespace-nowrap  font-mono text-xs text-text-secondary">
               {s.minecraft_version}
             </span>
-            <span className="whitespace-nowrap rounded-md border border-border-subtle bg-surface-elevated px-1.5 py-0.5 text-[11px] font-medium text-text-muted">
+            <span className="whitespace-nowrap  text-xs font-medium text-text-muted">
               {serverModeLabel(serverMode)}
             </span>
             {s.active_branch && (
-              <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-accent-primary/25 bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-text-accent">
+              <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-accent-primary/25 bg-accent-primary/10 px-1.5 py-0.5 font-mono text-xs font-medium text-text-accent">
                 <Icon name="version-branch" size={11} />
                 <span className="truncate">{s.active_branch}</span>
               </span>
@@ -159,7 +220,7 @@ export function ServerCard({
             {uptimeText && (
               <span
                 data-testid="server-card-uptime"
-                className="ml-auto whitespace-nowrap font-mono text-[11px] text-text-muted"
+                className="ml-auto whitespace-nowrap font-mono text-xs text-text-muted"
               >
                 {uptimeText}
               </span>
@@ -168,45 +229,30 @@ export function ServerCard({
         </div>
 
         {/* Zone 2: MOTD & 1-Click Copyable Join Address */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted/60 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 text-sm text-text-secondary">
           {cleanMotd && (
             <p
-              className="min-w-0 grow basis-28 truncate text-xs text-text-secondary"
+              className="min-w-0 basis-full wrap-anywhere text-xs text-text-secondary"
               title={cleanMotd}
             >
               {cleanMotd}
             </p>
           )}
-
-          <button
-            type="button"
-            onClick={(e) => onCopyAddress(address, s.server_id, e)}
+          {isPublic && <Icon name="globe" size={14} />}
+          <code className="min-w-0 select-text wrap-anywhere text-text-primary">{address}</code>
+          <button type="button" onClick={(e) => onCopyAddress(address, s.server_id, e)}
             aria-label={`Copy join address ${address}`}
-            title={`Copy join address: ${address}`}
-            className={`inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-2 py-1 font-mono text-[11px] font-medium text-text-primary transition-colors hover:border-border-default hover:bg-surface-hover cursor-pointer ${
-              cleanMotd ? "max-w-full" : "w-full"
-            }`}
-          >
-            {isPublic && (
-              <Icon name="globe" size={11} className="text-status-success shrink-0" />
-            )}
-            <span className="min-w-0 flex-1 truncate text-left">
-              {address}
-            </span>
-            <Icon
-              name={isCopied ? "check" : "copy"}
-              size={11}
-              className={isCopied ? "text-status-success shrink-0" : "text-text-muted shrink-0"}
-            />
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-text-accent hover:bg-surface-hover">
+            <Icon name={isCopied ? "check" : "copy"} size={13} />{isCopied ? "Copied" : "Copy"}
           </button>
         </div>
 
         {/* Zone 3: Alive Telemetry / Provisioning / Offline Specs */}
         {isRunning ? (
-          <div className="space-y-2.5 rounded-xl border border-border-subtle bg-surface-elevated/70 p-3">
+          <div className="space-y-2.5 border-t border-border-subtle pt-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <div className="text-[11px] text-text-muted">Players</div>
+                <div className="text-xs text-text-muted">Players</div>
                 <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-text-primary">
                   {telemetry?.players ?? "—"}{" "}
                   <span className="text-xs font-normal text-text-muted">
@@ -216,7 +262,7 @@ export function ServerCard({
               </div>
 
               <div>
-                <div className="text-[11px] text-text-muted">TPS</div>
+                <div className="text-xs text-text-muted">TPS</div>
                 <div
                   className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${tpsColorClass(
                     telemetry?.tps ?? null,
@@ -229,7 +275,7 @@ export function ServerCard({
 
             <div className="grid grid-cols-2 gap-3 border-t border-border-subtle/70 pt-2.5">
               <div>
-                <div className="flex items-center justify-between text-[11px]">
+                <div className="flex items-center justify-between text-xs">
                   <span className="text-text-muted">Memory</span>
                   <span className="font-mono tabular-nums text-text-secondary">
                     {ramUsedMb != null ? formatRamGb(ramUsedMb) : "—"}
@@ -247,7 +293,7 @@ export function ServerCard({
               </div>
 
               <div>
-                <div className="flex items-center justify-between text-[11px]">
+                <div className="flex items-center justify-between text-xs">
                   <span className="text-text-muted">CPU</span>
                   <span className="font-mono tabular-nums text-text-secondary">
                     {cpuPercent != null ? `${cpuPercent.toFixed(1)}%` : "—"}
@@ -301,24 +347,24 @@ export function ServerCard({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-3 rounded-xl border border-border-subtle bg-surface-elevated/70 p-3">
-            <div className="px-2">
-              <div className="text-[11px] font-medium text-text-muted">
+          <div className="grid grid-cols-2 gap-3 border-t border-border-subtle pt-3">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-text-muted">
                 Gamemode
               </div>
               <div className="mt-0.5 truncate font-mono text-sm font-semibold capitalize text-text-primary">
                 {s.gamemode || "survival"}
               </div>
             </div>
-            <div className="px-2">
-              <div className="text-[11px] font-medium text-text-muted">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-text-muted">
                 Max Players
               </div>
               <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-text-primary">
                 {s.max_players || 20}
               </div>
             </div>
-            <div className="col-span-2 grid grid-cols-2 gap-x-6 gap-y-2 border-t border-border-subtle pt-3 text-[11px] text-text-muted">
+            <div className="col-span-2 grid grid-cols-2 gap-x-6 gap-y-2 border-t border-border-subtle pt-3 text-xs text-text-muted">
               <div className="flex justify-between gap-2">
                 Memory <span className="font-mono text-text-secondary">{ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}</span>
               </div>
@@ -348,59 +394,11 @@ export function ServerCard({
             }}
             title="Open Console"
             aria-label={`Open Console ${s.name}`}
-            className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+              className="inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-text-accent hover:bg-surface-hover"
           >
             <Icon name="console" size={15} />
+              {s.status === "crashed" ? "View crash logs" : "Console"}
           </Link>
-          {canFiles && (
-            <Link
-              to={`/servers/${s.server_id}/files`}
-              onClick={(e) => {
-                if (isDeleting) e.preventDefault();
-              }}
-              title="Browse Files"
-              aria-label={`Browse Files ${s.name}`}
-              className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
-            >
-              <Icon name="files" size={15} />
-            </Link>
-          )}
-          {canExpose && <Link to={`/servers/${s.server_id}/network`} title="Exposure" aria-label={`Exposure ${s.name}`}
-            className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"><Icon name="network" size={15} /></Link>}
-          <Link
-            to={`/servers/${s.server_id}/backups`}
-            onClick={(e) => {
-              if (isDeleting) e.preventDefault();
-            }}
-            title="View Backups"
-            aria-label={`View Backups ${s.name}`}
-            className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
-          >
-            <Icon name="backup" size={15} />
-          </Link>
-          <Link
-            to={`/servers/${s.server_id}/settings`}
-            onClick={(e) => {
-              if (isDeleting) e.preventDefault();
-            }}
-            title="Server Settings"
-            aria-label={`Server Settings ${s.name}`}
-            className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
-          >
-            <Icon name="settings" size={15} />
-          </Link>
-          {canDelete && onDelete && (
-            <button
-              type="button"
-              onClick={(e) => onDelete(s, e)}
-              disabled={isDeleting}
-              aria-label={`Delete ${s.name}`}
-              title="Delete"
-              className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-            >
-              <Icon name="trash" size={15} />
-            </button>
-          )}
         </div>
 
         <div className="flex items-center gap-1">
@@ -411,7 +409,7 @@ export function ServerCard({
               disabled={isBusy || isStartCooldown}
               aria-label={`Start ${s.name}`}
               title="Start"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-transparent bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50"
             >
               <Icon name="play" size={12} />
               <span>{isBusy || isStartCooldown ? "Starting..." : "Start"}</span>

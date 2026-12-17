@@ -351,7 +351,7 @@ export function BackupListPage() {
       {/* Header Row */}
       <PageHeader
         title="Backups"
-        description="Snapshots, encrypted archives, and automated backup schedules."
+        description={routeServerId ? `All backups for ${serverMap.get(routeServerId) ?? routeServerId}. This list is not filtered by branch.` : "Snapshots, encrypted archives, and automated backup schedules."}
         icon="backup"
         className="mb-0"
         actions={
@@ -588,7 +588,7 @@ export function BackupListPage() {
                 <table className="w-full border-collapse text-sm text-text-primary max-xl:[&_td]:px-2 max-xl:[&_th]:px-2 [&_td:nth-child(3)]:whitespace-nowrap [&_td:nth-child(4)]:whitespace-nowrap [&_td:nth-child(5)]:whitespace-nowrap">
                   <thead>
                     <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-medium text-text-muted">
-                      <th className="px-4 py-3 text-left">Server</th>
+                    {!isServerScoped && <th className="px-4 py-3 text-left">Server</th>}
                       <th className="px-4 py-3 text-left">Backup</th>
                       <th className="px-4 py-3 text-left">Status</th>
                       <th className="px-4 py-3 text-left">Size</th>
@@ -617,7 +617,7 @@ export function BackupListPage() {
                           onClick={() => setDetailsBackup(b)}
                           className="transition-colors hover:bg-surface-hover/50 cursor-pointer"
                         >
-                          <td className="px-4 py-3">
+                      {!isServerScoped && <td className="px-4 py-3">
                             <div className="flex flex-col gap-1 items-start">
                               {server.deleted ? (
                                 <span className="inline-flex items-center rounded-md bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-muted">
@@ -631,10 +631,11 @@ export function BackupListPage() {
                               )}
                               <HashBadge hash={b.backup_id} />
                             </div>
-                          </td>
+                          </td>}
 
                           <td className="px-4 py-3">
                             <div className="flex flex-wrap items-center gap-2">
+                          {isServerScoped && <HashBadge hash={b.backup_id} />}
                               <span
                                 className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium border ${
                                   b.tier === "tier_2"
@@ -853,7 +854,7 @@ export function BackupListPage() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 space-y-1">
-                          {server.deleted ? (
+                          {!isServerScoped && (server.deleted ? (
                             <span className="inline-flex items-center rounded-md bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-muted">
                               Deleted Server
                             </span>
@@ -862,7 +863,7 @@ export function BackupListPage() {
                               className="block truncate text-sm font-semibold text-text-primary hover:text-text-accent hover:underline">
                               {server.name}
                             </Link>
-                          )}
+                      ))}
                           <HashBadge hash={b.backup_id} />
                         </div>
                         <span
@@ -1059,7 +1060,7 @@ export function BackupListPage() {
         title="Restore backup?"
         description={
           restoreTarget
-            ? restoreDescription(verifyResults[restoreTarget.backup_id])
+            ? `Restore ${restoreTarget.backup_id} to ${resolveBackupServer(restoreTarget, serverMap, serversResolved).name}. ${restoreDescription(verifyResults[restoreTarget.backup_id])}`
             : undefined
         }
         confirmLabel="Restore"

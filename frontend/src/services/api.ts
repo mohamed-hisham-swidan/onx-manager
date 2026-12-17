@@ -1009,12 +1009,16 @@ export function createApiClient(
           body: { path, content },
         },
       ),
-    getLiveChanges: (serverId: string, source: string = "main") =>
+    scanLiveChanges: (
+      serverId: string,
+      source = "main",
+      { includeDiff = false, path }: { includeDiff?: boolean; path?: string } = {},
+    ) =>
       request<ScanLiveChangesResponse>(
         `/api/v1/servers/${serverId}/versioning/import-review/scan`,
         {
           method: "POST",
-          body: { source },
+          body: { source, include_diff: includeDiff, path },
         },
       ),
     // Branch Management, Tags & Diffing
@@ -1087,18 +1091,29 @@ export function createApiClient(
       ),
     listPlugins: async (serverId: string, branch?: string) => {
       let hasUncommitted = false;
+      let enrichmentPending = false;
       const items = await request<PluginResponse[]>(`/api/v1/servers/${serverId}/plugins`, {
         params: branch ? { branch } : undefined,
         onResponse: (res) => {
           hasUncommitted = res.headers.get("X-ONX-Has-Uncommitted") === "true";
+          enrichmentPending = res.headers.get("X-ONX-Enrichment-Pending") === "true";
         },
       });
-      if (hasUncommitted && Array.isArray(items)) {
-        Object.defineProperty(items, "__hasUncommitted", {
-          value: true,
-          enumerable: false,
-          configurable: true,
-        });
+      if (Array.isArray(items)) {
+        if (hasUncommitted) {
+          Object.defineProperty(items, "__hasUncommitted", {
+            value: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (enrichmentPending) {
+          Object.defineProperty(items, "__enrichmentPending", {
+            value: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
       }
       return items;
     },
@@ -1454,6 +1469,10 @@ export function createApiClient(
     },
     resetAgent: () =>
       request<AgentStatusResponse>("/api/v1/exposure/agent/reset", {
+        method: "POST",
+      }),
+    restartAgent: () =>
+      request<AgentStatusResponse>("/api/v1/exposure/agent/restart", {
         method: "POST",
       }),
 

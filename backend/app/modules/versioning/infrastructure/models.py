@@ -246,7 +246,7 @@ class ServerRepoLeaseModel(Base):
     server_id = Column(String(36), primary_key=True)
     holder = Column(String(128), nullable=True)
     fencing_token = Column(BigInteger, nullable=False, default=0)
-    previous_tree_retention = Column(String(32), nullable=False, default="until_health_gate")
+    previous_tree_retention = Column(String(32), nullable=False, default="24h")
     acquired_at = Column(DateTime(timezone=True), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)

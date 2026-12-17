@@ -3,6 +3,7 @@ import { Icon } from "./Icon";
 
 const STYLES: Record<ToastType, { ring: string; icon: "check" | "alert" | "info"; iconColor: string }> = {
   success: { ring: "border-status-success/40", icon: "check", iconColor: "text-status-success" },
+  warning: { ring: "border-status-warning/40", icon: "alert", iconColor: "text-status-warning" },
   error: { ring: "border-status-danger/40", icon: "alert", iconColor: "text-status-danger" },
   info: { ring: "border-accent-primary/40", icon: "info", iconColor: "text-accent-primary" },
 };

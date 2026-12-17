@@ -23,6 +23,7 @@ desktop/dist/
 desktop/release/
 desktop/out/
 .vite/
+*.timestamp-*.mjs
 *.local
 
 # Isolated installer runtime (portable Node.js / cloudflared)

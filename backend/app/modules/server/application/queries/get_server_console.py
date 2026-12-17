@@ -165,6 +165,13 @@ class GetServerConsoleHandler(QueryHandler[GetServerConsoleQuery]):
                 try:
                     if query.since_start and isinstance(provider, DockerProvider):
                         lines = await provider.session_console(handle)
+                    elif is_active_runtime and isinstance(provider, DockerProvider):
+                        since = None
+                        with contextlib.suppress(Exception):
+                            since = await provider.get_container_started_at(
+                                provider._resolve_container_name(handle)
+                            )
+                        lines = await provider.console(handle, tail=query.tail, since=since)
                     else:
                         lines = await provider.console(handle, tail=query.tail)
                     if lines:

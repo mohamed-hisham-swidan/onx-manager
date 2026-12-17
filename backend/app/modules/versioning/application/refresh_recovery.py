@@ -33,7 +33,7 @@ from pathlib import Path
 from app.core.config import AppSettings
 from app.core.exceptions import ValidationError
 from app.core.host_state import HostStateLayout, validate_server_segment
-from app.modules.versioning.application.repo_lease import RepoLeaseManager
+from app.modules.versioning.application.repo_lease import RepoLeaseManager, RepoLeaseTimeoutError
 from app.modules.versioning.infrastructure.class_c_snapshot import (
     ClassCSnapshotService,
 )
@@ -53,6 +53,7 @@ from app.modules.versioning.infrastructure.refresh_journal import (
     RefreshJournalRepository,
     clear_server_recovery_fence,
     list_fenced_servers,
+    read_server_recovery_fence,
     write_server_recovery_fence,
 )
 
@@ -1161,12 +1162,24 @@ class RefreshStartupReconciler:
             removed.append(str(staging))
         return removed
 
+    async def prune_expired_previous_trees(self) -> list[str]:
+        """Run only expiry maintenance; never attempt startup recovery on live servers."""
+        errors: list[str] = []
+        pruned = await self._prune_previous_trees(
+            self._now or datetime.now(UTC), errors, set(), periodic=True
+        )
+        for error in errors:
+            logger.warning("Previous tree cleanup: %s", error)
+        return pruned
+
     async def _prune_previous_trees(
         self,
         now: datetime,
         errors: list[str],
         quiescing: set[str],
         fenced: set[str] | None = None,
+        *,
+        periodic: bool = False,
     ) -> list[str]:
         fenced_set = fenced or set()
         pruned: list[str] = []
@@ -1177,76 +1190,70 @@ class RefreshStartupReconciler:
             errors.append(f"expired previous-tree query failed: {exc}")
             return pruned
 
+        manager = self._repo_lease
+        if periodic and expired and manager is None:
+            manager = RepoLeaseManager(locks_dir=self._layout.locks)
         for record in expired:
-            if record.server_id in quiescing or record.server_id in fenced_set:
+            sid = record.server_id
+            if sid in quiescing or sid in fenced_set or record.phase not in _PRUNE_SAFE_PHASES:
                 continue
             try:
-                fresh = await self._repository.get(record.journal_id)
+                async with contextlib.AsyncExitStack() as stack:
+                    token = record.fencing_token
+                    if periodic:
+                        assert manager is not None
+                        lease = await stack.enter_async_context(
+                            manager.acquire(sid, holder="previous-tree-cleanup", wait_timeout=0)
+                        )
+                        # The deployment lease was released at completion. Fence
+                        # maintenance with its own live token, not that old one.
+                        token = lease.fencing_token
+                        fence = await asyncio.to_thread(
+                            read_server_recovery_fence, self._layout, sid
+                        )
+                        if fence is not None:
+                            continue
+                        if await self._repository.get_active_for_server(sid) is not None:
+                            continue
+                    fresh = await self._repository.get(record.journal_id)
+                    if (
+                        fresh is None or fresh.server_id != sid
+                        or fresh.fencing_token != record.fencing_token
+                        or fresh.phase not in _PRUNE_SAFE_PHASES or not fresh.terminal
+                        or not fresh.previous_tree_retained
+                        or not fresh.previous_tree_expires_at
+                        or fresh.previous_tree_expires_at > now
+                    ):
+                        continue
+                    if manager is not None:
+                        await manager.assert_fencing_token(sid, token)
+                    removed = await self._prune_one(fresh)
+                    if manager is not None:
+                        await manager.assert_fencing_token(sid, token)
+                    await self._mark_cleaned(fresh, errors)
+                    if removed:
+                        pruned.append(str(removed))
+            except RepoLeaseTimeoutError:
+                continue
             except Exception as exc:
-                logger.exception("Failed to re-read refresh journal %s", record.journal_id)
-                errors.append(f"{record.journal_id}: re-read failed: {exc}")
-                continue
-            if fresh is None:
-                errors.append(
-                    f"{record.journal_id}: journal vanished before previous-tree prune"
-                )
-                continue
-            if fresh.phase not in _PRUNE_SAFE_PHASES:
-                # Never race an active refresh/rollback that still owns the
-                # retained tree.
-                logger.warning(
-                    "Skipping previous-tree prune for %s: phase is %s",
-                    fresh.journal_id,
-                    fresh.phase,
-                )
-                continue
-            if self._repo_lease is not None:
-                try:
-                    # A newer lease acquisition bumps the fencing token, which
-                    # proves another writer may already own this server.
-                    await self._repo_lease.assert_fencing_token(
-                        fresh.server_id, fresh.fencing_token
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping previous-tree prune for %s: %s",
-                        fresh.journal_id,
-                        exc,
-                    )
-                    errors.append(
-                        f"{fresh.journal_id}: previous-tree prune skipped: {exc}"
-                    )
-                    continue
-            record = fresh
-            candidate = record.staging_path if record.used_exchange else record.previous_path
-            if not candidate:
-                await self._mark_cleaned(record, errors)
-                continue
-            try:
-                path = self.validate_swap_path(
-                    record.server_id,
-                    candidate,
-                    field="previous_path",
-                    live_root=record.live_path,
-                )
-            except ValidationError as exc:
-                errors.append(f"{record.journal_id}: unsafe previous_path: {exc}")
-                continue
-            if os.path.lexists(path):
-                if path.is_symlink() or not path.is_dir():
-                    errors.append(
-                        f"{record.journal_id}: previous tree is not a plain directory"
-                    )
-                    continue
-                try:
-                    shutil.rmtree(path)
-                except OSError as exc:
-                    logger.exception("Failed to prune previous tree %s", path)
-                    errors.append(f"failed to prune previous tree {path}: {exc}")
-                    continue
-                pruned.append(str(path))
-            await self._mark_cleaned(record, errors)
+                errors.append(f"{record.journal_id}: previous-tree prune skipped: {exc}")
         return pruned
+
+    async def _prune_one(self, record: RefreshJournalRecord) -> Path | None:
+        from app.modules.versioning.application.refresh_orchestrator import run_thread_shielded
+
+        candidate = record.staging_path if record.used_exchange else record.previous_path
+        if not candidate:
+            return None
+        path = self.validate_swap_path(
+            record.server_id, candidate, field="previous_path", live_root=record.live_path
+        )
+        if not os.path.lexists(path):
+            return None
+        if path.is_symlink() or not path.is_dir():
+            raise ValidationError("Previous tree is not a plain directory", field="previous_path")
+        await run_thread_shielded(lambda: shutil.rmtree(path))
+        return path
 
     async def _mark_cleaned(
         self, record: RefreshJournalRecord, errors: list[str]

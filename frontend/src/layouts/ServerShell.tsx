@@ -11,6 +11,7 @@ import { Outlet, useLocation, useParams, Link, useNavigate } from "react-router-
 import { QueryClientContext, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { TopBar } from "@/components/layout/TopBar";
 import { Sidebar } from "@/components/layout/Sidebar";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadingBar } from "@/components/ui/LoadingBar";
 import { Toaster } from "@/components/ui/Toaster";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -354,7 +355,7 @@ export function ServerShell() {
 
   const changesQuery = useQuery({
     queryKey: queryKeys.versioning.liveChanges(serverId ?? "", selectedBranch),
-    queryFn: () => api.getLiveChanges(serverId!, selectedBranch),
+    queryFn: () => api.scanLiveChanges(serverId!, selectedBranch),
     enabled: !!serverId && gitBacked && (isNonMainBranch || !mainIsProtected),
   });
   const dirty = gitBacked && (isNonMainBranch || !mainIsProtected) &&
@@ -496,6 +497,8 @@ export function ServerShell() {
     },
   });
 
+  const [branchDraft, setBranchDraft] = useState<string | null>(null);
+  const [pendingBranch, setPendingBranch] = useState<{ from: string; to: string } | null>(null);
   const selectBranch = useCallback(
     (nextBranch: string) => {
       if (typeof window !== "undefined" && serverId) {
@@ -527,6 +530,7 @@ export function ServerShell() {
     () => ({
       branch: selectedBranch,
       setBranch: selectBranch,
+      setBranchDraft,
       selectedDataTemplateId,
       setSelectedDataTemplateId,
       gitBacked,
@@ -950,7 +954,7 @@ export function ServerShell() {
           {/* Keep the Console header in normal flow so it never covers log controls. */}
           <div
             data-testid="server-context-header"
-            className={`${currentSection === "Console" ? "" : "sticky top-14"} z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-colors ${
+            className={`${currentSection === "Console" ? "" : "min-[960px]:[@media(min-height:42rem)]:sticky top-14"} z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-colors ${
               isRunning
                 ? "border-status-success-border/50 bg-surface-card/95 shadow-xs"
                 : isStarting
@@ -1004,19 +1008,23 @@ export function ServerShell() {
 
                     {gitBacked && (
                       <div
-                        className="relative inline-flex items-center gap-1.5"
+                        className="relative max-w-full inline-flex items-center gap-1.5"
                         data-testid="branch-selector"
                       >
                         <Icon name="version-branch" size={12} className="text-text-muted" />
                         <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                          Branch
+                      {isNonMainBranch ? "Sandbox" : "Production"}
                         </span>
                         <select
                           aria-label="Switch branch"
                           data-testid="branch-switcher-select"
                           value={selectedBranch}
-                          onChange={(e) => selectBranch(e.target.value)}
-                          className="appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus"
+                        onChange={(event) => {
+                          const to = event.target.value;
+                          if (branchDraft) setPendingBranch({ from: location.key, to });
+                          else selectBranch(to);
+                        }}
+                          className="min-w-0 max-w-44 appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus"
                         >
                           {branches.map((branch) => (
                             <option
@@ -1308,6 +1316,20 @@ export function ServerShell() {
               </Suspense>
             </ErrorBoundary>
           </ServerBranchContext.Provider>
+
+          <ConfirmDialog
+            open={Boolean(branchDraft && pendingBranch?.from === location.key)}
+            title="Discard unsaved changes?"
+            description={`Discard edits to ${branchDraft} on ${selectedBranch} and switch to ${pendingBranch?.to}?`}
+            confirmLabel="Discard and switch"
+            cancelLabel="Keep editing"
+            variant="warning"
+            onCancel={() => setPendingBranch(null)}
+            onConfirm={() => {
+              if (pendingBranch?.from === location.key) selectBranch(pendingBranch.to);
+              setPendingBranch(null);
+            }}
+          />
         </div>
       </main>
 

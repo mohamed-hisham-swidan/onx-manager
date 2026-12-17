@@ -149,7 +149,7 @@ export function ServerFilesPage() {
 
   if (!c.splitView && c.editingFile) {
     return (
-      <div className="flex flex-col min-h-0 h-[clamp(440px,calc(100dvh-16.5rem),680px)]">
+      <div className="flex flex-col min-h-0 h-[max(22rem,calc(100dvh-16.5rem))]">
         {renderEditorOrLogViewer(false)}
       </div>
     );
@@ -360,7 +360,7 @@ export function ServerFilesPage() {
       disabled={isFilesDropDisabled}
       title={c.currentPath ? `Drop files to upload to ${c.currentPath}` : "Drop files to upload"}
       description="Files will be uploaded directly into the current directory."
-      className="flex flex-col flex-1 min-h-0 space-y-4"
+      className="@container flex min-w-0 flex-col flex-1 min-h-0 space-y-4"
     >
       <input
         type="file"
@@ -440,14 +440,14 @@ export function ServerFilesPage() {
         <div
           ref={splitContainerRef}
           data-testid="files-split-workspace"
-          className={`flex flex-col @[920px]:flex-row gap-4 @[920px]:gap-0 min-w-0 min-h-0 @[920px]:h-[clamp(400px,calc(100dvh-20rem),720px)] ${
+          className={`flex flex-col @[920px]:flex-row gap-4 @[920px]:gap-0 min-w-0 min-h-0 @[920px]:h-[max(24rem,calc(100dvh-20rem))] ${
             isResizingSplit ? "select-none" : ""
           }`}
         >
           <div
             data-testid="files-split-left-pane"
             style={{ width: `${c.splitRatio}%` }}
-            className="flex flex-col min-h-0 min-w-0 @max-[920px]:!w-full @max-[920px]:max-h-[65dvh] @[920px]:min-w-[400px] @[920px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
+            className={`${c.editingFile ? "@max-[920px]:hidden" : ""} flex flex-col min-h-0 min-w-0 @max-[920px]:!w-full @max-[920px]:max-h-[75dvh] @[920px]:min-w-[400px] @[920px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs`}
           >
             {renderLeftPaneContent(true)}
           </div>
@@ -490,7 +490,7 @@ export function ServerFilesPage() {
           </div>
           <div
             data-testid="files-split-right-pane"
-            className="flex flex-col @[920px]:flex-1 @max-[920px]:h-[65dvh] min-h-0 min-w-0 overflow-hidden"
+            className={`${!c.editingFile ? "@max-[920px]:hidden" : ""} flex flex-col @[920px]:flex-1 @max-[920px]:h-[65dvh] min-h-0 min-w-0 overflow-hidden`}
           >
             {c.editingFile ? (
               renderEditorOrLogViewer(true)
@@ -530,7 +530,7 @@ export function ServerFilesPage() {
         onCreate={c.createFolder}
       />
       <CommitBranchModal
-        key={c.showCommitDialog ? "commit-open" : "commit-closed"}
+        serverId={c.serverId!}
         open={c.showCommitDialog}
         activeBranch={c.activeBranch}
         isPending={c.commitMutation.isPending}

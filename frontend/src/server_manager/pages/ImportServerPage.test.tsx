@@ -71,8 +71,9 @@ describe("ImportServerPage", () => {
   it("renders initial input step with upload mode active by default", () => {
     renderPage();
     expect(screen.getByRole("heading", { name: "Import Server" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Upload Server Archive" })).toBeInTheDocument();
-    expect(screen.getByText(/Drag and drop your server \.zip archive here/i)).toBeInTheDocument();
+    expect(screen.getByText(window.location.host)).toBeVisible();
+    expect(screen.getByText(/Drop a server \.zip here/i)).toBeVisible();
+    expect(screen.getByText("Choose file")).toBeVisible();
   });
 
   it("completes zip archive upload scan and import flow successfully", async () => {

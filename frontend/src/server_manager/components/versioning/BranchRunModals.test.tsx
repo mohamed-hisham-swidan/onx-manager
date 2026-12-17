@@ -526,6 +526,8 @@ describe("BranchRunModals", () => {
 
       await screen.findByText("seed-1");
       fireEvent.click(screen.getByRole("button", { name: "Delete template seed-1" }));
+      expect(mockApi.deleteDataTemplate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /Confirm deletion/ }));
 
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "Data template is currently in use by an active runtime",

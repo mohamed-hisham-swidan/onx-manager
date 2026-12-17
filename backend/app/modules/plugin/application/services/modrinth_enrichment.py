@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -17,12 +18,14 @@ from app.modules.server.infrastructure.fs import FileSystem, local_fs
 logger = logging.getLogger(__name__)
 
 _ENRICHMENT_TTL_SECONDS: float = 300.0
+_ERROR_NEGATIVE_TTL_SECONDS: float = 60.0
+_MAX_CACHE_ENTRIES: int = 4096
 _DEFAULT_TIMEOUT_SECONDS: float = 4.0
 _SHA512_RE = re.compile(r"\A[0-9a-f]{128}\Z")
 _SHA1_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 
-_HASH_CACHE: dict[str, tuple[float, EnrichedAddonMetadata | None]] = {}
-_PROJECT_CACHE: dict[str, tuple[float, EnrichedAddonMetadata | None]] = {}
+_HASH_CACHE: OrderedDict[str, tuple[float, EnrichedAddonMetadata | None]] = OrderedDict()
+_PROJECT_CACHE: OrderedDict[str, tuple[float, EnrichedAddonMetadata | None]] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -72,7 +75,7 @@ def compute_file_hashes_sha512_sha1(
 
 
 def _get_cached(
-    cache: dict[str, tuple[float, EnrichedAddonMetadata | None]],
+    cache: OrderedDict[str, tuple[float, EnrichedAddonMetadata | None]],
     key: str,
 ) -> tuple[bool, EnrichedAddonMetadata | None]:
     entry = cache.get(key)
@@ -82,15 +85,63 @@ def _get_cached(
     if expires_at <= time.monotonic():
         cache.pop(key, None)
         return False, None
+    cache.move_to_end(key)
     return True, val
 
 
 def _set_cached(
-    cache: dict[str, tuple[float, EnrichedAddonMetadata | None]],
+    cache: OrderedDict[str, tuple[float, EnrichedAddonMetadata | None]],
     key: str,
     val: EnrichedAddonMetadata | None,
+    *,
+    ttl_seconds: float = _ENRICHMENT_TTL_SECONDS,
 ) -> None:
-    cache[key] = (time.monotonic() + _ENRICHMENT_TTL_SECONDS, val)
+    cache[key] = (time.monotonic() + ttl_seconds, val)
+    cache.move_to_end(key)
+    while len(cache) > _MAX_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
+def lookup_cached_modrinth_metadata(
+    items: Sequence[AddonEnrichmentInput],
+) -> tuple[dict[str, EnrichedAddonMetadata], list[AddonEnrichmentInput]]:
+    """Split *items* into instant in-memory cache hits and uncached items needing network I/O.
+
+    Negatively cached items (known unmatched hashes / missing projects / recent
+    network failures within TTL) are omitted from both returned collections so
+    callers do not re-hit Modrinth on every page load.
+    """
+    hits: dict[str, EnrichedAddonMetadata] = {}
+    uncached: list[AddonEnrichmentInput] = []
+    for item in items:
+        norm_pid = (item.project_id or "").strip() or None
+        norm_512 = (item.sha512 or "").strip().lower()
+        norm_1 = (item.sha1 or "").strip().lower()
+        if not _SHA512_RE.match(norm_512):
+            norm_512 = ""
+        if not _SHA1_RE.match(norm_1):
+            norm_1 = ""
+
+        if norm_pid:
+            hit, cached_val = _get_cached(_PROJECT_CACHE, norm_pid)
+            if hit:
+                if cached_val is not None:
+                    hits[item.key] = cached_val
+                continue
+            uncached.append(item)
+            continue
+
+        cache_digest = norm_512 or norm_1
+        if not cache_digest:
+            continue
+        hit, cached_val = _get_cached(_HASH_CACHE, cache_digest)
+        if hit:
+            if cached_val is not None:
+                hits[item.key] = cached_val
+            continue
+        uncached.append(item)
+
+    return hits, uncached
 
 
 async def _lookup_hashes(
@@ -245,13 +296,35 @@ async def batch_enrich_modrinth_metadata(
             else {}
         )
     except Exception as exc:
-        logger.debug("Best-effort Modrinth icon enrichment skipped (%s: %s)", type(exc).__name__, exc)
+        logger.debug(
+            "Best-effort Modrinth icon enrichment skipped (%s: %s)", type(exc).__name__, exc
+        )
+        if use_cache:
+            for item in known_pid_items:
+                if item.project_id:
+                    _set_cached(
+                        _PROJECT_CACHE,
+                        item.project_id,
+                        None,
+                        ttl_seconds=_ERROR_NEGATIVE_TTL_SECONDS,
+                    )
+            for item in (*need_hash_sha512, *need_hash_sha1):
+                digest_key = item.sha512 or item.sha1 or ""
+                if digest_key:
+                    _set_cached(
+                        _HASH_CACHE,
+                        digest_key,
+                        None,
+                        ttl_seconds=_ERROR_NEGATIVE_TTL_SECONDS,
+                    )
         return results
 
     for item in known_pid_items:
         pid = item.project_id or ""
         proj = projects_map.get(pid)
         if proj is None:
+            if use_cache and pid:
+                _set_cached(_PROJECT_CACHE, pid, None)
             continue
         meta = EnrichedAddonMetadata(
             project_id=pid,

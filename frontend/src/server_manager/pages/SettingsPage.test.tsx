@@ -591,4 +591,13 @@ describe("SettingsPage", () => {
     renderPage("/settings?tab=invitations");
     expect(await screen.findByRole("heading", { name: "Invitations" })).toBeInTheDocument();
   });
+
+  it("navigates sections via the narrow-viewport accessible section picker", async () => {
+    renderPage("/settings");
+    const picker = screen.getByLabelText("Settings section") as HTMLSelectElement;
+    expect(picker.value).toBe("general");
+    fireEvent.change(picker, { target: { value: "appearance" } });
+    expect(await screen.findByText("Visual Skin")).toBeInTheDocument();
+    expect(picker.value).toBe("appearance");
+  });
 });

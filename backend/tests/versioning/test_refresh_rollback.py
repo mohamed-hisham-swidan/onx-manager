@@ -2976,8 +2976,9 @@ class TestLiveRefreshAndRollback:
         assert backup.pinned[BACKUP_ID] is False
         assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is False
 
-    async def test_until_confirm_retains_until_explicit_unpin(
-        self, refresh_env: RefreshTestEnv
+    @pytest.mark.parametrize("policy", ["until_confirm", "24h", "72h", "until_health_gate"])
+    async def test_retains_until_explicit_unpin(
+        self, refresh_env: RefreshTestEnv, policy: str
     ) -> None:
         env = refresh_env
         live = env.servers_root / SERVER_ID
@@ -2987,7 +2988,10 @@ class TestLiveRefreshAndRollback:
             env, runtime=_FakeRuntime(), backup=backup, exporter=_FakeExporter()
         )
 
-        result = await service.refresh(_live_request(env, retention="until_confirm"))
+        request = _live_request(env, retention=policy)
+        result = await service.refresh(
+            replace(request, run_health_gate=policy != "until_health_gate")
+        )
 
         previous = _retained_tree(result.journal)
         assert result.journal.phase == "COMPLETED"
@@ -3007,6 +3011,51 @@ class TestLiveRefreshAndRollback:
 
         again = await service.confirm_upgrade_unpin(SERVER_ID)
         assert again.phase == "UPGRADE_CONFIRMED"
+
+    @pytest.mark.parametrize("policy", ["1h", "24h", "72h", "168h", "until_confirm"])
+    @pytest.mark.parametrize("upgrade", [False, True])
+    async def test_edit_selection_retention(
+        self,
+        refresh_env: RefreshTestEnv,
+        monkeypatch: pytest.MonkeyPatch,
+        policy: str,
+        upgrade: bool,
+    ) -> None:
+        from app.modules.versioning.application.edit_preview import EditPreview, EditSelection
+
+        env = refresh_env
+        now = datetime.now(UTC)
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        preview = EditPreview(
+            SERVER_ID, "deploy", TARGET_SHA, PREV_SHA, None, "b" * 64, "a" * 64, ()
+        )
+
+        async def review(*_args, **_kwargs):
+            return preview
+
+        monkeypatch.setattr(
+            "app.modules.versioning.application.refresh_orchestrator.preview_server_edit", review
+        )
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(running=False),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+            now=now,
+        )
+        request = replace(
+            _live_request(env, retention=policy),
+            force_full_upgrade_path=upgrade,
+            edit_selection=EditSelection(preview_id=preview.preview_id, choices={}),
+            run_health_gate=False,
+        )
+        journal = (await service.refresh(request)).journal
+        assert journal.phase == "COMPLETED" and journal.previous_tree_retained
+        assert journal.retention_policy == ("until_confirm" if upgrade else policy)
+        if upgrade or policy == "until_confirm":
+            assert journal.previous_tree_expires_at is None
+        else:
+            assert journal.previous_tree_expires_at == now + timedelta(hours=int(policy[:-1]))
 
     async def test_new_refresh_auto_confirms_prior_completed_until_confirm(
         self, refresh_env: RefreshTestEnv

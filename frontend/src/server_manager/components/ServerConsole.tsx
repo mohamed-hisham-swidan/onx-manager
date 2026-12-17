@@ -296,15 +296,19 @@ export function ServerConsole({
     }
   }, [hasActiveHealthGateUpgrade, queryClient, serverId, refetchHistory]);
 
-  // Clear stale crash/offline console lines immediately when server transitions into starting
+  // Clear stale previous-boot console lines immediately when server transitions into starting
   const sessionRequest = useRef(0);
   const prevServerStatusRef = useRef({ scopeKey: consoleScopeKey, status: serverStatus });
   useEffect(() => {
     const { scopeKey, status: prev } = prevServerStatusRef.current;
     prevServerStatusRef.current = { scopeKey: consoleScopeKey, status: serverStatus };
     if (scopeKey !== consoleScopeKey) return;
-    const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
-    if (wasInactive && serverStatus === "starting") {
+    const enteringNewBoot =
+      prev !== undefined &&
+      prev !== "starting" &&
+      prev !== "upgrading" &&
+      serverStatus === "starting";
+    if (enteringNewBoot) {
       sessionRequest.current++;
       resetForBoot(consoleScopeKey);
       queryClient.setQueryData(queryKeys.console.history(serverId, branch), { lines: [] });
@@ -584,7 +588,7 @@ export function ServerConsole({
       )}
 
       {/* Terminal Frame */}
-      <div className="flex flex-col flex-1 min-h-0 bg-terminal-bg text-terminal-text font-mono text-xs rounded-xl border border-terminal-border overflow-hidden mb-3">
+      <div className="flex flex-col flex-1 min-h-0 bg-terminal-bg text-terminal-text font-mono text-[13px] leading-[20px] rounded-xl border border-terminal-border overflow-hidden mb-3">
         <ConsoleToolbar
           serverId={serverId}
           isRunning={isRunning}
@@ -632,7 +636,7 @@ export function ServerConsole({
             ref={containerRef}
             onScroll={handleScroll}
             data-testid="console-output-viewport"
-            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 space-y-0.5 select-text leading-relaxed"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 select-text"
           >
             {unprovisioned ? (
               <p className="text-terminal-muted font-sans">Ready to start. Choose a data template or start with a fresh world.</p>

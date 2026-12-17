@@ -99,7 +99,7 @@ describe("DashboardKpiStrip", () => {
     expect(within(compute).getByText("19.6 TPS")).toBeInTheDocument();
     const sparkline = within(compute).getByRole("img", { name: "Server CPU trend sparkline" });
     expect(sparkline).toBeInTheDocument();
-    expect(sparkline.getAttribute("class")).toContain("text-accent-primary");
+    expect(sparkline.getAttribute("class")).toContain("text-text-accent");
     const linePath = sparkline.querySelectorAll("path")[1]?.getAttribute("d") ?? "";
     const yCoords = [...linePath.matchAll(/[ML] [\d.]+ ([\d.]+)/g)].map((match) =>
       Number(match[1]),

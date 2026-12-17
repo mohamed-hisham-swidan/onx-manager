@@ -3457,6 +3457,111 @@ class _TrackBFakeDockerRunner:
         return 0, ""
 
 
+@pytest.mark.parametrize(
+    "event",
+    ["stop", "destroy", "close", "rotate", "disconnect", "reconcile_exit", "evict_server"],
+)
+async def test_branch_console_persistent_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    from app.core.exceptions import InfrastructureError
+    from app.modules.monitoring.infrastructure.collector import MetricsCollector
+    from app.modules.versioning.infrastructure import branch_runtime_service as runtimes
+
+    runtime = SimpleNamespace(
+        id="runtime-1",
+        server_id="server",
+        branch_name="dev",
+        status="running",
+        port_set_json=HostPortSet(game_port=25600, rcon_port=25601).to_dict(),
+    )
+    session = MagicMock()
+    session.get = AsyncMock(return_value=runtime)
+    session.execute = AsyncMock(return_value=MagicMock())
+    session.execute.return_value.scalars.return_value.first.return_value = runtime
+    session.commit = AsyncMock()
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = session
+    service = BranchRuntimeService(
+        _configure_host_env(tmp_path, monkeypatch),
+        session_factory=factory,
+        branch_service=MagicMock(),
+        docker_runner=AsyncMock(return_value=(0, "[]")),
+    )
+    service._rcon_credentials[runtime.id] = ("127.0.0.1", 25601, "first")
+    with (
+        patch.object(runtimes, "os", SimpleNamespace(name="posix")),
+        patch.object(runtimes, "_teardown_branch_exposure_best_effort"),
+        patch.object(runtimes, "_destroy_export_root"),
+        patch.object(runtimes.PersistentRCONClient, "send_command", autospec=True) as send,
+        patch.object(runtimes.PersistentRCONClient, "close", autospec=True) as close,
+    ):
+        send.return_value = "reply"
+        result = await service.send_branch_console_command("server", "dev", "/list")
+        assert result["output"] == "reply"
+        first = send.await_args.args[0]
+        await service.send_branch_console_command("server", "dev", "time query day")
+        assert send.await_count == 2
+        send.assert_awaited_with(first, "time query day")
+        close.assert_not_awaited()
+
+        if event == "stop":
+            await service.stop_branch_runtime("server", tmp_path, "dev", runtime_id=runtime.id)
+        elif event == "destroy":
+            await service.destroy_branch_runtime(
+                "server", tmp_path, "dev", runtime_id=runtime.id, keep_port_assignment=True
+            )
+        elif event == "rotate":
+            service._rcon_credentials[runtime.id] = ("127.0.0.1", 25601, "second")
+            await service.send_branch_console_command("server", "dev", "list")
+            close.assert_awaited_once_with(first)
+            second = send.await_args.args[0]
+            assert second is not first
+            assert second.password == "second"
+            await service.close()
+            close.assert_awaited_with(second)
+            return
+        elif event == "disconnect":
+            send.side_effect = ConnectionError()
+            with pytest.raises(InfrastructureError):
+                await service.send_branch_console_command("server", "dev", "list")
+        elif event == "reconcile_exit":
+            select_res = MagicMock()
+            select_res.mappings.return_value.all.return_value = [
+                {
+                    "id": runtime.id,
+                    "server_id": "server",
+                    "branch_name": "dev",
+                    "status": "running",
+                    "container_id": "dead-cid",
+                    "started_at": None,
+                    "created_at": None,
+                    "port_set_json": None,
+                }
+            ]
+            update_res = MagicMock(rowcount=1)
+            empty_res = MagicMock()
+            empty_res.mappings.return_value.all.return_value = []
+            reconcile_db = MagicMock()
+            reconcile_db.execute = AsyncMock(
+                side_effect=[select_res, update_res, update_res, empty_res]
+            )
+            healed = await runtimes.reconcile_stale_branch_runtimes(
+                reconcile_db,
+                runtime_id=runtime.id,
+                docker_runner=AsyncMock(return_value=(1, "Error: No such object")),
+            )
+            assert healed == [runtime.id]
+            assert runtime.id not in service._rcon_credentials
+        elif event == "evict_server":
+            await MetricsCollector().evict_server("server")
+            assert runtime.id not in service._rcon_credentials
+        else:
+            await service.close()
+        close.assert_awaited_once_with(first)
+        assert not service._rcon_clients
+
+
 class _TrackBFakeRconClient:
     sent: list[tuple[str, str, int]] = []
 
@@ -3548,6 +3653,237 @@ async def trackb_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             service=service,
             layout=layout,
         )
+
+
+@POSIX_ONLY
+async def test_worktree_preview_matches_native_commit(trackb_env: Any) -> None:
+    api = trackb_env
+    wt = api.root / ".onx/worktrees/feat-a"
+    paths = ["config/nested/café settings.yml", "config/nested/second.yml"]
+    for path in paths:
+        _write_file(wt, path, "enabled: true\n")
+    _write_file(wt, "ops.json", "[]")
+    _write_file(wt, "logs/latest.log", "ignored")
+    scan = f"{api.versioning}/import-review/scan"
+    response = await api.client.post(
+        scan, json={"source": "feat-a", "include_diff": True}, headers=api.header
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["base_commit_id"] == _worktree_git(wt, "rev-parse", "HEAD").stdout.strip()
+    assert [c["path"] for c in data["changes"]] == paths
+    assert data["diff"]["configs"]["added"] == paths
+    assert data["diff"]["configs"]["line_counts"][paths[0]] == {"additions": 1, "deletions": 0}
+    assert data["suggested_message"] == "Edit café settings.yml, second.yml"
+    assert data["file_diff"] is None
+
+    async def branches():
+        response = await api.client.get(f"{api.versioning}/branches", headers=api.header)
+        return {row["name"]: row for row in response.json()}
+
+    rows = await branches()
+    assert rows["feat-a"]["uncommitted_changes_count"] == 2
+    assert rows["feat-a"]["has_uncommitted_changes"] is True
+    assert rows["main"]["uncommitted_changes_count"] == 0
+    saved = await api.client.post(
+        f"{api.versioning}/commits",
+        headers=api.header,
+        json={"branch_name": "feat-a", "message": data["suggested_message"]},
+    )
+    assert saved.status_code in (200, 201)
+    committed = _worktree_git(wt, "ls-tree", "-rz", "--name-only", "HEAD").stdout.split("\0")
+    assert set(paths) <= set(committed) and "ops.json" not in committed
+    row = (await branches())["feat-a"]
+    assert row["uncommitted_changes_count"] == 0 and not row["has_uncommitted_changes"]
+
+
+@POSIX_ONLY
+async def test_addon_and_runtime_worktree_preview(trackb_env: Any) -> None:
+    from dataclasses import replace
+
+    from app.modules.versioning.domain.lockfile import EnvServer, LockfileFile, Origin
+
+    api = trackb_env
+    wt = api.root / ".onx/worktrees/feat-a"
+
+    def jar(path, digest, project=None):
+        return LockfileFile(
+            path, digest * 64, 1, False, EnvServer.REQUIRED, Origin.USER, project_id=project
+        )
+
+    before = replace(
+        _empty_lockfile(),
+        files=(
+            jar("plugins/LuckPerms-5.4.130.jar", "a"),
+            jar("plugins/Old.jar", "b"),
+            jar("mods/First.jar", "c", "stable"),
+            jar("server.jar", "d"),
+        ),
+    )
+    after = replace(
+        before,
+        mc="1.21.11",
+        loader=LoaderRef(id="purpur", version="123"),
+        files=(
+            jar("plugins/LuckPerms-5.4.145.jar", "e"),
+            jar("plugins/Chunky.jar", "f"),
+            jar("mods/Second.jar", "a", "stable"),
+            jar("server.jar", "b"),
+        ),
+    )
+    lock = wt / "onx-jars.lock.json"
+    lock.write_bytes(dump_lockfile(before))
+    _worktree_git(wt, "add", lock.name)
+    _worktree_git(
+        wt,
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Install addons",
+    )
+    lock.write_bytes(dump_lockfile(after))
+    _write_file(wt, "server.properties", "max-players=33\nrcon.password=hidden-value\n")
+    response = await api.client.post(
+        f"{api.versioning}/import-review/scan",
+        headers=api.header,
+        json={"source": "feat-a", "include_diff": True},
+    )
+    assert response.status_code == 200 and "hidden-value" not in response.text
+    diff = response.json()["diff"]
+    assert diff["mods"] == {
+        "added": [{"filename": "plugins/Chunky.jar"}],
+        "removed": [{"filename": "plugins/Old.jar"}],
+        "modified": [
+            {"filename": "mods/Second.jar"},
+            {"filename": "plugins/LuckPerms-5.4.145.jar"},
+        ],
+    }
+    assert diff["summary"] == {"files": 2, "configs": 1, "mods": 4, "runtime": 1}
+    assert diff["configs"]["modified"] == ["server.properties"]
+    assert "+max-players=33" in diff["configs"]["server_properties_changes"]
+    assert diff["core_jar_changed"] and diff["runtime_changes"] == "Paper 1.20.4 → Purpur 1.21.11"
+    assert response.json()["suggested_message"].startswith("Upgrade to Purpur 1.21.11")
+
+
+@POSIX_ONLY
+async def test_file_preview_permissions_containment_and_limits(trackb_env: Any) -> None:
+    api = trackb_env
+    wt = api.root / ".onx/worktrees/feat-a"
+    scan = f"{api.versioning}/import-review/scan"
+    path = "config/example.yml"
+    _write_file(wt, path, "password=hide1\nrcon.password=hide2\ntoken: hide3\nvisible: true\n")
+    viewer = await seed_principal_api_key(
+        "limited-preview", role="admin", permissions=["server:version:read"]
+    )
+    denied = await api.client.post(
+        scan + "?scope=logs", headers=viewer, json={"source": "feat-a", "path": path}
+    )
+    assert denied.status_code == 403
+
+    async def preview(name):
+        return await api.client.post(
+            scan, headers=api.header, json={"source": "feat-a", "path": name}
+        )
+
+    response = await preview(path)
+    assert response.status_code == 200
+    file = response.json()["file_diff"]
+    assert file["redacted_lines"] == 3 and "hide" not in response.text
+    assert file["lines"][-1] == {
+        "type": "add",
+        "old_line": None,
+        "new_line": 4,
+        "content": "visible: true",
+    }
+    assert file["additions"] == 4 and "[REDACTED]" in response.text
+    (wt / "config/link.yml").symlink_to(api.root / "server.properties")
+    (wt / "config/parent").symlink_to(api.root, target_is_directory=True)
+    for bad in ("../escape", "/etc/passwd", "x\0y", "config/link.yml", "config/parent/ops.json"):
+        assert (await preview(bad)).status_code in (400, 422)
+    for name in ("server-icon.png", "config/binary.txt"):
+        _write_file(wt, name, b"\0data")
+        binary = (await preview(name)).json()["file_diff"]
+        assert binary["is_binary"] and not binary["lines"]
+    _write_file(wt, path, "line\n" * 500)
+    capped = (await preview(path)).json()["file_diff"]
+    assert capped["truncated"] and len(capped["lines"]) == 400 and capped["additions"] == 500
+    _write_file(wt, path, "x" * (256 * 1024 + 1))
+    large = (await preview(path)).json()["file_diff"]
+    assert large["truncated"] and not large["lines"]
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("exchange", [True, False])
+async def test_snapshot_provenance_and_retained_state(trackb_env: Any, exchange: bool) -> None:
+    from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
+
+    api = trackb_env
+    url = f"{api.versioning}/class-c/snapshots"
+    created = await api.client.post(url, json={"pinned": True}, headers=api.header)
+    assert created.status_code == 201
+    manual = created.json()
+    assert manual["created_at"] and manual["files_preview"] == ["ops.json"]
+    assert manual["trigger"] == "manual"
+    svc = ClassCSnapshotService(api.layout)
+    legacy = svc.create_snapshot(api.server_id, api.root)
+    for n in range(25):
+        _write_file(api.root, f"plugins/Example/data/{n:02}.json", "{}")
+    linked = svc.create_snapshot(api.server_id, api.root)
+    repo = RefreshJournalRepository(api.layout)
+    stage, prev = Path(f"{api.root}.staging"), Path(f"{api.root}.prev")
+    retained = stage if exchange else prev
+    retained.mkdir()
+    journal = await repo.create(
+        server_id=api.server_id,
+        fencing_token=1,
+        live_path=api.root,
+        staging_path=stage,
+        previous_path=prev,
+        used_exchange=exchange,
+        class_c_snapshot_id=linked.snapshot_id,
+        retention_policy="24h",
+    )
+
+    async def state():
+        return (await api.client.get(f"{api.versioning}/refresh", headers=api.header)).json()
+
+    active = await state()
+    assert active["can_rollback"] and not active["has_retained_previous_tree"]
+    expiry = datetime.now(UTC) + timedelta(hours=24)
+    await repo.transition(
+        journal.journal_id,
+        fencing_token=1,
+        phase="COMPLETED",
+        previous_tree_retained=True,
+        previous_tree_expires_at=expiry,
+    )
+    completed = await state()
+    assert completed["has_retained_previous_tree"]
+    assert datetime.fromisoformat(completed["previous_tree_expires_at"]) == expiry
+    retained.rmdir()
+    assert not (await state())["has_retained_previous_tree"]
+    retained.mkdir()
+    await repo.mark_previous_tree_cleaned(journal.journal_id)
+    cleaned = await state()
+    assert not cleaned["has_retained_previous_tree"] and cleaned["previous_tree_expires_at"] is None
+
+    listed = await api.client.get(url, headers=api.header)
+    rows = {row["snapshot_id"]: row for row in listed.json()}
+    assert rows[manual["snapshot_id"]] == manual
+    assert rows[legacy.snapshot_id]["trigger"] == "unknown"
+    assert rows[linked.snapshot_id]["trigger"] == "pre_deploy"
+    assert rows[linked.snapshot_id]["files_preview"] == [
+        "ops.json",
+        *(f"plugins/Example/data/{n:02}.json" for n in range(19)),
+    ]
+    assert all(key not in listed.text for key in ("nonce", "ciphertext", "wrapped_dek"))
+    legacy.manifest_path.write_text("{}")
+    listed = await api.client.get(url, headers=api.header)
+    rows = {row["snapshot_id"]: row for row in listed.json()}
+    assert rows[legacy.snapshot_id]["files_preview"] == []
 
 
 @POSIX_ONLY
@@ -5874,7 +6210,7 @@ class TestVersioningRemediation:
         wt.mkdir()
         fake_runner = MagicMock()
         fake_runner.run.return_value = SimpleNamespace(
-            returncode=0, stdout=" M server.properties\n?? config/new.yml\n D old.yml\n"
+            returncode=0, stdout=" M server.properties\0?? config/new.yml\0 D config/old.yml\0"
         )
         fake_service = MagicMock()
         fake_service.get_branch.return_value = SimpleNamespace(
@@ -5903,7 +6239,7 @@ class TestVersioningRemediation:
             )
             assert feat_res["changes"] == [
                 {"path": "config/new.yml", "change": "added", "classification": "tracked"},
-                {"path": "old.yml", "change": "removed", "classification": "tracked"},
+                {"path": "config/old.yml", "change": "deleted", "classification": "tracked"},
                 {"path": "server.properties", "change": "modified", "classification": "tracked"},
             ]
 
@@ -5981,7 +6317,7 @@ class TestGeneralVersioningApi:
                 headers=await self._headers(["server:version:read"]),
             )
             assert r_set_get.status_code == 200
-            assert r_set_get.json()["previous_tree_retention"] == "until_health_gate"
+            assert r_set_get.json()["previous_tree_retention"] == "24h"
             assert "effective_bot_count" not in r_set_get.json()
             assert (
                 await client.put(

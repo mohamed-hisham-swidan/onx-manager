@@ -116,7 +116,7 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     const sharpMatch = cssText.match(/\[data-corners="sharp"\]\s*\{([^}]+)\}/);
     expect(sharpMatch, "Must define [data-corners='sharp'] block in index.css").not.toBeNull();
     const sharpBody = sharpMatch![1];
-    expect(sharpBody).toContain("--radius-xs: 1px;");
+    expect(sharpBody).toContain("--radius-xs: 2px;");
     expect(sharpBody).toContain("--radius-sm: 2px;");
     expect(sharpBody).toContain("--radius-md: 2px;");
     expect(sharpBody).toContain("--radius-lg: 2px;");

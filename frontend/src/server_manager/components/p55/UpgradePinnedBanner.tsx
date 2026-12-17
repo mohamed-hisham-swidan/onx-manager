@@ -165,10 +165,10 @@ function DiscardActionSlot({
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-2 shrink-0">
+    <div className="flex flex-wrap items-center gap-2 ">
       {confirmingDiscard ? (
         <>
-          <span className="hidden text-xs text-text-muted whitespace-nowrap sm:inline">
+          <span className="text-xs text-text-muted wrap-anywhere">
             Discard plan?
           </span>
           <Button
@@ -555,7 +555,9 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-bold text-text-primary">
-                  {active.status === "applying"
+                {active.status === "planned" ? "Version change ready for review"
+                  : needsAttention ? "Version change needs attention"
+                  : active.status === "applying"
                     ? "Applying Version Change"
                     : "Change Version in Progress"}
                 </h3>
@@ -569,7 +571,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                   MC {active.target_mc} ({active.target_loader_id}{" "}
                   {active.target_loader_version})
                 </span>
-                . {liveProgressSummary}
+                {active.status !== "planned" && `. ${liveProgressSummary}`}
               </p>
               {actionError && (
                 <p
@@ -681,7 +683,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     icon="restart"
                     onClick={() => navigate(changeVersionUrl)}
                   >
-                    Resume
+                    {active.status === "planned" ? "Review plan" : "Resume"}
                   </Button>
                 )}
                 {canWrite && active.status !== "applying" && (
@@ -689,7 +691,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     type="button"
                     data-testid="banner-discard-upgrade-btn"
                     size="sm"
-                    variant="danger"
+                    variant="secondary"
                     icon="x"
                     disabled={isApplyingLive || isDiscarding}
                     onClick={() => {
@@ -697,7 +699,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                       requestDiscard();
                     }}
                   >
-                    Discard
+                    {active.status === "planned" ? "Discard plan" : "Discard"}
                   </Button>
                 )}
               </>

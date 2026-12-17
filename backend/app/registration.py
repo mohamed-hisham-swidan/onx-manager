@@ -107,6 +107,8 @@ from app.modules.exposure.application import (
     RemoveServerExposureHandler,
     ResetAgentCommand,
     ResetAgentHandler,
+    RestartAgentCommand,
+    RestartAgentHandler,
     SetPanelExposureCommand,
     SetPanelExposureHandler,
     SetServerExposureCommand,
@@ -561,6 +563,7 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
     command_bus.register(StopAllExposuresCommand, StopAllExposuresHandler(event_bus))
     command_bus.register(GenerateClaimCommand, GenerateClaimHandler(event_bus))
     command_bus.register(ResetAgentCommand, ResetAgentHandler(event_bus))
+    command_bus.register(RestartAgentCommand, RestartAgentHandler(event_bus))
     command_bus.register(RemoveCredentialsCommand, RemoveCredentialsHandler(event_bus))
     command_bus.register(SetPanelExposureCommand, SetPanelExposureHandler(event_bus))
     command_bus.register(ReconcileExposureCommand, ReconcileExposureHandler(event_bus))

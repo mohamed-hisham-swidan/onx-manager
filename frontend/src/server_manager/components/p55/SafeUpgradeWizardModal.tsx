@@ -49,6 +49,7 @@ import { TargetContextBanner } from "./TargetContextBanner";
 
 export interface SafeUpgradeWizardModalProps {
   serverId: string;
+  serverName?: string;
   isOpen: boolean;
   onClose: () => void;
   serverMode?: ServerMode;
@@ -558,6 +559,7 @@ function formatSnippet(value: unknown): string | null {
 
 function SafeUpgradeWizardModalInner({
   serverId,
+  serverName = serverId,
   onClose,
   serverMode = "simple",
   serverType,
@@ -966,9 +968,9 @@ function SafeUpgradeWizardModalInner({
   );
   const hasBlockers = entries.some((entry) => entry.is_blocker);
   const needsResolution = upgrade?.status === "needs_resolution";
-  const showDowngradeAdvisory =
-    isMcDowngrade(currentMc, targetMc) ||
-    Boolean(matrix?.downgrade_world_and_config_warning);
+  const planMatchesTarget = upgrade?.target_mc === targetMc.trim() && upgrade.target_loader_id === targetLoaderId;
+  const downgradeDetail = planMatchesTarget ? matrix?.downgrade_world_and_config_warning : null;
+  const showDowngradeAdvisory = isMcDowngrade(planMatchesTarget ? upgrade.source_mc ?? currentMc : currentMc, targetMc) || Boolean(downgradeDetail);
   const isForwardMcUpgrade = isMcForwardUpgrade(
     upgrade?.source_mc ?? currentMc,
     upgrade?.target_mc ?? targetMc,
@@ -1807,20 +1809,18 @@ function SafeUpgradeWizardModalInner({
   const outcomeFailureMessage =
     applyError?.message ?? outcomeRecord?.error_message ?? trackedOperation?.error_message ?? null;
 
+  const downgradeNotice = showDowngradeAdvisory && (
+    <div data-testid="downgrade-advisory-banner">
+      <Banner variant="warning" title="Downgrade" description={
+        <>Older software may fail to load this world or its settings. Back up the server first.
+          {downgradeDetail && <details className="mt-1"><summary className="cursor-pointer">Technical details</summary>{downgradeDetail}</details>}
+        </>
+      } />
+    </div>
+  );
   const persistentWarnings = (
     <>
-      {showDowngradeAdvisory && effectiveStep < 4 && (
-        <div data-testid="downgrade-advisory-banner">
-          <Banner
-            variant="warning"
-            title="Minecraft downgrade notice"
-            description={
-              matrix?.downgrade_world_and_config_warning ||
-              "Downgrading Minecraft can break existing worlds — keep a backup first."
-            }
-          />
-        </div>
-      )}
+      {effectiveStep === 1 && downgradeNotice}
       {showLoaderSwitchAdvisory && effectiveStep < 4 && (
         <p
           data-testid="loader-switch-note"
@@ -1864,10 +1864,10 @@ function SafeUpgradeWizardModalInner({
           loading={isPlanning}
           onClick={() => void handleReevaluate()}
         >
-          Re-evaluate Matrix
+          Recheck compatibility
         </Button>
         <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" onClick={() => setStep(1)}>
+          <Button type="button" variant="ghost" disabled={isPlanning} onClick={() => setStep(1)}>
             Back
           </Button>
           <Button
@@ -1880,7 +1880,7 @@ function SafeUpgradeWizardModalInner({
             disabled={hasBlockers && !matrixSelectionDirty}
             onClick={() => void handleContinueToApply()}
           >
-            Continue to Apply
+            Review changes
           </Button>
         </div>
       </div>
@@ -2069,7 +2069,7 @@ function SafeUpgradeWizardModalInner({
       onClose={onClose}
       icon="restart"
       title="Change Version"
-      subtitle="Choose a version, then check add-on compatibility before applying."
+      subtitle={`${serverName} · ${serverMode === "simple" ? "Simple Mode · Live server" : activeBranch === "main" ? "Production (main)" : `Sandbox (${activeBranch})`} · Minecraft ${currentMc ?? "unknown"} → ${effectiveStep === 1 ? targetMc || "…" : upgrade?.target_mc ?? targetMc}`}
       steps={UPGRADE_WIZARD_STEPS}
       currentStep={effectiveStep}
       blockDismiss={blockDismiss}
@@ -2079,13 +2079,9 @@ function SafeUpgradeWizardModalInner({
       {/* Active plan bar */}
       {upgrade &&
         !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) &&
-        effectiveStep < 4 && (
+        effectiveStep < 4 && !isOperationInFlight && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="font-semibold text-text-primary">
-                Plan: MC {upgrade.target_mc} (
-                {formatLoaderName(upgrade.target_loader_id)})
-              </span>
               <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
                 {formatUpgradeStatus(upgrade.status)}
               </span>
@@ -2096,11 +2092,12 @@ function SafeUpgradeWizardModalInner({
               size="sm"
               variant="ghost"
               icon="restart"
-              disabled={isOperationInFlight}
+              disabled={isOperationInFlight || isPlanning}
               onClick={() => handleStartFresh()}
             >
               Start Fresh
             </Button>
+            <span className="text-text-secondary">Starting fresh abandons the current plan.</span>
           </div>
         )}
 
@@ -2128,7 +2125,7 @@ function SafeUpgradeWizardModalInner({
 
       {/* STEP 1: Target Version & Loader Selection */}
       {effectiveStep === 1 && (
-        <div className="space-y-4">
+          <fieldset disabled={isPlanning} className="min-w-0 space-y-4">
           {isGitAdvanced && activeBranch !== "main" && (
             <div data-testid="upgrade-branch-policy-banner">
               <Banner
@@ -2227,7 +2224,7 @@ function SafeUpgradeWizardModalInner({
                   htmlFor="upgrade-target-loader-version"
                   className="mb-1 block text-xs font-medium text-text-secondary"
                 >
-                  Target Loader Version
+                  Loader build
                 </label>
                 <input
                   id="upgrade-target-loader-version"
@@ -2238,6 +2235,7 @@ function SafeUpgradeWizardModalInner({
                   placeholder={loaderVersionPlaceholder(targetLoaderId)}
                   className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
                 />
+                <p className="mt-1 text-xs text-text-muted">Latest requests the newest available build for this target.</p>
               </div>
 
               <div className="space-y-1.5">
@@ -2280,7 +2278,7 @@ function SafeUpgradeWizardModalInner({
           )}
 
           {planError && <Banner variant="danger" title={planError} />}
-        </div>
+          </fieldset>
       )}
 
       {/* STEP 2: Responsive Compatibility Matrix & Collapsed Advanced Options */}
@@ -2289,51 +2287,18 @@ function SafeUpgradeWizardModalInner({
           className="space-y-4"
           data-testid="upgrade-compatibility-matrix"
         >
-          {/* Compact Summary Header + 3-Stat Strip */}
-          <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="text-sm font-bold text-text-primary">
-                  MC {matrix?.source_mc ?? upgrade.source_mc ?? "Current"} → MC{" "}
-                  {matrix?.target_mc ?? targetMc}
-                </h3>
-                <p className="text-xs text-text-muted">
-                  {formatLoaderName(
-                    matrix?.target_loader.id ?? targetLoaderId,
-                  )}{" "}
-                  {matrix?.target_loader.version ?? targetLoaderVersion}
-                </p>
-              </div>
-              <LoaderBadge loader={upgrade.target_loader_id} />
+            <div className="space-y-1">
+              <h3 className="text-base font-semibold text-text-primary wrap-anywhere">
+                {formatLoaderName(upgrade.target_loader_id)} {matrix?.source_mc ?? upgrade.source_mc ?? "Current"} → {upgrade.target_mc}
+              </h3>
+              <p className="text-sm text-text-secondary">Loader build: {matrix?.target_loader.version ?? upgrade.target_loader_version}</p>
+              {matrix && <p className="text-sm font-medium tabular-nums">
+                <span className={matrixCounts.updates ? "text-status-info" : "text-text-secondary"}>{matrixCounts.updates} updates</span> · {" "}
+                <span className={matrixCounts.compatible ? "text-status-success" : "text-text-secondary"}>{matrixCounts.compatible} compatible</span> · {" "}
+                <span className={matrixCounts.blockers ? "text-status-danger" : "text-text-secondary"}>{matrixCounts.blockers} add-on blockers</span>
+              </p>}
             </div>
-
-            <div className="grid grid-cols-3 gap-2 border-t border-border-subtle pt-2.5">
-              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
-                <p className="text-[11px] text-text-muted">Will Update</p>
-                <p className="font-mono text-sm font-bold text-text-primary">
-                  {matrixCounts.updates}
-                </p>
-              </div>
-              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
-                <p className="text-[11px] text-text-muted">Compatible</p>
-                <p className="font-mono text-sm font-bold text-text-primary">
-                  {matrixCounts.compatible}
-                </p>
-              </div>
-              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
-                <p className="text-[11px] text-text-muted">Blockers</p>
-                <p
-                  className={`font-mono text-sm font-bold ${
-                    matrixCounts.blockers > 0
-                      ? "text-status-danger"
-                      : "text-text-primary"
-                  }`}
-                >
-                  {matrixCounts.blockers}
-                </p>
-              </div>
-            </div>
-          </div>
+            {downgradeNotice}
 
           {matrix?.has_blockers && (
             <Banner
@@ -2372,7 +2337,7 @@ function SafeUpgradeWizardModalInner({
                 onClick={() => setMatrixFilter(filterId)}
                 className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
                   matrixFilter === filterId
-                    ? "border-accent-primary bg-accent-primary/10 text-accent-primary"
+                    ? "border-accent-primary bg-accent-primary/10 text-text-accent"
                     : "border-border-subtle bg-surface-card text-text-secondary hover:bg-surface-hover"
                 }`}
               >
@@ -2382,7 +2347,8 @@ function SafeUpgradeWizardModalInner({
           </div>
 
           {/* Spacious Responsive Matrix Rows (Blockers Hoisted First) */}
-          <div className="rounded-xl border border-border-default bg-surface-card divide-y divide-border-subtle max-h-80 overflow-y-auto">
+            <p className="text-sm text-text-secondary">Auto follows the compatibility plan. Keep uses the existing JAR. Exclude removes it from the target.</p>
+            <fieldset disabled={isPlanning} className="min-w-0 divide-y divide-border-subtle">
             {filteredEntries.length === 0 ? (
               <p className="px-4 py-5 text-center text-xs text-text-muted">
                 No entries match this filter.
@@ -2409,9 +2375,11 @@ function SafeUpgradeWizardModalInner({
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
+                      <strong className="text-sm wrap-anywhere">{entry.path.split("/").pop()?.replace(/\.jar(?:\.disabled)?$/i, "")}</strong>
+                      {/\.jar\.disabled$/i.test(entry.path) && <span className="text-xs text-text-secondary">Disabled</span>}
                         <span
                           title={entry.path}
-                          className="font-mono text-xs font-medium text-text-primary break-all"
+                          className="font-mono text-xs order-last basis-full select-text text-text-muted break-all"
                         >
                           {entry.path}
                         </span>
@@ -2485,11 +2453,11 @@ function SafeUpgradeWizardModalInner({
                 );
               })
             )}
-          </div>
+            </fieldset>
 
           {matrixSelectionDirty && (
             <p className="text-xs font-medium text-status-warning">
-              Selections changed — click Re-evaluate Matrix or Continue to Apply.
+                Selections changed. Recheck compatibility or review changes to refresh the plan.
             </p>
           )}
 
@@ -2572,6 +2540,13 @@ function SafeUpgradeWizardModalInner({
       {/* STEP 3: Always-Async Execution, Optional Test Sandbox & Interactive Conflict Picker */}
       {effectiveStep === 3 && upgrade && (
         <div className="space-y-4">
+            {(!isOperationInFlight || isApplying) && <>
+            {(keepPaths.length > 0 || excludedPaths.length > 0) && (
+              <div className="text-sm text-text-secondary wrap-anywhere">
+                {keepPaths.length > 0 && <p>Keep: {keepPaths.join(", ")}</p>}
+                {excludedPaths.length > 0 && <p>Exclude: {excludedPaths.join(", ")}</p>}
+              </div>
+            )}
           {/* Interactive Merge Conflict Picker */}
           {needsResolution && (
             <div
@@ -2757,7 +2732,7 @@ function SafeUpgradeWizardModalInner({
                       <Button
                         type="button"
                         data-testid="prepare-upgrade-test-btn"
-                        variant="secondary"
+                      variant={showDowngradeAdvisory ? "primary" : "secondary"}
                         icon="server"
                         loading={isPreparing}
                         disabled={
@@ -2765,10 +2740,10 @@ function SafeUpgradeWizardModalInner({
                         }
                         onClick={() => void handlePrepareTest()}
                       >
-                        Prepare upgrade-{upgrade.target_mc} Branch &amp; Start Test
+                      Test in sandbox
                       </Button>
                       {upgrade.upgrade_branch && (
-                        <span className="font-mono text-xs text-text-secondary">
+                        <span className="basis-full wrap-anywhere font-mono text-xs text-text-secondary">
                           Branch: {upgrade.upgrade_branch}
                         </span>
                       )}
@@ -2861,10 +2836,11 @@ function SafeUpgradeWizardModalInner({
                           : "Backs up the server and merges into main without booting for Boot Check."}
                       </p>
                     </div>
+                    {downgradeNotice}
                     <Button
                       type="button"
                       data-testid="apply-upgrade-live-btn"
-                      variant="primary"
+                    variant={showDowngradeAdvisory ? "secondary" : "primary"}
                       icon="download"
                       loading={isOperationInFlight}
                       disabled={
@@ -2876,7 +2852,7 @@ function SafeUpgradeWizardModalInner({
                         ? "Starting update…"
                         : isOperationInFlight
                           ? "Updating version…"
-                          : "Apply to Live (main)"}
+                        : `${showDowngradeAdvisory ? "Downgrade" : "Update"} main to ${upgrade.target_mc}`}
                     </Button>
                   </div>
                 </>
@@ -2897,6 +2873,7 @@ function SafeUpgradeWizardModalInner({
                         : `Creates a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" so the running branch stays untouched.`}
                     </p>
                   </div>
+                  {downgradeNotice}
 
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -2946,6 +2923,7 @@ function SafeUpgradeWizardModalInner({
                     : "Stops the server, creates a rollback backup, and updates files around your worlds (server stays stopped)."}
                 </p>
               </div>
+                {downgradeNotice}
               <Button
                 type="button"
                 data-testid="apply-upgrade-live-btn"
@@ -2961,10 +2939,11 @@ function SafeUpgradeWizardModalInner({
                   ? "Starting update…"
                   : isOperationInFlight
                     ? "Updating version…"
-                    : "Apply Change Version"}
+                    : `${showDowngradeAdvisory ? "Downgrade" : "Update"} ${serverName} to ${upgrade.target_mc}`}
               </Button>
             </div>
           )}
+            </>}
 
           {notice && <Banner variant="info" title={notice} />}
 
@@ -2978,6 +2957,7 @@ function SafeUpgradeWizardModalInner({
                 <h4 className="text-xs font-bold uppercase tracking-wider text-text-primary">
                   Live Progress
                 </h4>
+                <p className="text-xs text-text-secondary">Closing this dialog leaves the operation running in background tasks.</p>
                 <div className="flex items-center gap-2 shrink-0">
                   {trackedOpId && (
                     <Button
@@ -3306,5 +3286,5 @@ function SafeUpgradeWizardModalInner({
 
 export function SafeUpgradeWizardModal(props: SafeUpgradeWizardModalProps) {
   if (!props.isOpen) return null;
-  return <SafeUpgradeWizardModalInner {...props} />;
+  return <SafeUpgradeWizardModalInner key={props.serverId} {...props} />;
 }

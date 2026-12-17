@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
+import { useWSStore } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { toast } from "@/stores/toastStore";
 import { Icon } from "@/components/ui/Icon";
@@ -140,7 +141,7 @@ function InternetStatus() {
       className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-border-focus ${tone}`}
     >
       <span aria-hidden="true" className="size-2 rounded-full bg-current" />
-      <span className={online ? "hidden sm:inline" : undefined}>{label}</span>
+      <span className="hidden md:inline">Internet:</span> <span className="hidden sm:inline">{label}</span>
     </button>
   );
 }
@@ -148,6 +149,7 @@ function InternetStatus() {
 export function TopBar() {
   const logout = useAuthStore((s) => s.logout);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const panelConnected = useWSStore((state) => state.connected);
 
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore((s) => s.mobileSidebarOpen);
@@ -299,6 +301,11 @@ export function TopBar() {
 
       {(hasSessionAccess || desktopBridge) && (
         <div className="flex items-center gap-2">
+          {hasSessionAccess && panelConnected && (
+            <span className="hidden items-center gap-1.5 text-xs text-text-secondary lg:inline-flex">
+              <span aria-hidden="true" className="size-2 rounded-full bg-status-success" />Panel connected
+            </span>
+          )}
           {hasSessionAccess && <InternetStatus />}
           {desktopBridge && (
             <button
@@ -310,7 +317,7 @@ export function TopBar() {
               className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:opacity-50 cursor-pointer"
             >
               <Icon name="network" size={14} />
-              <span>Switch Connection</span>
+              <span className="hidden sm:inline">Switch Connection</span>
             </button>
           )}
 

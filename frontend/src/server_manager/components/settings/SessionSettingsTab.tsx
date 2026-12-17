@@ -22,7 +22,7 @@ function formatSessionTimestamp(value: string | null | undefined): string {
   if (!value) return "Unknown";
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return "Unknown";
-  return parsed.toLocaleString();
+  return parsed.toLocaleString(undefined, { timeZoneName: "short" });
 }
 
 function getDeviceDisplayName(deviceLabel: string | null | undefined): string {
@@ -170,7 +170,7 @@ export function SessionSettingsTab({
     },
   });
 
-  const sessions = sessionsQuery.data ?? [];
+  const sessions = useMemo(() => [...(sessionsQuery.data ?? [])].sort((a, b) => Number(b.current) - Number(a.current)), [sessionsQuery.data]);
   const otherSessionCount = sessions.filter((s) => !s.current).length;
   const isAnySessionActionPending =
     revokeOtherRowMutation.isPending ||
@@ -324,10 +324,11 @@ export function SessionSettingsTab({
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted">
                     <span>Last active: {formatSessionTimestamp(session.last_activity_at)}</span>
-                    <span>Idle expires: {formatSessionTimestamp(session.idle_expires_at)}</span>
-                    <span>
-                      Max expires: {formatSessionTimestamp(session.absolute_expires_at)}
-                    </span>
+                      <details>
+                        <summary className="cursor-pointer text-text-accent">Expiration details</summary>
+                        <p>Idle expires: {formatSessionTimestamp(session.idle_expires_at)}</p>
+                        <p>Absolute expiration: {formatSessionTimestamp(session.absolute_expires_at)}</p>
+                      </details>
                   </div>
                 </div>
 

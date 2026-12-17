@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
+import logging
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from app.core.allowlist import validate_canonical_relpath
-from app.core.exceptions import UntrustedDownloadHostError, UpgradeBlockerError
+from app.core.exceptions import DownloadError, UntrustedDownloadHostError, UpgradeBlockerError
 from app.modules.plugin.application.services.version_selector import (
     _game_version_matches,
     compatible_loaders_for_server,
@@ -49,6 +50,8 @@ from app.modules.versioning.infrastructure.modpack_parser import (
 MAX_BFS_DEPTH = 8
 MAX_BFS_PROJECTS = 500
 MODRINTH_BATCH_CHUNK_SIZE = 200
+
+logger = logging.getLogger(__name__)
 
 _PLUGIN_LOADERS = frozenset(
     {
@@ -512,7 +515,15 @@ async def _resolve_dependency_version(
                 matching_ids.append(str(item.version_id))
 
         if matching_ids:
-            await _ensure_versions_cached(modrinth_client, matching_ids, versions_cache)
+            try:
+                await _ensure_versions_cached(modrinth_client, matching_ids, versions_cache)
+            except DownloadError as exc:
+                if not (500 <= exc.status < 600):
+                    raise
+                logger.warning(
+                    "Modrinth batch /versions failed (HTTP %s); using project version payload",
+                    exc.status,
+                )
             resolved_records = [
                 versions_cache[vid] for vid in matching_ids if vid in versions_cache
             ]
@@ -574,13 +585,16 @@ async def _resolve_project_fallback_version(
             _coerce_version_record(item) for item in raw_items
         ]
 
+    need_project_meta = [
+        rec.project_id
+        for rec in fallback_versions_cache[project_id]
+        if rec.environment not in ("server_only", "client_and_server") and rec.project_id
+    ]
+    if need_project_meta:
+        await _ensure_projects_cached(modrinth_client, need_project_meta, projects_cache)
+
     candidates: list[ModrinthVersionRecord] = []
     for rec in fallback_versions_cache[project_id]:
-        if (
-            rec.environment not in ("server_only", "client_and_server")
-            and rec.project_id
-        ):
-            await _ensure_projects_cached(modrinth_client, [rec.project_id], projects_cache)
         if not _matches_target_env(
             rec,
             target_mc=target_mc,
@@ -901,36 +915,59 @@ async def build_compatibility_matrix(
 
     found_by_hash: dict[str, ModrinthVersionRecord] = {}
     updates_by_hash: dict[str, ModrinthVersionRecord] = {}
+    hash_lookup_unavailable = False
     if unique_hashes:
-        found_by_hash = await modrinth_client.lookup_version_files_by_hashes(
-            unique_hashes, algorithm="sha512"
-        )
-        tiers = loader_tiers_for_server(target_loader.id) or (
-            compatible_loaders_for_server(target_loader.id),
-        )
-        remaining_hashes = list(unique_hashes)
-        allowed_vtypes = {str(vt).strip().lower() for vt in version_types if str(vt).strip()}
-        for tier_loaders in tiers:
-            if not remaining_hashes or not tier_loaders:
-                break
-            tier_updates = await modrinth_client.lookup_version_updates_by_hashes(
-                remaining_hashes,
-                loaders=list(tier_loaders),
-                game_versions=[target_mc],
-                algorithm="sha512",
-                version_types=version_types,
+        try:
+            found_by_hash = await modrinth_client.lookup_version_files_by_hashes(
+                unique_hashes, algorithm="sha512"
             )
-            matched_in_tier: set[str] = set()
-            for digest, rec in tier_updates.items():
-                if (
-                    allowed_vtypes
-                    and rec.version_type
-                    and rec.version_type.strip().lower() not in allowed_vtypes
-                ):
-                    continue
-                updates_by_hash[digest] = rec
-                matched_in_tier.add(digest)
-            remaining_hashes = [h for h in remaining_hashes if h not in matched_in_tier]
+        except DownloadError as exc:
+            if not (500 <= exc.status < 600):
+                raise
+            logger.warning(
+                "Modrinth batch hash lookup failed (HTTP %s); "
+                "falling back to lockfile project metadata",
+                exc.status,
+            )
+            hash_lookup_unavailable = True
+
+        if not hash_lookup_unavailable:
+            tiers = loader_tiers_for_server(target_loader.id) or (
+                compatible_loaders_for_server(target_loader.id),
+            )
+            remaining_hashes = list(unique_hashes)
+            allowed_vtypes = {str(vt).strip().lower() for vt in version_types if str(vt).strip()}
+            for tier_loaders in tiers:
+                if not remaining_hashes or not tier_loaders:
+                    break
+                try:
+                    tier_updates = await modrinth_client.lookup_version_updates_by_hashes(
+                        remaining_hashes,
+                        loaders=list(tier_loaders),
+                        game_versions=[target_mc],
+                        algorithm="sha512",
+                        version_types=version_types,
+                    )
+                except DownloadError as exc:
+                    if not (500 <= exc.status < 600):
+                        raise
+                    logger.warning(
+                        "Modrinth batch update lookup failed (HTTP %s); "
+                        "falling back to per-project version lookup",
+                        exc.status,
+                    )
+                    break
+                matched_in_tier: set[str] = set()
+                for digest, rec in tier_updates.items():
+                    if (
+                        allowed_vtypes
+                        and rec.version_type
+                        and rec.version_type.strip().lower() not in allowed_vtypes
+                    ):
+                        continue
+                    updates_by_hash[digest] = rec
+                    matched_in_tier.add(digest)
+                remaining_hashes = [h for h in remaining_hashes if h not in matched_in_tier]
 
     projects_cache: dict[str, ModrinthProjectMeta] = {}
     versions_cache: dict[str, ModrinthVersionRecord] = {}
@@ -1006,7 +1043,12 @@ async def build_compatibility_matrix(
                 target_sha512=src_sha512,
                 target_sha1=entry.sha1,
                 target_size=entry.size,
-                detail="Not found on Modrinth via hash lookup; carried unchanged",
+                detail=(
+                    "Modrinth hash lookup was temporarily unavailable; "
+                    "carried unchanged (verify compatibility manually)"
+                    if hash_lookup_unavailable
+                    else "Not found on Modrinth via hash lookup; carried unchanged"
+                ),
             )
             continue
 

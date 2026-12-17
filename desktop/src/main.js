@@ -56,9 +56,12 @@ app.commandLine.appendSwitch("disable-features", "HardwareMediaKeyHandling");
 const LAUNCHER_HTML_PATH = path.join(__dirname, "launcher.html");
 const LAUNCHER_FILE_URL = pathToFileURL(LAUNCHER_HTML_PATH).href;
 const PANEL_LOAD_TIMEOUT_MS = 20000;
+const COOKIE_FLUSH_TIMEOUT_MS = 1500;
+const AUTH_COOKIE_NAMES = new Set(["onx_access", "onx_refresh"]);
 
 const coordinator = new ConnectionCoordinator();
 const configuredSessions = new WeakSet();
+const panelSessions = new Set();
 const dragSavePaths = new Set();
 let localCapabilityMediationInstalled = false;
 
@@ -179,6 +182,35 @@ async function capturePanelAppearance(win) {
   }
 }
 
+function flushSessionCookies(ses) {
+  if (!ses || !ses.cookies || typeof ses.cookies.flushStore !== "function") {
+    return Promise.resolve();
+  }
+  return Promise.resolve()
+    .then(() => ses.cookies.flushStore())
+    .catch(() => {});
+}
+
+async function flushPanelCookieStores(timeoutMs = COOKIE_FLUSH_TIMEOUT_MS) {
+  const targets = new Set(panelSessions);
+  if (panelWindow && !panelWindow.isDestroyed() && panelWindow.webContents?.session) {
+    targets.add(panelWindow.webContents.session);
+  }
+  if (targets.size === 0) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.allSettled([...targets].map((ses) => flushSessionCookies(ses))),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function configureSessionSecurity(ses, panelSession = false) {
   if (!ses || configuredSessions.has(ses)) return;
   configuredSessions.add(ses);
@@ -189,8 +221,18 @@ function configureSessionSecurity(ses, panelSession = false) {
   ses.setPermissionCheckHandler((_webContents, permission) => {
     return isAllowedPermission(permission);
   });
-  if (panelSession && ses.webRequest && typeof ses.webRequest.onHeadersReceived === "function") {
-    ses.webRequest.onHeadersReceived(onPanelHeadersReceived);
+  if (panelSession) {
+    panelSessions.add(ses);
+    if (ses.webRequest && typeof ses.webRequest.onHeadersReceived === "function") {
+      ses.webRequest.onHeadersReceived(onPanelHeadersReceived);
+    }
+    if (ses.cookies && typeof ses.cookies.on === "function" && typeof ses.cookies.flushStore === "function") {
+      ses.cookies.on("changed", (_event, cookie) => {
+        if (cookie && AUTH_COOKIE_NAMES.has(cookie.name)) {
+          void flushSessionCookies(ses);
+        }
+      });
+    }
   }
 }
 
@@ -779,6 +821,7 @@ async function deleteRemoteProfile(profileId) {
       if (coordinator.getActiveTarget().mode === "remote") await openChooser();
     }
     const ses = session.fromPartition(partitionName);
+    panelSessions.delete(ses);
     // Evict local partition cookies/storage on this machine (distinct from server-side logout).
     await ses.clearStorageData();
     await ses.clearAuthCache();
@@ -926,6 +969,7 @@ if (!gotSingleInstanceLock) {
     coordinator.beginIntent("quit");
     shutdownPromise = Promise.resolve().then(async () => {
       try {
+        await flushPanelCookieStores();
         if (backendManager) await backendManager.stop();
       } finally {
         app.exit(0);

@@ -43,11 +43,11 @@ export function CommitTimeline({
   return (
     <div className="h-full rounded-xl border border-border-subtle bg-surface-card shadow-2xs overflow-hidden flex flex-col">
       {/* Header */}
-      <div className="border-b border-border-subtle px-5 py-3.5 flex items-center justify-between bg-surface-elevated/40">
+      <div className="border-b border-border-subtle px-5 py-3.5 flex flex-wrap gap-2 items-center justify-between bg-surface-elevated/40">
         <div className="flex items-center gap-2">
-          <Icon name="version-branch" size={16} className="text-accent-primary" />
+          <Icon name="version-branch" size={16} className="text-text-accent" />
           <h2 className="text-xs font-bold uppercase tracking-wider text-text-primary">
-            Snapshot History · <span className="font-mono">{selectedBranch}</span>
+            Snapshot History · <span className="font-mono wrap-anywhere">{selectedBranch}</span>
           </h2>
         </div>
         <span className="font-mono text-xs tabular-nums text-text-muted">
@@ -58,6 +58,7 @@ export function CommitTimeline({
             : `${commits.length} snapshot${commits.length === 1 ? "" : "s"}`}
         </span>
       </div>
+      <p className="border-b border-border-subtle px-5 py-2 text-xs text-text-secondary">Configuration and add-on lockfile history. Use Backups for world data; snapshots do not contain JARs.</p>
 
       {isLoading && commits.length === 0 ? (
         <div className="p-8 text-center text-sm text-text-muted">
@@ -143,7 +144,7 @@ export function CommitTimeline({
                       <Icon name={expanded ? "chevron-up" : "chevron-down"} size={15} className="shrink-0 mt-0.5" />
                       <span className="break-words [overflow-wrap:anywhere]">{commit.message || "Saved snapshot"}</span>
                     </button>
-                    <span className="font-mono text-[11px] tabular-nums bg-surface-muted text-text-muted px-2 py-0.5 rounded border border-border-subtle">
+                    <span title={commit.id} className="font-mono text-[11px] tabular-nums bg-surface-muted text-text-muted px-2 py-0.5 rounded border border-border-subtle">
                       {commit.id.slice(0, 8)}
                     </span>
 
@@ -159,22 +160,22 @@ export function CommitTimeline({
 
                     {isHead && (
                       <div className="inline-flex items-center gap-1">
-                        <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-accent-primary">
+                        <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-text-accent">
                           HEAD
                         </span>
                         <span className="rounded bg-surface-elevated border border-border-subtle px-1.5 py-0.5 text-[10px] font-semibold text-text-secondary flex items-center gap-1">
                           <Icon
                             name="version-branch"
                             size={10}
-                            className="text-accent-primary"
+                            className="text-text-accent"
                           />
-                          <span>{selectedBranch}</span>
+                        <span className="wrap-anywhere">{selectedBranch}</span>
                         </span>
                       </div>
                     )}
 
                     {isMerge && (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-accent-primary/15 text-accent-primary border border-accent-primary/25">
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-accent-primary/15 text-text-accent border border-accent-primary/25">
                         MERGE ({parentIds.length} parents)
                       </span>
                     )}
@@ -197,7 +198,7 @@ export function CommitTimeline({
                     {commitTags.map((tag) => (
                       <span
                         key={tag.name}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-accent-primary/15 text-accent-primary border border-accent-primary/30"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-accent-primary/15 text-text-accent border border-accent-primary/30"
                       >
                         <Icon name="tag" size={10} />
                         {tag.name}
@@ -249,7 +250,7 @@ export function CommitTimeline({
                       <button
                         type="button"
                         onClick={() => onRestoreToLive(commit)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1 text-xs font-semibold text-accent-primary hover:bg-accent-primary/20 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1 text-xs font-semibold text-text-accent hover:bg-accent-primary/20 transition-colors cursor-pointer"
                       >
                         <Icon name="restart" size={12} />
                         <span>Restore</span>

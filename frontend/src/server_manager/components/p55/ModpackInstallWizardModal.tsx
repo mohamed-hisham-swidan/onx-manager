@@ -45,6 +45,7 @@ const DEFAULT_INSTALL_TIMEOUT_MINUTES = 45;
 
 export interface ModpackInstallWizardModalProps {
   serverId: string;
+  serverName?: string;
   branch?: string;
   isOpen: boolean;
   onClose: () => void;
@@ -246,7 +247,8 @@ function RemoteInspectionCard({ title, iconUrl, transfer, onCancel }: {
           {progress === 1 ? `Inspecting ${title}…` : `Downloading & inspecting ${title}…`}
         </p>
       </div>
-      <TransferProgressBar label="Modpack archive download" progress={progress} />
+      <p className="text-xs text-text-secondary">{progress === 1 ? "Inspecting archive" : "Archive transfer"}</p>
+      <TransferProgressBar label={progress === 1 ? "Inspecting archive" : "Modpack archive download"} progress={progress === 1 ? null : progress} />
       {transfer?.status === "retrying" && (
         <p
           role="status"
@@ -288,7 +290,7 @@ function RemoteInspectionCard({ title, iconUrl, transfer, onCancel }: {
             ? ` · ${formatBytes(transfer.speedBps)}/s`
             : ""}
         </span>
-        <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>
+        <Button type="button" variant="secondary" onClick={onCancel}>Cancel inspection</Button>
       </div>
     </div>
   );
@@ -356,6 +358,7 @@ function InspectErrorCallout({
 
 function ModpackInstallWizardModalInner({
   serverId,
+  serverName = serverId,
   branch,
   onClose,
   onInstalled,
@@ -433,6 +436,8 @@ function ModpackInstallWizardModalInner({
   // Step 2 UI state
   const [inspectDetailsOpen, setInspectDetailsOpen] = useState(false);
   const [inspectTab, setInspectTab] = useState<InspectFileTab>("mods");
+  const [filePage, setFilePage] = useState(0);
+  const [fileQuery, setFileQuery] = useState("");
   const [buildLec, setBuildLec] = useState(false);
   const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
   const [excludedPaths, setExcludedPaths] = useState<string[]>([]);
@@ -535,6 +540,17 @@ function ModpackInstallWizardModalInner({
     () => (plan?.warnings ?? []).filter((w) => !isStructuredWarning(w)),
     [plan?.warnings],
   );
+  const pageSize = 25;
+  const reviewFiles = useMemo(() => {
+    if (!inspectDetailsOpen || !plan || inspectTab === "warnings") return [];
+    const rows: { path: string; size?: number | null }[] = inspectTab === "mods" ? plan.files
+      : inspectTab === "overrides" ? plan.overrides
+      : [...plan.skipped_client_files, ...plan.skipped_client_override_jars].map((path) => ({ path }));
+    const query = fileQuery.trim().toLowerCase();
+    return query ? rows.filter((row) => row.path.toLowerCase().includes(query)) : rows;
+  }, [inspectDetailsOpen, plan, inspectTab, fileQuery]);
+  const lastPage = Math.max(0, Math.ceil(reviewFiles.length / pageSize) - 1);
+  const page = Math.min(filePage, lastPage);
 
   // React to terminal operation state from useOperationStore
   useEffect(() => {
@@ -698,6 +714,9 @@ function ModpackInstallWizardModalInner({
       );
       if (inspectAbortRef.current !== controller) return;
       setInspection(response);
+      setFilePage(0);
+      setFileQuery("");
+      setInspectTab("mods");
       setResolvedBlockers({});
       setExcludedPaths([]);
       setModFilter("");
@@ -1048,6 +1067,7 @@ function ModpackInstallWizardModalInner({
     ) : null;
 
   const downloading = isInspecting ? remoteSelection : null;
+  const destination = effectiveMode === "simple" ? serverName : `${serverName} · ${effectiveBranch ?? "main"}`;
 
   // Sticky footer per step
   const footer =
@@ -1056,7 +1076,7 @@ function ModpackInstallWizardModalInner({
         <Button type="button" variant="ghost" onClick={onClose} disabled={isInspecting}>
           Cancel
         </Button>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {isInspecting && (
             <Button
               type="button"
@@ -1094,6 +1114,42 @@ function ModpackInstallWizardModalInner({
         >
           Back to Selection
         </Button>
+          {replaceWarningInfo && <div className="basis-full min-w-0">
+            <div data-testid="modpack-replace-warning">
+              <Banner
+                variant="warning"
+                title={
+                  replaceWarningInfo.existingTarget
+                    ? "Existing mods and configs will be replaced"
+                    : "Server version or loader will change"
+                }
+                description={
+                  <div className="space-y-1">
+                    {replaceWarningInfo.existingTarget && (
+                      <p>
+                        Current mods ({replaceWarningInfo.existingTarget}) and
+                        previous modpack configs will be replaced.
+                      </p>
+                    )}
+                    {replaceWarningInfo.versionChange && (
+                      <p>
+                        Runtime changes from{" "}
+                        <strong>{replaceWarningInfo.versionChange.from}</strong>{" "}
+                        → <strong>{replaceWarningInfo.versionChange.to}</strong>.
+                      </p>
+                    )}
+                    {replaceWarningInfo.worldBackupRecommended && (
+                      <p>
+                        Your <code>world/</code> folder is kept, but switching
+                        modpacks on an existing world can cause issues — take a
+                        backup first.
+                      </p>
+                    )}
+                  </div>
+                }
+              />
+            </div>
+          </div>}
         <div className="flex flex-wrap items-center gap-2">
           {hasUnresolvedBlockers && (
             <span className="text-xs text-text-muted">
@@ -1133,7 +1189,7 @@ function ModpackInstallWizardModalInner({
               }
               onClick={() => void launchInstall()}
             >
-              {installError ? "Retry Install" : "Install Modpack"}
+              {installError ? "Retry Install" : `${replaceWarningInfo?.existingTarget ? "Replace pack" : "Install"} on ${destination}`}
             </Button>
           )}
         </div>
@@ -1274,8 +1330,8 @@ function ModpackInstallWizardModalInner({
       onClose={onClose}
       icon="download"
       title="Install Modpack"
-      subtitle="Import a Modrinth .mrpack or CurseForge .zip pack onto this server."
-      steps={MODPACK_WIZARD_STEPS}
+      subtitle={`${destination} · ${effectiveMode === "simple" ? "Simple Mode · Live server" : effectiveBranch && effectiveBranch !== "main" ? "Sandbox" : "Production"}`}
+      steps={isInspecting ? MODPACK_WIZARD_STEPS.map((s) => s.step === 1 ? { ...s, label: "Inspecting" } : s) : MODPACK_WIZARD_STEPS}
       currentStep={currentStep}
       blockDismiss={blockDismiss}
       footer={currentStep === 1 && downloading ? null : footer}
@@ -1313,6 +1369,7 @@ function ModpackInstallWizardModalInner({
             selectedFile={file}
             selectedModrinthVersionId={remoteSelection?.versionId ?? null}
             onSelect={handleSourceSelected}
+              onSourceChange={() => { setFile(null); setRemoteSelection(null); setInspectError(null); }}
           />
 
           {isInspecting && (
@@ -1401,7 +1458,8 @@ function ModpackInstallWizardModalInner({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <PackIcon url={remoteSelection?.iconUrl ?? plan.modrinth_icon_url} />
-                  <h3 className="text-sm font-bold text-text-primary truncate">
+                <h3 className="text-base font-bold text-text-primary wrap-anywhere">
+                  {replaceWarningInfo?.existingTarget && `${replaceWarningInfo.existingTarget} → `}
                     {plan.version_label || file?.name || `MC ${inspection.mc_version}`}
                   </h3>
                   <span className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-[10px] font-semibold text-text-secondary">
@@ -1419,18 +1477,18 @@ function ModpackInstallWizardModalInner({
                 </span>
               </div>
             </div>
-
+              <p className="text-sm text-text-secondary wrap-anywhere">
+                {remoteSelection?.versionId && <>Release ID: {remoteSelection.versionId} · </>}
+                {file && <>Archive: {formatBytes(file.size)} · </>}Estimated server downloads: {formatBytes(serverModsTotalBytes)}
+              </p>
             <div
               data-testid="modpack-stat-strip"
-              className="grid grid-cols-1 gap-2 sm:grid-cols-3 pt-1 border-t border-border-subtle"
+              className="grid gap-2 grid-cols-2 sm:grid-cols-4 pt-1 border-t border-border-subtle"
             >
               <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
                 <p className="text-[11px] text-text-muted">Server mods</p>
                 <p className="text-sm font-semibold text-text-primary">
-                  {plan.files.length}{" "}
-                  <span className="text-xs font-normal text-text-muted">
-                    (~{formatBytes(serverModsTotalBytes)})
-                  </span>
+                  {plan.files.length}
                 </p>
               </div>
               <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
@@ -1447,6 +1505,10 @@ function ModpackInstallWizardModalInner({
                   {filteredClientCount}
                 </p>
               </div>
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-xs text-text-muted">Warnings</p>
+                <p className="text-sm font-semibold text-text-primary">{plan.warnings?.length ?? 0}</p>
+              </div>
             </div>
           </div>
 
@@ -1461,42 +1523,6 @@ function ModpackInstallWizardModalInner({
             </div>
           )}
 
-          {replaceWarningInfo && (
-            <div data-testid="modpack-replace-warning">
-              <Banner
-                variant="warning"
-                title={
-                  replaceWarningInfo.existingTarget
-                    ? "Existing mods and configs will be replaced"
-                    : "Server version or loader will change"
-                }
-                description={
-                  <div className="space-y-1">
-                    {replaceWarningInfo.existingTarget && (
-                      <p>
-                        Current mods ({replaceWarningInfo.existingTarget}) and
-                        previous modpack configs will be replaced.
-                      </p>
-                    )}
-                    {replaceWarningInfo.versionChange && (
-                      <p>
-                        Runtime changes from{" "}
-                        <strong>{replaceWarningInfo.versionChange.from}</strong>{" "}
-                        → <strong>{replaceWarningInfo.versionChange.to}</strong>.
-                      </p>
-                    )}
-                    {replaceWarningInfo.worldBackupRecommended && (
-                      <p>
-                        Your <code>world/</code> folder is kept, but switching
-                        modpacks on an existing world can cause issues — take a
-                        backup first.
-                      </p>
-                    )}
-                  </div>
-                }
-              />
-            </div>
-          )}
 
           {bytecodeWarnings.length > 0 && (
             <Banner
@@ -1569,7 +1595,7 @@ function ModpackInstallWizardModalInner({
                       type="button"
                       role="tab"
                       aria-selected={inspectTab === tabId}
-                      onClick={() => setInspectTab(tabId)}
+                        onClick={() => { setInspectTab(tabId); setFilePage(0); setFileQuery(""); }}
                       className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                         inspectTab === tabId
                           ? "bg-surface-card text-text-primary shadow-2xs"
@@ -1581,68 +1607,27 @@ function ModpackInstallWizardModalInner({
                   ))}
                 </div>
 
-                <ul className="max-h-48 overflow-y-auto divide-y divide-border-subtle/60">
-                  {inspectTab === "mods" &&
-                    (plan.files.length === 0 ? (
-                      <li className="px-4 py-3 text-xs text-text-muted">
-                        No server mods listed.
+                  {inspectTab !== "warnings" && (
+                    <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-sm">
+                      <input type="search" aria-label="Filter filenames" placeholder="Filter filenames" value={fileQuery}
+                        onChange={(event) => { setFileQuery(event.target.value); setFilePage(0); }}
+                        className="min-w-0 flex-1 rounded-md border border-border-default bg-surface-page px-2 py-1.5" />
+                      {lastPage > 0 && <>
+                        <Button type="button" variant="secondary" size="sm" disabled={!page} onClick={() => setFilePage(page - 1)}>Previous</Button>
+                        <span>{page + 1} / {lastPage + 1}</span>
+                        <Button type="button" variant="secondary" size="sm" disabled={page === lastPage} onClick={() => setFilePage(page + 1)}>Next</Button>
+                      </>}
+                    </div>
+                  )}
+                  <ul className="divide-y divide-border-subtle/60">
+                    {inspectTab !== "warnings" && (reviewFiles.length === 0 ? (
+                      <li className="px-4 py-3 text-sm text-text-muted">{fileQuery ? "No matching filenames." : "No files in this category."}</li>
+                    ) : reviewFiles.slice(page * pageSize, (page + 1) * pageSize).map((item) => (
+                      <li key={item.path} className="flex flex-wrap justify-between gap-2 px-4 py-2 text-xs">
+                        <span className="font-mono wrap-anywhere">{item.path}</span>
+                        {item.size != null && <span className="text-text-muted">{formatBytes(item.size)}</span>}
                       </li>
-                    ) : (
-                      plan.files.map((item) => (
-                        <li
-                          key={item.path}
-                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
-                        >
-                          <span className="font-mono text-[11px] text-text-primary break-all">
-                            {item.path}
-                          </span>
-                          <span className="text-text-muted">
-                            {formatBytes(item.size)}
-                          </span>
-                        </li>
-                      ))
-                    ))}
-
-                  {inspectTab === "overrides" &&
-                    (plan.overrides.length === 0 ? (
-                      <li className="px-4 py-3 text-xs text-text-muted">
-                        No config or override files.
-                      </li>
-                    ) : (
-                      plan.overrides.map((item) => (
-                        <li
-                          key={item.path}
-                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
-                        >
-                          <span className="font-mono text-[11px] text-text-primary break-all">
-                            {item.path}
-                          </span>
-                          <span className="text-text-muted">
-                            {formatBytes(item.size)}
-                          </span>
-                        </li>
-                      ))
-                    ))}
-
-                  {inspectTab === "client" &&
-                    (filteredClientCount === 0 ? (
-                      <li className="px-4 py-3 text-xs text-text-muted">
-                        No client-only files filtered.
-                      </li>
-                    ) : (
-                      [
-                        ...plan.skipped_client_files,
-                        ...plan.skipped_client_override_jars,
-                      ].map((path) => (
-                        <li
-                          key={path}
-                          className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
-                        >
-                          {path}
-                        </li>
-                      ))
-                    ))}
-
+                    )))}
                   {inspectTab === "warnings" &&
                     (displayWarnings.length === 0 ? (
                       <li className="px-4 py-3 text-xs text-text-muted">
@@ -1704,7 +1689,7 @@ function ModpackInstallWizardModalInner({
                     <button
                       type="button"
                       onClick={() => setExcludedPaths([])}
-                      className="text-[11px] font-medium text-accent-primary hover:underline cursor-pointer"
+                      className="text-[11px] font-medium text-text-accent hover:underline cursor-pointer"
                     >
                       Include all
                     </button>
@@ -1907,5 +1892,5 @@ export function ModpackInstallWizardModal(
   props: ModpackInstallWizardModalProps,
 ) {
   if (!props.isOpen) return null;
-  return <ModpackInstallWizardModalInner {...props} />;
+  return <ModpackInstallWizardModalInner key={`${props.serverId}:${props.branch ?? ""}`} {...props} />;
 }

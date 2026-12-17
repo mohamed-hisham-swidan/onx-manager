@@ -25,6 +25,8 @@ function formatStepName(stepId: string): string {
 }
 
 function resolveStepLabel(step: OperationStep, serverMode?: string | null): string {
+  if (step.step_id === "SWAP_LIVE_TREE") return "Switch to the staged server files";
+  if (step.step_id === "FILTER_AND_RESCUE") return "Filter client mods and recover required dependencies";
   if (step.step_id === "HEALTH_GATE") {
     return "Boot Check";
   }
@@ -372,7 +374,10 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
   const effectiveNowMs = nowMs !== undefined ? nowMs : internalNowMs;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-1">
+      <div role="status" className="sr-only">
+        {!parentTerminal && steps.filter((step) => step.status === "IN_PROGRESS").map((step) => `In progress: ${resolveStepLabel(step, serverMode)}`).join(", ")}
+      </div>
       {steps.map((step) => {
         const rawArtifacts = step.context?.artifacts;
         const artifacts = Array.isArray(rawArtifacts)
@@ -417,7 +422,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
             key={step.id || step.step_id}
             data-testid={`operation-step-${step.step_id}`}
             data-status={effectiveStatus}
-            className={`flex items-start gap-3 rounded-lg p-2.5 transition-colors ${
+            className={`flex items-start gap-3 rounded-lg px-2.5 py-1.5 transition-colors ${
               isCurrent
                 ? "bg-status-info-bg border border-status-info-border"
                 : ""
@@ -463,7 +468,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
                 >
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
                     {isModDownload && effectiveStatus === "IN_PROGRESS" && hasByteTotal && (
-                      <span>{progressPct}%</span>
+                    <span>{progressPct}% of download size</span>
                     )}
                     {transfer.totalFiles !== undefined && (
                       <span>
@@ -496,7 +501,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
               {showSlowWarning && (
                 <div
                   data-testid={`step-slow-warning-${step.step_id}`}
-                  className="mt-2 rounded-md border border-status-warning-border bg-status-warning-bg px-2.5 py-1.5 text-[11px] text-status-warning"
+                  className="notice-warning mt-2"
                 >
                   Taking longer than usual — still working.
                 </div>

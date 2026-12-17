@@ -7,6 +7,7 @@ Strictly decoupled from exposure domain aggregates (PanelExposure, ServerExposur
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from app.core.identity import IDENTITY
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.exposure.playit.api")
 
 _API_BASE = "https://api.playit.gg"
+_CREATE_ALLOC_POLL_DELAYS: tuple[float, ...] = (0.6, 1.2, 1.8)
 
 
 class PlayitApiError(Exception):
@@ -394,7 +396,12 @@ class PlayitApiClient:
             or alloc_data.get("assigned_domain")
             or ""
         )
-        public_port = self._coerce_port(alloc_data.get("port_start") or t.get("port_start"))
+        port_obj = t.get("port") if isinstance(t.get("port"), dict) else {}
+        public_port = (
+            self._coerce_port(alloc_data.get("port_start"))
+            or self._coerce_port(t.get("port_start"))
+            or self._coerce_port(port_obj.get("from"))
+        )
         if (
             display_address
             and ":" not in display_address
@@ -414,7 +421,7 @@ class PlayitApiClient:
             self._coerce_port(t.get("local_port"))
             or self._coerce_port(origin_data.get("local_port"))
             or self._coerce_port(agent_config_fields.get("local_port"))
-            or self._coerce_port(t.get("port"))
+            or (0 if isinstance(t.get("port"), dict) else self._coerce_port(t.get("port")))
         )
         disabled_reason = t.get("disabled_reason") or alloc_data.get("reason") or None
         alloc_status = str(alloc.get("status") or "")
@@ -611,15 +618,36 @@ class PlayitApiClient:
 
         # Fetch updated rundata to get full assigned domain and port details.
         # A freshly created tunnel may still be pending allocation, so both
-        # the allocated and pending collections are searched.
-        updated_rundata = await self.get_rundata(secret)
-        for t in [*updated_rundata.tunnels, *updated_rundata.pending]:
-            if t.name == name and t.id and (
-                not tunnel_data.get("id") or t.id == tunnel_data["id"]
-            ):
-                return t
+        # the allocated and pending collections are searched across a short
+        # bounded poll sequence before returning a pending/fallback DTO.
+        created_id = str(tunnel_data.get("id") or "")
+        direct_dto = self._parse_tunnel(tunnel_data, agent_id_hint=agent_id)
+        latest_match: PlayitTunnelDto | None = None
 
-        return self._parse_tunnel(tunnel_data, agent_id_hint=agent_id)
+        for attempt, delay in enumerate((0.0, *_CREATE_ALLOC_POLL_DELAYS)):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            updated_rundata = await self.get_rundata(secret)
+            matched: PlayitTunnelDto | None = None
+            for t in [*updated_rundata.tunnels, *updated_rundata.pending]:
+                if t.name == name and t.id and (not created_id or t.id == created_id):
+                    matched = t
+                    break
+            if matched is not None:
+                latest_match = matched
+                if (not matched.is_pending and not matched.is_disabled and matched.display_address):
+                    return matched
+                if matched.disabled_reason:
+                    return matched
+            elif (
+                attempt == 0
+                and direct_dto.display_address
+                and not direct_dto.is_pending
+                and not direct_dto.is_disabled
+            ):
+                return direct_dto
+
+        return latest_match or direct_dto
 
     async def delete_tunnel(
         self, secret: str, tunnel_id: str, *, error_collector: list[str] | None = None

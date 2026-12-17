@@ -1,723 +1,330 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { queryKeys } from "@/services/queryClient";
-import { Icon } from "@/components/ui/Icon";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
-import { createAuthenticatedApi } from "@/services/api";
-import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
+import { Button } from "@/components/ui/Button";
 import { RETENTION_POLICY_OPTIONS } from "@/server_manager/utils/versioningFormat";
-import {
-  GitHubSyncPanel,
-  type GitHubSyncAlertState,
-} from "@/server_manager/components/versioning/GitHubSyncPanel";
-import type {
-  VersioningSettings,
-  DataTemplate,
-  GitHubConnectionStatusResponse,
-  ServerBranch,
-} from "@/server_manager/types";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { Icon } from "@/components/ui/Icon";
+import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { toast } from "@/stores/toastStore";
+import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
+import type { ServerBranch } from "@/server_manager/types";
 
-export interface SyncAndVaultTabProps {
+interface VaultProps {
   serverId: string;
   selectedBranch: string;
   branches: ServerBranch[];
   canEdit: boolean;
-  // Retention settings
-  settings: VersioningSettings | null;
-  isSavingRetention: boolean;
+  savedRetention: string;
+  saving: boolean;
   onSaveRetention: (policy: string) => Promise<void>;
-  // GitHub
-  githubStatus: GitHubConnectionStatusResponse | null;
-  isGitHubFetching: boolean;
-  isGitHubPushing: boolean;
-  githubSyncAlert: GitHubSyncAlertState | null;
-  onDismissSyncAlert: () => void;
-  onFetchNow: () => void;
-  onPushBranch: () => void;
-  onOpenConnectGitHub: () => void;
-  onOpenRotateGitHub: () => void;
-  onOpenDisconnectGitHub: () => void;
-  onOpenWebhookDeliveries: () => void;
-  // Data Templates
-  dataTemplates: DataTemplate[];
-  onOpenCreateTemplate: () => void;
-  onDeleteTemplate: (templateId: string) => Promise<void>;
 }
 
-export function SyncAndVaultTab({
-  serverId,
-  selectedBranch,
-  branches,
-  canEdit,
-  settings,
-  isSavingRetention,
-  onSaveRetention,
-  githubStatus,
-  isGitHubFetching,
-  isGitHubPushing,
-  githubSyncAlert,
-  onDismissSyncAlert,
-  onFetchNow,
-  onPushBranch,
-  onOpenConnectGitHub,
-  onOpenRotateGitHub,
-  onOpenDisconnectGitHub,
-  onOpenWebhookDeliveries,
-  dataTemplates,
-  onOpenCreateTemplate,
-  onDeleteTemplate,
-}: SyncAndVaultTabProps) {
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  const [draftRetention, setDraftRetention] = useState<string | null>(null);
-  const retentionChoice =
-    draftRetention ?? settings?.previous_tree_retention ?? "until_confirm";
-  const [retentionSavedMsg, setRetentionSavedMsg] = useState<string | null>(null);
-  const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
+interface Confirmation {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  variant: "danger" | "warning";
+  run: () => Promise<void>;
+}
 
-  // Vault inline state
-  const [vaultTab, setVaultTab] = useState<"snapshots" | "dynamic" | "secrets">("snapshots");
-  const [pendingVaultAction, setPendingVaultAction] = useState<{
-    title: string;
-    description: string;
-    confirmLabel: string;
-    variant: "danger" | "warning";
-    run: () => Promise<void>;
-  } | null>(null);
-  const snapshotQuery = useQuery({
-    queryKey: queryKeys.versioning.classCSnapshots(serverId),
-    queryFn: () => api.listClassCSnapshots(serverId),
-  });
-  const dynamicQuery = useQuery({
+const descriptions = {
+  Secrets: "Store passwords and sensitive values outside Git using encrypted placeholders.",
+  "Live Data Snapshots": "Restore live player and server data that is not stored in Git commits.",
+  "Live-only Files": "Files automatically or manually excluded from Git tracking.",
+  "Deployment Retention": "Choose how long previous server files stay on disk for instant undo after a deploy.",
+};
+const views = Object.keys(descriptions) as (keyof typeof descriptions)[];
+const primary = "inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50";
+const secondary = "rounded-lg border border-border-default px-2.5 py-1.5 hover:bg-surface-hover disabled:opacity-50";
+const field = "min-w-0 rounded-lg border border-border-default bg-surface-page px-2.5 py-2 text-text-primary placeholder:text-text-muted focus:border-accent-primary";
+const row = "flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle py-3 last:pb-0";
+const empty = "border-t border-border-subtle pt-4 text-text-muted";
+
+export function SyncAndVaultTab({
+  serverId, selectedBranch, branches, canEdit, savedRetention, saving, onSaveRetention,
+}: VaultProps) {
+  const api = useMemo(() => createAuthenticatedApi(), []);
+  const [active, setView] = useState<(typeof views)[number]>("Secrets");
+  const [draftRetention, setDraftRetention] = useState<string | null>(null);
+  const retention = draftRetention ?? savedRetention;
+  const [extracting, setExtracting] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+
+  const dynamic = useQuery({
     queryKey: queryKeys.versioning.dynamicClassC(serverId),
     queryFn: () => api.listDynamicClassC(serverId),
+    enabled: active === "Live-only Files",
   });
-  const secretsQuery = useQuery({
+  const dynamicEntries = dynamic.data ?? [];
+  const secrets = useQuery({
     queryKey: queryKeys.versioning.secrets(serverId),
     queryFn: () => api.listSecrets(serverId),
+    enabled: active === "Secrets",
   });
-  const snapshots = snapshotQuery.data ?? [];
-  const dynamicEntries = dynamicQuery.data ?? [];
-  const secrets = secretsQuery.data ?? [];
-  const failed = [snapshotQuery.isError && "live data snapshots",
-    dynamicQuery.isError && "live-only files", secretsQuery.isError && "saved secrets"].filter(Boolean);
-  const [pinnedSnapshot, setPinnedSnapshot] = useState(false);
-  const [secretBranch, setSecretBranch] = useState(
-    selectedBranch !== "main" ? selectedBranch : "",
-  );
-  const [secretPath, setSecretPath] = useState("");
-  const [secretKeyName, setSecretKeyName] = useState("");
-  const [secretValue, setSecretValue] = useState("");
-  const [vaultBusy, setVaultBusy] = useState(false);
-  const [vaultMessage, setVaultMessage] = useState<string | null>(null);
-  const [vaultError, setVaultError] = useState<string | null>(null);
+  const snapshots = useQuery({
+    queryKey: queryKeys.versioning.classCSnapshots(serverId),
+    queryFn: () => api.listClassCSnapshots(serverId),
+    enabled: active === "Live Data Snapshots",
+  });
+  const current = active === "Secrets" ? secrets : active === "Live Data Snapshots" ? snapshots : dynamic;
+  const targets = extracting ? branches.filter((b) => !b.is_protected && b.status !== "archived") : [];
 
-  const loadVault = () => Promise.all([
-    snapshotQuery.refetch(), dynamicQuery.refetch(), secretsQuery.refetch(),
-  ]);
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    try {
+      await action();
+      await current.refetch();
+    } catch (error) {
+      toast("error", "Vault action failed", error instanceof Error ? error.message : "Try again.");
+    } finally {
+      setBusy(false);
+      setConfirmation(null);
+    }
+  }
 
-  const nonMainBranches = branches.filter(
-    (b) => b.name !== "main" && b.status !== "archived",
-  );
+  function extract(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const path = String(data.get("path")).trim();
+    const keyName = String(data.get("key")).trim();
+    if (!path || !keyName) {
+      toast("warning", "Enter a file path and secret key name.");
+      return;
+    }
+    const value = form.elements.namedItem("value") as HTMLInputElement;
+    value.value = "";
+    void perform(async () => {
+      const result = await api.extractSecret(serverId, {
+        branch: String(data.get("branch")), path, key_name: keyName, secret_value: String(data.get("value")),
+      });
+      if (result.replaced_occurrences === 0 ||
+          ("replacements_count" in result && result.replacements_count === 0) ||
+          ("replaced_count" in result && result.replaced_count === 0)) {
+        toast("warning", "No occurrences replaced", "The value was not found in the file. Check the path and value.");
+      } else {
+        toast("success", "Secret extracted.");
+        setExtracting(false);
+      }
+    });
+  }
 
   return (
-    <div className="space-y-5" data-testid="sync-and-vault-tab">
-      {/* 1. GitHub Sync */}
-      <GitHubSyncPanel
-        status={githubStatus}
-        selectedBranch={selectedBranch}
-        isFetching={isGitHubFetching}
-        isPushing={isGitHubPushing}
-        syncAlert={githubSyncAlert}
-        canEdit={canEdit}
-        onDismissSyncAlert={onDismissSyncAlert}
-        onFetchNow={onFetchNow}
-        onPushBranch={onPushBranch}
-        onOpenConnectModal={onOpenConnectGitHub}
-        onOpenRotateModal={onOpenRotateGitHub}
-        onOpenDisconnectModal={onOpenDisconnectGitHub}
-        onOpenDeliveriesModal={onOpenWebhookDeliveries}
-      />
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* 2. Rollback Retention Policy */}
-        <section
-          aria-label="Rollback Retention Policy"
-          className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3 shadow-2xs"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Icon name="restart" size={16} className="text-accent-primary" />
-              <h2 className="text-sm font-bold text-text-primary">
-                Keep Previous Server Files
-              </h2>
-            </div>
-            {settings?.previous_tree_retention && (
-              <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] text-text-secondary">
-                {RETENTION_POLICY_OPTIONS.find((option) => option.value === settings.previous_tree_retention)?.label ?? "Custom retention"}
-              </span>
-            )}
-          </div>
-          <p className="text-xs text-text-muted">
-            Choose how long to keep the previous server files for rollback after a deployment or restore.
-          </p>
-
-          <div className="grid gap-2 md:grid-cols-2">
-            {RETENTION_POLICY_OPTIONS.map((opt) => (
-              <label
-                key={opt.value}
-                className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-xs cursor-pointer transition-colors ${
-                  retentionChoice === opt.value
-                    ? "border-accent-primary/50 bg-accent-primary/5"
-                    : "border-border-subtle bg-surface-page hover:bg-surface-hover/40"
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="previous-tree-retention"
-                  value={opt.value}
-                  checked={retentionChoice === opt.value}
-                  onChange={() => {
-                    setDraftRetention(opt.value);
-                    setRetentionSavedMsg(null);
-                  }}
-                  disabled={!canEdit || isSavingRetention}
-                  className="mt-0.5 text-accent-primary focus:ring-accent-primary"
-                />
-                <div className="min-w-0">
-                  <div className="font-semibold text-text-primary">{opt.label}</div>
-                  <div className="text-[11px] text-text-muted">{opt.description}</div>
-                </div>
-              </label>
-            ))}
-          </div>
-
-          {retentionSavedMsg && (
-            <div className="text-xs text-status-success font-medium">
-              {retentionSavedMsg}
-            </div>
-          )}
-
-          {canEdit && (
-            <div className="flex justify-end pt-1">
-              <button
-                type="button"
-                disabled={isSavingRetention}
-                onClick={async () => {
-                  await onSaveRetention(retentionChoice);
-                  setRetentionSavedMsg("Retention policy updated.");
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-              >
-                <Icon name="check" size={13} />
-                {isSavingRetention ? "Saving..." : "Save Policy"}
-              </button>
-            </div>
-          )}
-        </section>
-
-        {/* 3. Data Templates */}
-        <section
-          aria-label="Sandbox Data Templates"
-          className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3 shadow-2xs flex flex-col"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Icon name="database" size={16} className="text-accent-primary" />
-              <h2 className="text-sm font-bold text-text-primary">
-                Sandbox Data Templates ({dataTemplates.length})
-              </h2>
-            </div>
-            {canEdit && (
-              <button
-                type="button"
-                onClick={onOpenCreateTemplate}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover cursor-pointer"
-              >
-                <Icon name="plus" size={12} />
-                Manage Templates
-              </button>
-            )}
-          </div>
-          <p className="text-xs text-text-muted">
-            Reusable world &amp; plugin data snapshots for seeding isolated branch sandboxes.
-          </p>
-
-          <div className="space-y-2 flex-1 max-h-64 overflow-y-auto pr-1">
-            {dataTemplates.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No data templates saved yet.
-              </div>
-            ) : (
-              dataTemplates.map((tpl) => (
-                <div
-                  key={tpl.id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-text-primary truncate">
-                        {tpl.name}
-                      </span>
-                      <span className="rounded-full border border-border-default bg-surface-elevated px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
-                        {tpl.status}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-text-muted">
-                      {tpl.source_branch_name
-                        ? `From branch: ${tpl.source_branch_name}`
-                        : "From live server"}{" "}
-                      · {tpl.file_count} files · {formatBytes(tpl.total_bytes)}
-                    </div>
-                  </div>
-                  {canEdit && (
-                    <button
-                      type="button"
-                      disabled={deletingTemplateId === tpl.id}
-                      onClick={async () => {
-                        setDeletingTemplateId(tpl.id);
-                        try {
-                          await onDeleteTemplate(tpl.id);
-                        } finally {
-                          setDeletingTemplateId(null);
-                        }
-                      }}
-                      className="rounded border border-border-default bg-surface-card px-2 py-1 text-[11px] text-status-danger hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer shrink-0"
-                    >
-                      {deletingTemplateId === tpl.id ? "Deleting..." : "Delete"}
-                    </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      </div>
-
-      {/* 4. Live Data & Secret Vault */}
-      <section
-        id="vault-section"
-        data-testid="vault-section"
-        aria-label="Live Data & Secret Vault"
-        className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3 shadow-2xs"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Icon name="lock" size={16} className="text-accent-primary" />
-            <h2 className="text-sm font-bold text-text-primary">
-              Live Data &amp; Secret Vault
-            </h2>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
-            {(
-              [
-                ["snapshots", `Live Data Snapshots (${snapshots.length})`],
-                ["dynamic", `Live-only Files (${dynamicEntries.length})`],
-                ["secrets", `Saved Secrets (${secrets.length})`],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setVaultTab(key)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-                  vaultTab === key
-                    ? "bg-accent-primary text-accent-contrast-text"
-                    : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+    <section aria-label="Vault" className="space-y-4 rounded-xl border border-border-default bg-surface-card p-4 text-xs text-text-primary">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div role="group" aria-label="Vault views" className="flex flex-wrap gap-1 rounded-lg bg-surface-page p-1">
+          {views.map((name) => (
+            <button
+              key={name}
+              type="button"
+              aria-pressed={active === name}
+              disabled={busy}
+              onClick={() => {
+                if (active !== name) {
+                  setView(name);
+                  setExtracting(false);
+                }
+              }}
+              className={`rounded-md px-3 py-1.5 font-medium ${active === name
+                ? "bg-surface-card text-text-primary shadow-xs"
+                : "text-text-secondary hover:bg-surface-hover"}`}
+            >
+              {name}
+            </button>
+          ))}
         </div>
-
-        {failed.length > 0 && (
-          <div role="alert" className="notice-danger flex items-center gap-2">
-            Could not load {failed.join(", ")}.
-            <button type="button" className="underline" onClick={() => void loadVault()}>Try again</button>
+        {canEdit && active === "Secrets" && (
+          <button type="button" aria-expanded={extracting} disabled={busy} className={extracting ? secondary : primary} onClick={() => setExtracting(!extracting)}>
+            {!extracting && <Icon name="plus" size={13} />}
+            {extracting ? "Cancel" : "Extract Secret"}
+          </button>
+        )}
+        {canEdit && active === "Live Data Snapshots" && (
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-text-secondary">
+              <input type="checkbox" checked={pinned} disabled={busy} onChange={(e) => setPinned(e.target.checked)} />
+              Pin snapshot
+            </label>
+            <button type="button" className={primary} disabled={busy} onClick={() => perform(async () => {
+              await api.createClassCSnapshot(serverId, { pinned });
+              toast("success", "Live data snapshot created.");
+            })}>
+              Create Snapshot
+            </button>
           </div>
         )}
-        {vaultError && (
-          <div
-            role="alert"
-            className="notice-danger"
-          >
-            {vaultError}
-          </div>
-        )}
-        {vaultMessage && (
-          <div className="rounded-lg border border-status-info-border bg-status-info-bg p-2.5 text-xs text-status-info">
-            {vaultMessage}
-          </div>
-        )}
+      </div>
+      <p className="text-text-secondary">{descriptions[active]}</p>
+      {active === "Deployment Retention" && (
+        <fieldset disabled={!canEdit || saving} className="space-y-3 border-t border-border-subtle pt-3">
+          <legend className="sr-only">Deployment retention</legend>
+          {RETENTION_POLICY_OPTIONS.map(({ value, label }) => (
+            <label key={value} className="flex items-center gap-2">
+              <input type="radio" name="previous-tree-retention" value={value} checked={retention === value}
+                onChange={() => setDraftRetention(value)} />
+              {label}
+            </label>
+          ))}
+          <p className="text-text-muted">{RETENTION_POLICY_OPTIONS.find(option => option.value === retention)?.description}</p>
+          {canEdit && <Button size="xs" disabled={retention === savedRetention} loading={saving} onClick={async () => {
+            try {
+              await onSaveRetention(retention);
+              setDraftRetention(null);
+              toast("success", "Retention policy updated.");
+            } catch {
+              toast("error", "Could not save the retention policy.", "Try saving again.");
+            }
+          }}>Save Policy</Button>}
+        </fieldset>
+      )}
 
-        {vaultTab === "snapshots" && (
-          <div className="space-y-3">
-            {canEdit && (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pinnedSnapshot}
-                    onChange={(e) => setPinnedSnapshot(e.target.checked)}
-                    disabled={vaultBusy}
-                    className="rounded border-border-default text-accent-primary focus:ring-accent-primary"
-                  />
-                  Pin snapshot (prevents accidental deletion)
-                </label>
-                <button
-                  type="button"
-                  disabled={vaultBusy}
-                  onClick={async () => {
-                    setVaultBusy(true);
-                    setVaultError(null);
-                    setVaultMessage(null);
-                    try {
-                      await api.createClassCSnapshot(serverId, {
-                        pinned: pinnedSnapshot,
-                      });
-                      setVaultMessage("Live data snapshot created.");
-                      await loadVault();
-                    } catch (err: unknown) {
-                      setVaultError(
-                        err instanceof Error
-                          ? err.message
-                          : "Failed to create live data snapshot.",
-                      );
-                    } finally {
-                      setVaultBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-                >
-                  Create Live Data Snapshot
-                </button>
-              </div>
-            )}
+      {canEdit && extracting && active === "Secrets" && (
+        <form onSubmit={extract}>
+          <fieldset disabled={busy} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_auto]">
+            <select name="branch" aria-label="Secret target branch" required className={field} defaultValue={selectedBranch}>
+              {!targets.length && <option value="">No writable branches</option>}
+              {targets.map((b) => <option key={b.name} value={b.name}>{b.name}</option>)}
+            </select>
+            <input name="path" required className={field} aria-label="Config file path" placeholder="Config file path" />
+            <input name="key" required className={field} aria-label="Secret key name" placeholder="Secret key name" />
+            <input name="value" required className={field} aria-label="Secret value" placeholder="Secret value" type="password" autoComplete="off" />
+            <button type="submit" disabled={!targets.length} className={primary}>Extract</button>
+          </fieldset>
+        </form>
+      )}
 
-            {snapshots.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No live data snapshots recorded yet.
+      {active !== "Deployment Retention" && current.isError && (
+        <div role="alert" className="notice-danger flex items-center gap-2">
+          Could not load {active.toLowerCase()}.
+          <Button size="xs" variant="ghost" onClick={() => void current.refetch()}>Try again</Button>
+        </div>
+      )}
+      {active !== "Deployment Retention" && current.isPending && <p role="status" className={empty}>Loading {active.toLowerCase()}…</p>}
+      {active === "Secrets" && secrets.data && (
+        <div>
+          {!secrets.data.length && <p className={empty}>No encrypted secrets extracted yet.</p>}
+          {secrets.data.map((secret) => (
+            <div key={secret.key_name} className={row}>
+              <div className="min-w-0 space-y-1 break-all">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong>{secret.key_name}</strong>
+                  <code className="rounded bg-surface-elevated px-1.5 py-0.5 text-text-secondary">{secret.placeholder}</code>
+                </div>
+                <p className="text-text-muted">Key v{secret.kek_version} · Updated {formatDateTime(secret.updated_at)}</p>
               </div>
-            ) : (
-              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                {snapshots.map((s) => (
-                  <div
-                    key={s.snapshot_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-xs"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-text-primary">
-                          {formatDateTime(s.created_at)}
-                        </span>
-                        {s.pinned && (
-                          <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-primary">
-                            Pinned
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-text-muted">
-                        <span className="font-mono" title={s.snapshot_id}>{s.snapshot_id.slice(0, 8)}</span> · {s.entry_count} entries ·{" "}
-                        {formatBytes(s.archive_size_bytes)}
-                        {s.manifest_sha256 && <span title={s.manifest_sha256}> · Manifest {s.manifest_sha256.slice(0, 8)}</span>}
-                      </div>
-                    </div>
-                    {canEdit && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={vaultBusy}
-                          onClick={() => {
-                            setPendingVaultAction({
-                              title: "Restore Live Data Snapshot?",
-                              description: `Restore live data snapshot "${s.snapshot_id.slice(0, 12)}" directly onto the live server directory? Current unsaved live data will be replaced.`,
-                              confirmLabel: "Restore Snapshot",
-                              variant: "warning",
-                              run: async () => {
-                                await api.restoreClassCSnapshot(serverId, s.snapshot_id);
-                                setVaultMessage("Live data snapshot restored.");
-                                await loadVault();
-                              },
-                            });
-                          }}
-                          className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer"
-                        >
-                          Restore
-                        </button>
-                        {s.pinned && (
-                          <button
-                            type="button"
-                            disabled={vaultBusy}
-                            onClick={async () => {
-                              setVaultBusy(true);
-                              setVaultError(null);
-                              setVaultMessage(null);
-                              try {
-                                await api.deleteClassCSnapshot(serverId, s.snapshot_id, {
-                                  unpinOnly: true,
-                                });
-                                setVaultMessage("Snapshot unpinned.");
-                                await loadVault();
-                              } catch (err: unknown) {
-                                setVaultError(
-                                  err instanceof Error
-                                    ? err.message
-                                    : "Failed to unpin snapshot.",
-                                );
-                              } finally {
-                                setVaultBusy(false);
-                              }
-                            }}
-                            className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
-                          >
-                            Unpin
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={vaultBusy || s.pinned}
-                          title={
-                            s.pinned
-                              ? "Pinned snapshot cannot be deleted until pins are released"
-                              : undefined
-                          }
-                          onClick={() => {
-                            setPendingVaultAction({
-                              title: "Delete Live Data Snapshot?",
-                              description: `Permanently delete snapshot "${s.snapshot_id.slice(0, 12)}"? This action cannot be undone.`,
-                              confirmLabel: "Delete Snapshot",
-                              variant: "danger",
-                              run: async () => {
-                                await api.deleteClassCSnapshot(serverId, s.snapshot_id);
-                                await loadVault();
-                              },
-                            });
-                          }}
-                          className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
+              {canEdit && (
+                <button type="button" disabled={busy} className={`${secondary} text-status-danger`} onClick={() => setConfirmation({
+                  title: "Delete Secret?",
+                  description: `Permanently delete “${secret.key_name}”? The placeholder ${secret.placeholder} will no longer resolve in files that use it.`,
+                  confirmLabel: "Delete Secret",
+                  variant: "danger",
+                  run: async () => {
+                    await api.deleteSecret(serverId, secret.key_name);
+                    toast("success", "Secret deleted.");
+                  },
+                })}>Delete</button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {active === "Live Data Snapshots" && snapshots.data && (
+        <div>
+          {!snapshots.data.length && <p className={empty}>No live data snapshots recorded yet.</p>}
+          {snapshots.data.map((snapshot) => (
+            <div key={snapshot.snapshot_id} className={row}>
+              <div className="min-w-0 space-y-1">
+                <strong>{snapshot.trigger === "pre_deploy" ? "Before deploy" : snapshot.trigger === "manual" ? "Manual snapshot" : "Live data snapshot"}</strong>
+                {snapshot.created_at && <time dateTime={snapshot.created_at}> · {formatDateTime(snapshot.created_at)}</time>}
+                <p className="text-text-muted">
+                  {snapshot.entry_count} {snapshot.entry_count === 1 ? "file" : "files"} · {formatBytes(snapshot.archive_size_bytes)}
+                  {snapshot.pinned && <span className="ml-2 rounded bg-surface-elevated px-1.5 py-0.5 text-text-secondary">Pinned</span>}
+                </p>
+                {snapshot.files_preview?.length > 0 && <details>
+                  <summary className="cursor-pointer text-text-accent">Preview files</summary>
+                  {snapshot.files_preview.map(path => <code key={path} className="block break-all">{path}</code>)}
+                </details>}
+                <details className="text-text-muted">
+                  <summary className="cursor-pointer">Technical details</summary>
+                  <p className="break-all">Snapshot ID: <code>{snapshot.snapshot_id}</code></p>
+                  {snapshot.manifest_sha256 && <p className="break-all">Manifest: <code>{snapshot.manifest_sha256}</code></p>}
+                </details>
               </div>
-            )}
-          </div>
-        )}
-
-        {vaultTab === "dynamic" && (
-          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-            {dynamicEntries.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No files are excluded from Git tracking.
-              </div>
-            ) : (
-              dynamicEntries.map((entry) => (
-                <div
-                  key={entry.relpath}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="font-mono font-semibold text-text-primary truncate">
-                      {entry.relpath}
-                    </div>
-                    <div className="text-[11px] text-text-muted">
-                      Excluded from Git {formatDateTime(entry.promoted_at)}
-                      {entry.main_commit_sha
-                        ? ` · Baseline ${entry.main_commit_sha.slice(0, 8)}`
-                        : ""}
-                    </div>
-                  </div>
-                  {canEdit && (
-                    <button
-                      type="button"
-                      disabled={vaultBusy}
-                      onClick={() => {
-                        setPendingVaultAction({
-                          title: "Reset File to Git Tracking?",
-                          description: `Replace the live copy of "${entry.relpath}" with the version saved on main and resume tracking it in Git?`,
-                          confirmLabel: "Reset to Git",
-                          variant: "warning",
-                          run: async () => {
-                            await api.resetDynamicClassC(serverId, entry.relpath);
-                            setVaultMessage(`Reset '${entry.relpath}' back to Git tracking.`);
-                            await loadVault();
-                          },
-                        });
-                      }}
-                      className="rounded border border-border-default bg-surface-card px-2.5 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer shrink-0"
-                    >
-                      Restore Tracking
-                    </button>
+              {canEdit && (
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={secondary} disabled={busy} onClick={() => setConfirmation({
+                    title: "Restore Live Data Snapshot?",
+                    description: `Restoring snapshot “${snapshot.snapshot_id.slice(0, 12)}” will replace current live data, including unsaved changes.`,
+                    confirmLabel: "Restore Snapshot",
+                    variant: "warning",
+                    run: async () => {
+                      await api.restoreClassCSnapshot(serverId, snapshot.snapshot_id);
+                      toast("success", "Live data snapshot restored.");
+                    },
+                  })}>Restore</button>
+                  {snapshot.pinned && (
+                    <button type="button" className={secondary} disabled={busy} onClick={() => perform(async () => {
+                      await api.deleteClassCSnapshot(serverId, snapshot.snapshot_id, { unpinOnly: true });
+                      toast("success", "Snapshot unpinned.");
+                    })}>Unpin</button>
                   )}
+                  <button type="button" className={`${secondary} text-status-danger`} disabled={busy || snapshot.pinned}
+                    title={snapshot.pinned ? "Unpin before deleting" : undefined}
+                    onClick={() => setConfirmation({
+                      title: "Delete Live Data Snapshot?",
+                      description: `Permanently delete snapshot “${snapshot.snapshot_id.slice(0, 12)}”? This cannot be undone.`,
+                      confirmLabel: "Delete Snapshot",
+                      variant: "danger",
+                      run: async () => {
+                        await api.deleteClassCSnapshot(serverId, snapshot.snapshot_id);
+                        toast("success", "Snapshot deleted.");
+                      },
+                    })}>Delete</button>
                 </div>
-              ))
-            )}
-          </div>
-        )}
-
-        {vaultTab === "secrets" && (
-          <div className="space-y-3">
-            {secrets.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No encrypted secrets extracted yet.
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {active === "Live-only Files" && (
+        <div>
+          {dynamic.isSuccess && !dynamicEntries.length && <p className={empty}>No live-only files. Files excluded from Git tracking appear here.</p>}
+          {dynamicEntries.map((entry) => (
+            <div key={entry.relpath} className={row}>
+              <div className="min-w-0 space-y-1">
+                <code className="break-all">{entry.relpath}</code>
+                <p className="text-text-muted">Excluded from Git {formatDateTime(entry.promoted_at)}</p>
               </div>
-            ) : (
-              <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                {secrets.map((sec) => (
-                  <div
-                    key={sec.key_name}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-xs"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-text-primary">
-                          {sec.key_name}
-                        </span>
-                        <code className="rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
-                          {sec.placeholder}
-                        </code>
-                      </div>
-                      <div className="text-[11px] text-text-muted">
-                        Key v{sec.kek_version} · Updated {formatDateTime(sec.updated_at)}
-                      </div>
-                    </div>
-                    {canEdit && (
-                      <button
-                        type="button"
-                        disabled={vaultBusy}
-                        onClick={() => {
-                          setPendingVaultAction({
-                            title: "Delete Secret?",
-                            description: `Permanently delete secret "${sec.key_name}" from the encrypted vault? Placeholders referencing it will no longer resolve.`,
-                            confirmLabel: "Delete Secret",
-                            variant: "danger",
-                            run: async () => {
-                              await api.deleteSecret(serverId, sec.key_name);
-                              await loadVault();
-                            },
-                          });
-                        }}
-                        className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg cursor-pointer shrink-0"
-                      >
-                        Delete
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {canEdit && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 border-t border-border-subtle pt-3">
-                <select
-                  aria-label="Secret target branch"
-                  value={secretBranch}
-                  onChange={(e) => setSecretBranch(e.target.value)}
-                  className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary focus:outline-hidden focus:border-accent-primary"
-                >
-                  <option value="">Select working branch...</option>
-                  {nonMainBranches.map((b) => (
-                    <option key={b.name} value={b.name}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={secretPath}
-                  onChange={(e) => setSecretPath(e.target.value)}
-                  placeholder="Config file path"
-                  className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <input
-                  value={secretKeyName}
-                  onChange={(e) => setSecretKeyName(e.target.value)}
-                  placeholder="Secret key name"
-                  className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <div className="flex gap-2">
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={secretValue}
-                    onChange={(e) => setSecretValue(e.target.value)}
-                    placeholder="Secret plaintext value"
-                    className="flex-1 min-w-0 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                  />
-                  <button
-                    type="button"
-                    disabled={
-                      vaultBusy ||
-                      !secretBranch ||
-                      !secretPath.trim() ||
-                      !secretKeyName.trim() ||
-                      !secretValue
-                    }
-                    onClick={async () => {
-                      const val = secretValue;
-                      setSecretValue("");
-                      setVaultBusy(true);
-                      setVaultError(null);
-                      setVaultMessage(null);
-                      try {
-                        await api.extractSecret(serverId, {
-                          branch: secretBranch,
-                          path: secretPath.trim(),
-                          key_name: secretKeyName.trim(),
-                          secret_value: val,
-                        });
-                        setVaultMessage(
-                          `Extracted secret '${secretKeyName.trim()}' into encrypted vault.`,
-                        );
-                        await loadVault();
-                      } catch (err: unknown) {
-                        setVaultError(
-                          err instanceof Error ? err.message : "Extract failed.",
-                        );
-                      } finally {
-                        setVaultBusy(false);
-                      }
-                    }}
-                    className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shrink-0"
-                  >
-                    Extract
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
+              {canEdit && (
+                <button type="button" className={secondary} disabled={busy} onClick={() => setConfirmation({
+                  title: "Resume Git tracking",
+                  description: `Remove the live-only override for “${entry.relpath}” so future deploys track this file in Git. This does not change the live file now.`,
+                  confirmLabel: "Resume Git tracking",
+                  variant: "warning",
+                  run: async () => {
+                    const { reset } = await api.resetDynamicClassC(serverId, entry.relpath);
+                    if (reset) toast("success", "Git tracking resumed.");
+                    else toast("warning", "No live-only override was removed.");
+                  },
+                })}>Resume Git tracking</button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       <ConfirmDialog
-        open={pendingVaultAction !== null}
-        title={pendingVaultAction?.title ?? "Confirm Action"}
-        description={pendingVaultAction?.description}
-        confirmLabel={pendingVaultAction?.confirmLabel ?? "Confirm"}
-        variant={pendingVaultAction?.variant ?? "danger"}
-        isPending={vaultBusy}
-        onCancel={() => {
-          if (!vaultBusy) setPendingVaultAction(null);
-        }}
-        onConfirm={async () => {
-          if (!pendingVaultAction) return;
-          const action = pendingVaultAction;
-          setVaultBusy(true);
-          setVaultError(null);
-          setVaultMessage(null);
-          try {
-            await action.run();
-          } catch (err: unknown) {
-            setVaultError(err instanceof Error ? err.message : "Action failed.");
-          } finally {
-            setVaultBusy(false);
-            setPendingVaultAction(null);
-          }
-        }}
+        open={confirmation !== null}
+        title={confirmation?.title ?? "Confirm"}
+        description={confirmation?.description}
+        confirmLabel={confirmation?.confirmLabel}
+        variant={confirmation?.variant}
+        isPending={busy}
+        onCancel={() => setConfirmation(null)}
+        onConfirm={() => confirmation && perform(confirmation.run)}
       />
-    </div>
+    </section>
   );
 }

@@ -657,4 +657,13 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     await waitFor(() => expect(mockUpdateMutateAsync).toHaveBeenCalledTimes(1));
     expect(mockUpdateMutateAsync.mock.calls[0][0].body.name).toBe("Saved SMP");
   });
+
+  it("navigates server settings sections via the narrow-viewport accessible section picker", () => {
+    renderPage();
+    const picker = screen.getByLabelText("Server settings section") as HTMLSelectElement;
+    expect(picker.value).toBe("general");
+    fireEvent.change(picker, { target: { value: "rules" } });
+    expect(screen.getByTestId("server-settings-tab-rules")).toBeInTheDocument();
+    expect(picker.value).toBe("rules");
+  });
 });

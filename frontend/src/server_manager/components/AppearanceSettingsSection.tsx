@@ -11,12 +11,12 @@ interface AccentDefinition {
 }
 
 const ACCENT_PRESET_OPTIONS: AccentDefinition[] = [
-  { id: "blue", name: "Blue", colorRgb: "rgb(37, 99, 235)" },
-  { id: "emerald", name: "Emerald", colorRgb: "rgb(4, 120, 87)" },
-  { id: "violet", name: "Violet", colorRgb: "rgb(109, 40, 217)" },
-  { id: "amber", name: "Amber", colorRgb: "rgb(180, 83, 9)" },
-  { id: "rose", name: "Rose", colorRgb: "rgb(190, 18, 60)" },
-  { id: "cyan", name: "Cyan", colorRgb: "rgb(14, 116, 144)" },
+  { id: "blue", name: "Blue", colorRgb: "rgb(49, 95, 196)" },
+  { id: "emerald", name: "Emerald", colorRgb: "rgb(36, 102, 78)" },
+  { id: "violet", name: "Violet", colorRgb: "rgb(98, 72, 175)" },
+  { id: "amber", name: "Amber", colorRgb: "rgb(129, 85, 30)" },
+  { id: "rose", name: "Rose", colorRgb: "rgb(147, 62, 90)" },
+  { id: "cyan", name: "Cyan", colorRgb: "rgb(9, 101, 123)" },
 ];
 
 export function AppearanceSettingsSection() {
@@ -260,7 +260,7 @@ export function AppearanceSettingsSection() {
                 <div className="flex items-start justify-between gap-2 mb-1">
                   <div>
                     <span className="text-xs font-semibold text-text-primary">{s.name}</span>
-                    <p className="text-[11px] text-text-muted mt-0.5">{s.tagline}</p>
+                  <p className="mt-0.5 text-xs text-text-muted">{theme === "dark" ? s.tagline : `Light canvas & ${s.tagline.split(" & ")[1]}`}</p>
                   </div>
                   {isSelected && <Icon name="check" size={14} className="text-text-accent shrink-0 mt-0.5" />}
                 </div>
@@ -269,12 +269,16 @@ export function AppearanceSettingsSection() {
                   data-skin={s.id}
                   data-mode={theme}
                   data-accent="theme"
-                  className="rounded-lg p-1.5 border border-border-subtle bg-surface-page"
+                aria-hidden="true"
+                className="mt-1 flex w-full items-stretch gap-2 rounded-lg border border-border-subtle bg-surface-page p-2"
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="w-2 h-2 rounded-full bg-accent-primary" />
-                    <div className="h-1.5 w-6 rounded-xs bg-accent-primary" />
-                  </div>
+                <div className="w-1/5 rounded-md border border-border-subtle bg-surface-muted p-1.5">
+                  <div className="h-1 rounded bg-text-accent" />
+                </div>
+                <div className="flex flex-1 items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface-card p-2">
+                  <div className="h-1 w-1/3 rounded bg-text-secondary" />
+                  <div className="h-4 w-1/3 rounded bg-accent-primary" />
+                </div>
 
                 </div>
               </button>
@@ -336,11 +340,12 @@ export function AppearanceSettingsSection() {
           </span>
         </div>
 
-        <div className="rounded-lg border border-border-subtle bg-surface-page p-2 flex flex-wrap items-center justify-between gap-3 pointer-events-none select-none">
+        <div className="rounded-lg border border-border-subtle bg-surface-page p-4 flex flex-wrap items-center justify-between gap-3 pointer-events-none select-none">
           <div className="flex items-center gap-3 min-w-0">
             <span className="h-2.5 w-2.5 rounded-full bg-status-success shrink-0" />
-            <div className="min-w-0 text-xs text-text-primary">
+            <div className="min-w-0 text-sm font-medium text-text-primary">
               survival-main · Online · 20.0 TPS · 2.4 / 6 GB
+                <div className="mt-1 text-xs font-normal text-text-muted">Production · Paper · 4 / 20 players</div>
             </div>
           </div>
 

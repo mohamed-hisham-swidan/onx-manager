@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -59,12 +60,14 @@ from app.modules.plugin.application.branch_plugins import (
 from app.modules.plugin.application.services.modrinth_enrichment import (
     AddonEnrichmentInput,
     batch_enrich_modrinth_metadata,
+    lookup_cached_modrinth_metadata,
 )
 from app.modules.plugin.application.services.version_selector import select_best_version
 from app.modules.plugin.infrastructure.addon_fs import get_addon_dir_name
 from app.modules.plugin.infrastructure.icon_cache import (
     cache_remote_icons_bounded,
     get_cached_icon_data_url,
+    is_icon_negatively_cached,
 )
 from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
@@ -119,13 +122,69 @@ async def _load_server_aggregate(server_id: str):
 _SIMPLE_JAR_ICON_CACHE_MAX = 2048
 _SIMPLE_JAR_ICON_CACHE: OrderedDict[tuple[str, int, int, str], str | None] = OrderedDict()
 _SIMPLE_JAR_ICON_CACHE_LOCK = threading.Lock()
+_SIMPLE_RECONCILE_SIGNATURES: dict[str, tuple[Any, ...]] = {}
+_SIMPLE_RECONCILE_LOCK = threading.Lock()
 _INTERNAL_PLUGIN_KEYS = ("_sha256", "_sha512", "_sha1")
+_INLINE_ENRICHMENT_BUDGET_SECONDS = 0.05
+_BRANCH_ENRICHMENT_TASKS: dict[
+    tuple[str, str], asyncio.Task[tuple[dict[str, Any], dict[str, str]]]
+] = {}
+_SIMPLE_ENRICHMENT_TASKS: dict[str, asyncio.Task[Any]] = {}
+_SIMPLE_ICON_TASKS: dict[str, asyncio.Task[dict[str, str]]] = {}
+
+
+def invalidate_simple_reconcile_cache(server_id: str | None = None) -> None:
+    """Invalidate the Simple-mode directory-signature reconciliation cache."""
+    with _SIMPLE_RECONCILE_LOCK:
+        if server_id is None:
+            _SIMPLE_RECONCILE_SIGNATURES.clear()
+        else:
+            _SIMPLE_RECONCILE_SIGNATURES.pop(server_id, None)
 
 
 def clear_simple_jar_icon_cache() -> None:
-    """Clear the Simple-mode in-memory JAR icon LRU cache (primarily for tests)."""
+    """Clear Simple-mode in-memory JAR icon and reconcile-signature caches (primarily for tests)."""
     with _SIMPLE_JAR_ICON_CACHE_LOCK:
         _SIMPLE_JAR_ICON_CACHE.clear()
+    invalidate_simple_reconcile_cache()
+
+
+def _compute_simple_addon_dir_signature(server: Any) -> tuple[Any, ...] | None:
+    if server is None or server.deployment is None or not server.deployment.root_path:
+        return None
+    server_dir = Path(server.deployment.server_directory())
+    server_type_str = (
+        server.server_type.value
+        if hasattr(server.server_type, "value")
+        else str(getattr(server, "server_type", "") or "")
+    )
+    primary_dir = get_addon_dir_name(server_type_str)
+    scan_dirs = tuple(dict.fromkeys([primary_dir, "plugins", "mods"]))
+    dir_sigs: list[tuple[str, int, tuple[tuple[str, int, int], ...]]] = []
+    for dir_name in scan_dirs:
+        addon_dir = server_dir / dir_name
+        try:
+            dir_st = addon_dir.stat()
+        except OSError:
+            dir_sigs.append((dir_name, -1, ()))
+            continue
+        entries: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(addon_dir) as it:
+                for entry in it:
+                    low = entry.name.lower()
+                    if not (low.endswith(".jar") or low.endswith(".jar.disabled")):
+                        continue
+                    try:
+                        st = entry.stat()
+                        entries.append((entry.name, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+        entries.sort()
+        dir_sigs.append((dir_name, dir_st.st_mtime_ns, tuple(entries)))
+    return (str(server_dir), server_type_str, tuple(dir_sigs))
 
 
 def _strip_internal_plugin_fields(item: dict[str, Any]) -> dict[str, Any]:
@@ -195,7 +254,11 @@ def _resolve_simple_jar_icon_data_url(
 
     icon_data_url: str | None = None
     with contextlib.suppress(Exception):
-        meta = parse_jar_metadata(jar_path, preferred_server_type=server_type_str)
+        meta = parse_jar_metadata(
+            jar_path,
+            preferred_server_type=server_type_str,
+            include_java_version=False,
+        )
         icon_data_url = meta.icon_data_url
 
     with _SIMPLE_JAR_ICON_CACHE_LOCK:
@@ -212,11 +275,76 @@ def _apply_cached_branch_icons(items: list[dict[str, Any]]) -> None:
             item["icon_url"] = get_cached_icon_data_url(f"jar:{item['_sha256']}")
 
 
-async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # Step B (Instant, Offline Disk Cache): check jar:<sha256> for items missing icon_url
-    _apply_cached_branch_icons(items)
+def _apply_enriched_metadata_to_items(
+    items: list[dict[str, Any]],
+    enriched: dict[str, Any],
+    cached_icons: dict[str, str],
+) -> list[tuple[str, list[str]]]:
+    pending_remote_icons: list[tuple[str, list[str]]] = []
+    for item in items:
+        meta_info = enriched.get(item["plugin_id"])
+        if meta_info is not None:
+            if not item.get("description") and meta_info.description:
+                item["description"] = meta_info.description
+            if not item.get("icon_url") and meta_info.icon_url:
+                remote_url = meta_info.icon_url
+                if remote_url in cached_icons:
+                    item["icon_url"] = cached_icons[remote_url]
+                else:
+                    local_icon = get_cached_icon_data_url(f"url:{remote_url}")
+                    if local_icon:
+                        item["icon_url"] = local_icon
+                    else:
+                        item["icon_url"] = remote_url
+                        if not is_icon_negatively_cached(f"url:{remote_url}"):
+                            cache_keys = [f"url:{remote_url}"]
+                            if item.get("_sha256"):
+                                cache_keys.append(f"jar:{item['_sha256']}")
+                            pending_remote_icons.append((remote_url, cache_keys))
+        else:
+            cur_icon = item.get("icon_url")
+            if isinstance(cur_icon, str) and cur_icon in cached_icons:
+                item["icon_url"] = cached_icons[cur_icon]
+    return pending_remote_icons
 
-    # Step C (Online Fallback + Persist to Disk Cache)
+
+async def _run_branch_enrichment_bg(
+    uncached_inputs: list[AddonEnrichmentInput],
+    sha256_by_key: dict[str, str],
+    initial_remote_icons: list[tuple[str, list[str]]],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    enriched: dict[str, Any] = {}
+    remote_icon_items = list(initial_remote_icons)
+    if uncached_inputs:
+        with contextlib.suppress(Exception):
+            enriched = await batch_enrich_modrinth_metadata(uncached_inputs)
+            for key, meta_info in enriched.items():
+                icon_url = getattr(meta_info, "icon_url", None)
+                if not icon_url or is_icon_negatively_cached(f"url:{icon_url}"):
+                    continue
+                cache_keys = [f"url:{icon_url}"]
+                sha256 = sha256_by_key.get(key)
+                if sha256:
+                    cache_keys.append(f"jar:{sha256}")
+                remote_icon_items.append((icon_url, cache_keys))
+
+    cached_icons: dict[str, str] = {}
+    if remote_icon_items:
+        with contextlib.suppress(Exception):
+            cached_icons = await cache_remote_icons_bounded(remote_icon_items)
+    return enriched, cached_icons
+
+
+async def _enrich_branch_plugin_items(
+    items: list[dict[str, Any]],
+    *,
+    server_id: str = "",
+    branch_name: str = "main",
+) -> tuple[list[dict[str, Any]], bool]:
+    # Step B (Instant, Offline Disk/Memory Cache): check jar:<sha256> off the event loop
+    await asyncio.to_thread(_apply_cached_branch_icons, items)
+
+    # Step C (Instant local enrichment cache hits; remote fetches run in single-flight bg task)
     enrich_inputs = [
         AddonEnrichmentInput(
             key=item["plugin_id"],
@@ -228,32 +356,58 @@ async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[
         if (not item.get("icon_url") or not item.get("description"))
         and (item.get("external_project_id") or item.get("_sha512") or item.get("_sha1"))
     ]
-    if enrich_inputs:
-        enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
-        remote_icon_items: list[tuple[str, list[str]]] = []
-        for item in items:
-            meta_info = enriched.get(item["plugin_id"])
-            if meta_info is None:
-                continue
-            if not item.get("description") and meta_info.description:
-                item["description"] = meta_info.description
-            if not item.get("icon_url") and meta_info.icon_url:
-                item["icon_url"] = meta_info.icon_url
-                cache_keys = [f"url:{meta_info.icon_url}"]
-                if item.get("_sha256"):
-                    cache_keys.append(f"jar:{item['_sha256']}")
-                remote_icon_items.append((meta_info.icon_url, cache_keys))
+    cached_hits, uncached_inputs = (
+        lookup_cached_modrinth_metadata(enrich_inputs) if enrich_inputs else ({}, [])
+    )
+    pending_remote_icons = (
+        _apply_enriched_metadata_to_items(items, cached_hits, {}) if cached_hits else []
+    )
 
-        if remote_icon_items:
-            cached_icons = await cache_remote_icons_bounded(remote_icon_items)
-            for item in items:
-                cur_icon = item.get("icon_url")
-                if cur_icon and cur_icon in cached_icons:
-                    item["icon_url"] = cached_icons[cur_icon]
+    enrichment_pending = False
+    if uncached_inputs or pending_remote_icons:
+        flight_key = (server_id, branch_name) if server_id else None
+        existing_task = (
+            _BRANCH_ENRICHMENT_TASKS.get(flight_key) if flight_key is not None else None
+        )
+        if existing_task is not None and not existing_task.done():
+            enrichment_pending = True
+        else:
+            sha256_by_key = {
+                item["plugin_id"]: str(item["_sha256"])
+                for item in items
+                if item.get("_sha256")
+            }
+            task = asyncio.create_task(
+                _run_branch_enrichment_bg(
+                    uncached_inputs,
+                    sha256_by_key,
+                    pending_remote_icons,
+                )
+            )
+            if flight_key is not None:
+                _BRANCH_ENRICHMENT_TASKS[flight_key] = task
+
+                def _cleanup(
+                    done_task: asyncio.Task[tuple[dict[str, Any], dict[str, str]]],
+                    k: tuple[str, str] = flight_key,
+                ) -> None:
+                    if _BRANCH_ENRICHMENT_TASKS.get(k) is done_task:
+                        _BRANCH_ENRICHMENT_TASKS.pop(k, None)
+
+                task.add_done_callback(_cleanup)
+
+            try:
+                bg_enriched, bg_icons = await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=_INLINE_ENRICHMENT_BUDGET_SECONDS,
+                )
+                _apply_enriched_metadata_to_items(items, bg_enriched, bg_icons)
+            except TimeoutError:
+                enrichment_pending = True
 
     for item in items:
         _strip_internal_plugin_fields(item)
-    return items
+    return items, enrichment_pending
 
 
 def _simple_plugin_payloads(
@@ -269,7 +423,7 @@ def _simple_plugin_payloads(
             cached = get_cached_icon_data_url(f"url:{icon_url}")
             if cached:
                 data["icon_url"] = cached
-            else:
+            elif not is_icon_negatively_cached(f"url:{icon_url}"):
                 remote_icon_items.append((icon_url, [f"url:{icon_url}"]))
         elif not icon_url:
             extracted = _resolve_simple_jar_icon_data_url(
@@ -284,17 +438,68 @@ def _simple_plugin_payloads(
 
 
 async def _to_simple_plugin_responses(
-    server: Any, plugins: Sequence[Any],
-) -> list[PluginResponse]:
+    server: Any,
+    plugins: Sequence[Any],
+    *,
+    server_id: str = "",
+) -> tuple[list[PluginResponse], bool]:
     payloads, remote_icon_items = await asyncio.to_thread(_simple_plugin_payloads, server, plugins)
+    enrichment_pending = False
     if remote_icon_items:
-        cached_icons = await cache_remote_icons_bounded(remote_icon_items)
-        for data in payloads:
-            cur_icon = data.get("icon_url")
-            if isinstance(cur_icon, str) and cur_icon in cached_icons:
-                data["icon_url"] = cached_icons[cur_icon]
+        flight_key = server_id or None
+        existing = _SIMPLE_ICON_TASKS.get(flight_key) if flight_key is not None else None
+        if existing is not None and not existing.done():
+            enrichment_pending = True
+        else:
+            task = asyncio.create_task(cache_remote_icons_bounded(remote_icon_items))
+            if flight_key is not None:
+                _SIMPLE_ICON_TASKS[flight_key] = task
 
-    return [PluginResponse(**data) for data in payloads]
+                def _cleanup_icon(
+                    done_task: asyncio.Task[dict[str, str]],
+                    k: str = flight_key,
+                ) -> None:
+                    if _SIMPLE_ICON_TASKS.get(k) is done_task:
+                        _SIMPLE_ICON_TASKS.pop(k, None)
+
+                task.add_done_callback(_cleanup_icon)
+            try:
+                cached_icons = await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=_INLINE_ENRICHMENT_BUDGET_SECONDS,
+                )
+                for data in payloads:
+                    cur_icon = data.get("icon_url")
+                    if isinstance(cur_icon, str) and cur_icon in cached_icons:
+                        data["icon_url"] = cached_icons[cur_icon]
+            except TimeoutError:
+                enrichment_pending = True
+
+    return [PluginResponse(**data) for data in payloads], enrichment_pending
+
+
+def _schedule_simple_background_reconcile(
+    server_id: str,
+    command_bus: CommandBus,
+) -> None:
+    existing = _SIMPLE_ENRICHMENT_TASKS.get(server_id)
+    if existing is not None and not existing.done():
+        return
+
+    async def _bg() -> None:
+        with contextlib.suppress(Exception):
+            await command_bus.send(
+                ReconcilePluginsCommand(server_id=server_id, defer_remote_enrichment=False)
+            )
+
+    task = asyncio.create_task(_bg())
+    _SIMPLE_ENRICHMENT_TASKS[server_id] = task
+
+    def _cleanup(done_task: asyncio.Task[Any], sid: str = server_id) -> None:
+        if _SIMPLE_ENRICHMENT_TASKS.get(sid) is done_task:
+            _SIMPLE_ENRICHMENT_TASKS.pop(sid, None)
+
+    task.add_done_callback(_cleanup)
 
 
 @router.get(
@@ -315,15 +520,40 @@ async def list_plugins(
         items, has_uncommitted = await asyncio.to_thread(
             list_branch_plugins, server, effective_branch
         )
-        await _enrich_branch_plugin_items(items)
+        items, enrichment_pending = await _enrich_branch_plugin_items(
+            items, server_id=server_id, branch_name=effective_branch
+        )
         if has_uncommitted:
             response.headers["X-ONX-Has-Uncommitted"] = "true"
+        if enrichment_pending:
+            response.headers["X-ONX-Enrichment-Pending"] = "true"
         return [PluginResponse(**item) for item in items]
 
-    await command_bus.send(ReconcilePluginsCommand(server_id=server_id))
+    dir_sig = await asyncio.to_thread(_compute_simple_addon_dir_signature, server)
+    with _SIMPLE_RECONCILE_LOCK:
+        cached_sig = _SIMPLE_RECONCILE_SIGNATURES.get(server_id)
+
+    enrichment_pending = False
+    if dir_sig is None or dir_sig != cached_sig:
+        reconcile_res = await command_bus.send(
+            ReconcilePluginsCommand(server_id=server_id, defer_remote_enrichment=True)
+        )
+        if dir_sig is not None and getattr(reconcile_res, "success", False):
+            with _SIMPLE_RECONCILE_LOCK:
+                _SIMPLE_RECONCILE_SIGNATURES[server_id] = dir_sig
+        reconcile_data = getattr(reconcile_res, "data", None)
+        if isinstance(reconcile_data, dict) and reconcile_data.get("enrichment_pending"):
+            enrichment_pending = True
+            _schedule_simple_background_reconcile(server_id, command_bus)
+
     q = ListPluginsQuery(server_id=server_id)
     plugins = await query_bus.ask(q)
-    return await _to_simple_plugin_responses(server, plugins)
+    responses, icons_pending = await _to_simple_plugin_responses(
+        server, plugins, server_id=server_id
+    )
+    if enrichment_pending or icons_pending:
+        response.headers["X-ONX-Enrichment-Pending"] = "true"
+    return responses
 
 
 @router.post(
@@ -340,6 +570,7 @@ async def reconcile_plugins(
         raise NotFoundError(f"Server '{server_id}' not found")
     if server.mode == ServerMode.ADVANCED:
         raise ValidationError("Advanced add-on inventory is read from the selected branch.")
+    invalidate_simple_reconcile_cache(server_id)
     result = await command_bus.send(ReconcilePluginsCommand(server_id=server_id))
     return check_command_result(result)
 
@@ -555,6 +786,7 @@ async def install_from_marketplace(
         minecraft_version=body.minecraft_version,
     )
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     data = check_command_result(result)
     return InstallModrinthPluginResponse(**data)
 
@@ -576,14 +808,16 @@ async def get_plugin(
         items, _ = await asyncio.to_thread(list_branch_plugins, server, effective_branch)
         for item in items:
             if item["plugin_id"] == plugin_id:
-                await _enrich_branch_plugin_items([item])
+                await _enrich_branch_plugin_items(
+                    [item], server_id=server_id, branch_name=effective_branch
+                )
                 return PluginResponse(**item)
         raise HTTPException(status_code=404, detail="Plugin not found on this branch")
 
     result = await query_bus.ask(GetPluginQuery(plugin_id=plugin_id))
     if result.server_id != server_id:
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
-    enriched = await _to_simple_plugin_responses(server, [result])
+    enriched, _ = await _to_simple_plugin_responses(server, [result], server_id=server_id)
     return enriched[0]
 
 
@@ -618,6 +852,7 @@ async def uninstall_plugin(
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
     cmd = UninstallPluginCommand(plugin_id=plugin_id)
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     check_command_result(result)
 
 
@@ -652,6 +887,7 @@ async def enable_plugin(
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
     cmd = EnablePluginCommand(plugin_id=plugin_id)
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     return check_command_result(result)
 
 
@@ -686,6 +922,7 @@ async def disable_plugin(
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
     cmd = DisablePluginCommand(plugin_id=plugin_id)
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     return check_command_result(result)
 
 
@@ -743,6 +980,7 @@ async def upload_mod(
         file_content=content,
     )
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     return check_command_result(result)
 
 
@@ -779,5 +1017,6 @@ async def toggle_mod(
         enabled=body.enabled,
     )
     result = await command_bus.send(cmd)
+    invalidate_simple_reconcile_cache(server_id)
     return check_command_result(result)
 

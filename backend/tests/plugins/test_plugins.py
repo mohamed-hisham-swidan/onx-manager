@@ -520,8 +520,12 @@ class TestReconcilePlugins:
         assert res.data["added"] == [] and res.data["removed"] == []
 
     async def test_detects_ignores_non_jar_and_removes_deleted(
-        self, event_bus: EventBus, tmp_path: Path
+        self, event_bus: EventBus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(
+            "app.modules.plugin.application.commands.reconcile_plugins.batch_enrich_modrinth_metadata",
+            AsyncMock(return_value={}),
+        )
         srv_dir = tmp_path / "rec-det"
         plugins_dir = srv_dir / "plugins"
         plugins_dir.mkdir(parents=True)
@@ -627,8 +631,12 @@ class TestReconcilePlugins:
             assert len(plugins) == 2
 
     async def test_parses_jar_version_self_heals_and_preserves_known(
-        self, event_bus: EventBus, tmp_path: Path
+        self, event_bus: EventBus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(
+            "app.modules.plugin.application.commands.reconcile_plugins.batch_enrich_modrinth_metadata",
+            AsyncMock(return_value={}),
+        )
         srv_dir = tmp_path / "rec-heal"
         plugins_dir = srv_dir / "plugins"
         plugins_dir.mkdir(parents=True)
@@ -737,8 +745,12 @@ class TestCustomModSupport:
         assert not (mods_dir / "testmod.jar.disabled").exists()
 
     async def test_reconcile_mods_directory_tracks_active_and_disabled(
-        self, event_bus: EventBus, tmp_path: Path
+        self, event_bus: EventBus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(
+            "app.modules.plugin.application.commands.reconcile_plugins.batch_enrich_modrinth_metadata",
+            AsyncMock(return_value={}),
+        )
         srv_dir = tmp_path / "srv-fab-rec"
         mods_dir = srv_dir / "mods"
         mods_dir.mkdir(parents=True)

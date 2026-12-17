@@ -164,6 +164,7 @@ describe("UsersPermissionsSection (RBAC v2)", () => {
     await waitFor(() => expect(screen.getByText("Instance Owner")).toBeInTheDocument());
 
     const ownerRow = screen.getByText("Instance Owner").closest("tr")!;
+    fireEvent.click(within(ownerRow).getByText("More"));
     const ownerEditBtn = within(ownerRow).getByRole("button", { name: /Edit Access/i });
     const ownerDisableBtn = within(ownerRow).getByRole("button", { name: /Disable/i });
     const ownerDeleteBtn = within(ownerRow).getByRole("button", { name: /Delete/i });
@@ -209,6 +210,7 @@ describe("UsersPermissionsSection (RBAC v2)", () => {
     await waitFor(() => expect(screen.getByText("Read Only Viewer")).toBeInTheDocument());
 
     const viewerRow = screen.getByText("Read Only Viewer").closest("tr")!;
+    fireEvent.click(within(viewerRow).getByText("More"));
     fireEvent.click(within(viewerRow).getByRole("button", { name: /Disable/i }));
 
     await waitFor(() =>

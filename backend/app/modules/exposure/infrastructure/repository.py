@@ -179,6 +179,8 @@ class SQLServerExposureRepository(ServerExposureRepository):
             target_model.error_code = target.error_code
             target_model.error_message = target.error_message
             target_model.playit_tunnel_id = target.playit_tunnel_id
+            if target.updated_at is not None:
+                target_model.updated_at = target.updated_at
 
         await self._session.flush()
 

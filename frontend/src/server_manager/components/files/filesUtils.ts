@@ -70,6 +70,26 @@ export interface UnifiedFileRow {
   writable?: boolean;
 }
 
+// Mirrors Files mutation policy, not content editability: simple-mode binaries can be deleted.
+const runtimeDirectories = new Set([
+  "world", "world_nether", "world_the_end", "logs", "crash-reports", "libraries", "versions", "bundler", "cache",
+]);
+
+export function isPanelManagedPath(path: string): boolean {
+  const normalized = path.toLowerCase().replace(/[. ]+$/, "");
+  return normalized === "onx-jars.lock.json" || normalized === ".gitattributes";
+}
+
+export function canDeleteFile(row: UnifiedFileRow, branch?: string): boolean {
+  if (isPanelManagedPath(row.path)) return false;
+  if (!branch) return true;
+  if (row.is_dir) {
+    const top = row.path.split("/", 1)[0].toLowerCase().replace(/[. ]+$/, "");
+    return !runtimeDirectories.has(top) && row.file_class !== "C";
+  }
+  return row.file_class ? row.file_class === "B" : row.editable !== false;
+}
+
 export type SortField = "name" | "modified" | "size" | "type";
 export type SortDirection = "asc" | "desc";
 

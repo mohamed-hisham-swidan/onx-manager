@@ -27,7 +27,6 @@ export async function invalidateVersioningScope(
     qc.invalidateQueries({ queryKey: queryKeys.versioning.tags(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.versioning.refresh(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.versioning.dataTemplates(serverId) }),
-    qc.invalidateQueries({ queryKey: queryKeys.versioning.githubStatus(serverId) }),
     qc.invalidateQueries({ queryKey: queryKeys.servers.all }),
     qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
   ];
@@ -103,35 +102,18 @@ export function useVersioningSettings(serverId: string, enabled = true) {
   });
 }
 
-/** True only when the real `main` branch record carries protection. */
-export function useMainBranchProtection(serverId: string, enabled = true): boolean {
-  const branchesQuery = useVersioningBranches(serverId, enabled);
-  const branches = Array.isArray(branchesQuery.data) ? branchesQuery.data : [];
-  return branches.find((b) => b.name === "main")?.is_protected === true;
-}
-
-export function useVersioningLiveChanges(
-  serverId: string,
-  branchName: string,
-  enabled = true,
-) {
+export function useWorktreeDiff(serverId: string, branch: string, path?: string) {
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const isMainProtected = useMainBranchProtection(
-    serverId,
-    enabled && Boolean(serverId && branchName === "main"),
-  );
-  const scanMain = branchName === "main" && !isMainProtected;
   return useQuery({
-    queryKey: queryKeys.versioning.liveChanges(serverId, branchName),
-    queryFn: () =>
-      typeof api.getLiveChanges === "function"
-        ? api.getLiveChanges(serverId, branchName)
-        : Promise.resolve({ changes: [], auto_commit: null }),
-    enabled:
-      Boolean(serverId && branchName && (branchName !== "main" || scanMain)) &&
-      enabled,
+    queryKey: [...queryKeys.versioning.liveChanges(serverId, branch), "diff", path ?? null],
+    queryFn: () => api.scanLiveChanges(serverId, branch, { includeDiff: !path, path }),
+    enabled: Boolean(serverId && branch),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
   });
 }
+
 
 export function useVersioningDataTemplates(serverId: string, enabled = true) {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -163,22 +145,9 @@ export function useBranchRuntimeQuery(
   });
 }
 
-export function useGitHubStatusQuery(serverId: string, enabled = true) {
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  return useQuery({
-    queryKey: queryKeys.versioning.githubStatus(serverId),
-    queryFn: () =>
-      typeof api.getGitHubStatus === "function"
-        ? api.getGitHubStatus(serverId)
-        : Promise.resolve(null),
-    enabled: Boolean(serverId) && enabled,
-  });
-}
-
 export function useVersioningMutations(serverId: string) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const qc = useQueryClient();
-
   const createBranch = useMutation({
     mutationFn: (body: CreateBranchRequest) =>
       api.createServerBranch(serverId, body),

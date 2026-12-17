@@ -233,4 +233,21 @@ describe("PlayitClaimCard Component", () => {
     expect(onGenerateClaim).toHaveBeenCalledTimes(2);
     expect(onGenerateClaim).toHaveBeenLastCalledWith("restart");
   });
+
+  it("renders Restart Agent button in claimed state when onRestartAgent is provided", () => {
+    const onRestartAgent = vi.fn();
+    render(
+      <PlayitClaimCard
+        claimed={true}
+        claimActive={false}
+        onGenerateClaim={vi.fn()}
+        onRestartAgent={onRestartAgent}
+      />
+    );
+
+    const btn = screen.getByRole("button", { name: /^Restart Agent$/i });
+    expect(btn).toBeInTheDocument();
+    fireEvent.click(btn);
+    expect(onRestartAgent).toHaveBeenCalledTimes(1);
+  });
 });

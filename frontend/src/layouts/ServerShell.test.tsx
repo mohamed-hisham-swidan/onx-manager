@@ -8,7 +8,7 @@ import { useServerDetail, useServersList } from "@/server_manager/hooks/useServe
 
 const getServerBranchesMock = vi.fn();
 const getRefreshStateMock = vi.fn();
-const getLiveChangesMock = vi.fn();
+const scanLiveChangesMock = vi.fn();
 const createServerBranchMock = vi.fn();
 const createServerCommitMock = vi.fn();
 const mockRestartMutate = vi.fn();
@@ -23,7 +23,7 @@ vi.mock("@/services/api", async (importOriginal) => {
     createAuthenticatedApi: () => ({
       getServerBranches: getServerBranchesMock,
       getRefreshState: getRefreshStateMock,
-      getLiveChanges: getLiveChangesMock,
+      scanLiveChanges: scanLiveChangesMock,
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
       previewVersioningRefresh: mockPreviewRefresh,
@@ -136,8 +136,8 @@ describe("ServerShell", () => {
     getServerBranchesMock.mockResolvedValue([]);
     getRefreshStateMock.mockReset();
     getRefreshStateMock.mockResolvedValue({ live_commit_sha: null });
-    getLiveChangesMock.mockReset();
-    getLiveChangesMock.mockResolvedValue({ changes: [], auto_commit: null });
+    scanLiveChangesMock.mockReset();
+    scanLiveChangesMock.mockResolvedValue({ changes: [], auto_commit: null });
     createServerBranchMock.mockReset();
     createServerBranchMock.mockResolvedValue({ id: "b-new", name: "try-fix" });
     createServerCommitMock.mockReset();
@@ -597,12 +597,13 @@ describe("ServerShell", () => {
 
       const select = await screen.findByTestId("branch-switcher-select");
       await waitFor(() => expect(select).toHaveValue("dev"));
-      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Branch");
+      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Sandbox");
       expect(within(select).getByRole("option", { name: "main" })).toBeInTheDocument();
       expect(within(select).getByRole("option", { name: "dev" })).toBeInTheDocument();
 
       await user.selectOptions(select, "main");
       await waitFor(() => expect(select).toHaveValue("main"));
+      expect(screen.getByTestId("branch-selector")).toHaveTextContent("Production");
     });
 
     it("hides the branch selector for simple servers and DB-only advanced servers", () => {
@@ -913,7 +914,7 @@ describe("ServerShell", () => {
       },
     ]);
     getRefreshStateMock.mockResolvedValue({ live_commit_sha: "oldsha2222" });
-    getLiveChangesMock.mockResolvedValue({
+    scanLiveChangesMock.mockResolvedValue({
       changes: [{ path: "server.properties" }],
       auto_commit: null,
     });
@@ -1065,7 +1066,7 @@ describe("ServerShell", () => {
       live_commit_sha: "oldsha2222",
       main_sync_state: "sync",
     });
-    getLiveChangesMock.mockResolvedValue({ changes: [], auto_commit: null });
+    scanLiveChangesMock.mockResolvedValue({ changes: [], auto_commit: null });
   }
 
   it("restarts immediately with no popover when main is clean but unapplied", async () => {
@@ -1106,6 +1107,6 @@ describe("ServerShell", () => {
     expect(
       await screen.findByRole("dialog", { name: "Resolve conflicts" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply & Restart" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply changes and restart server" })).toBeInTheDocument();
   });
 });

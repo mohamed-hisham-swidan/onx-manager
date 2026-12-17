@@ -852,6 +852,7 @@ class ClassCSnapshotService:
         dynamic_class_c: Iterable[str] = (),
         pinned: bool = True,
         snapshot_id: str | None = None,
+        manual: bool = False,
     ) -> ClassCSnapshotResult:
         _require_posix_host()
         segment = validate_server_segment(server_id)
@@ -981,6 +982,8 @@ class ClassCSnapshotService:
                 "snapshot_id": snapshot,
                 "wrapped_dek": wrapped_dek.hex(),
             }
+            if manual:
+                manifest["trigger"] = "manual"
             manifest_bytes = _json_bytes(manifest)
             atomic_write_private(
                 staging / MANIFEST_FILENAME, manifest_bytes, mode=0o600
@@ -1095,6 +1098,19 @@ class ClassCSnapshotService:
                 field="server_id",
             )
         return segment, snapshot, root, manifest, raw_manifest
+
+    def preview(self, row: ClassCSnapshotRow) -> tuple[list[str], bool]:
+        """Expose only verified relative filenames and explicit manual provenance."""
+        try:
+            _, _, _, manifest, raw = self._load_snapshot(
+                row.server_id, row.snapshot_id, require_marker=True
+            )
+            if hashlib.sha256(raw).hexdigest() != row.manifest_sha256:
+                return [], False
+            names = sorted(entry["relpath"] for entry in _manifest_entries(manifest))
+            return names[:20], manifest.get("trigger") == "manual"
+        except (OSError, ValueError, ValidationError, RecursionError):
+            return [], False
 
     def _load_active_row(
         self, segment: str, snapshot: str

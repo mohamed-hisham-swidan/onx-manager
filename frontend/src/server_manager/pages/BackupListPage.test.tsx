@@ -247,9 +247,9 @@ describe("BackupListPage", () => {
     expect(screen.getByRole("tab", { name: /Schedules/i })).toBeInTheDocument();
 
     expect(screen.getByText("Total Backups")).toBeInTheDocument();
-    expect(screen.getByText("Storage Used")).toBeInTheDocument();
-    expect(screen.getByText("Last Successful")).toBeInTheDocument();
-    expect(screen.getByText("Backup Health")).toBeInTheDocument();
+    expect(screen.getByText("Backup storage")).toBeInTheDocument();
+    expect(screen.getByText("Last completed job")).toBeInTheDocument();
+    expect(screen.getByText("Backup jobs")).toBeInTheDocument();
     expect(screen.queryByText(/Dual-Engine Storage/i)).not.toBeInTheDocument();
     expect(screen.getByText("1 Failed")).toBeInTheDocument();
   });
@@ -621,6 +621,18 @@ describe("BackupListPage", () => {
     renderPage();
     await user.click(screen.getAllByRole("button", { name: "Secret Vault" })[1]);
     expect(screen.getByRole("link", { name: /Go to Servers/i })).toHaveAttribute("href", "/servers");
+  });
+
+  it("identifies the backup and target server in Restore ConfirmDialog and cancels without restoring", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(getTable()).getByLabelText("Restore bkp-1111111"));
+    const dialog = screen.getByRole("dialog", { name: "Restore backup?" });
+    expect(dialog).toHaveTextContent("Restore bkp-1111111 to Alpha");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockRestoreMutate).not.toHaveBeenCalled();
   });
 
   it("shows running-server warning in Restore ConfirmDialog and handles deferred restore", async () => {

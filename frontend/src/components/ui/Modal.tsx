@@ -149,7 +149,7 @@ export const Modal: React.FC<ModalProps> = ({
         aria-labelledby={computedAriaLabelledBy}
         aria-busy={ariaBusy ? "true" : undefined}
         tabIndex={-1}
-        className={`relative z-10 flex w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`}
+        className={`onx-dialog relative z-10 flex w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`}
       >
         {(title || description || showCloseButton) && (
           <div
@@ -188,7 +188,7 @@ export const Modal: React.FC<ModalProps> = ({
         {padded ? (
           <div
             data-testid="modal-body"
-            className={`flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 ${bodyClassName}`}
+            className={`onx-dialog-body flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 ${bodyClassName}`}
           >
             {children}
           </div>

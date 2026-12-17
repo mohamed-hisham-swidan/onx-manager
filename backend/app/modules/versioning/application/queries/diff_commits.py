@@ -3,11 +3,22 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import (
+    CaseCollisionError,
+    LockfileFormatError,
+    LockfileInvalidError,
+    NotFoundError,
+)
 from app.core.query_bus import Query, QueryHandler
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
-from app.modules.versioning.domain.diff import diff_commits
+from app.modules.versioning.domain.diff import (
+    diff_commits,
+    disables_online_mode,
+    environment_summary,
+    runtime_identity,
+)
+from app.modules.versioning.domain.lockfile import parse_lockfile
 from app.modules.versioning.domain.repository import VersioningRepository
 
 # Version readers need not have file or secret access. Never return arbitrary
@@ -86,61 +97,29 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                     if r.returncode != 0:
                         return None
                     try:
-                        import json
-
-                        return json.loads(r.stdout)
-                    except Exception:
+                        return parse_lockfile(r.stdout.encode())
+                    except (CaseCollisionError, LockfileFormatError, LockfileInvalidError):
                         return None
 
                 lf_from = _lockfile(from_resolved)
                 lf_to = _lockfile(to_resolved)
 
-                mc_from = lf_from.get("mc") if isinstance(lf_from, dict) else None
-                mc_to = lf_to.get("mc") if isinstance(lf_to, dict) else None
-                loader_from = (
-                    lf_from.get("loader", {}).get("id") if isinstance(lf_from, dict) else None
-                )
-                loader_to = lf_to.get("loader", {}).get("id") if isinstance(lf_to, dict) else None
-                loader_ver_from = (
-                    lf_from.get("loader", {}).get("version") if isinstance(lf_from, dict) else None
-                )
-                loader_ver_to = (
-                    lf_to.get("loader", {}).get("version") if isinstance(lf_to, dict) else None
-                )
-                lec_from = (
-                    lf_from.get("lec", {}).get("key")
-                    if isinstance(lf_from, dict) and isinstance(lf_from.get("lec"), dict)
-                    else None
-                )
-                lec_to = (
-                    lf_to.get("lec", {}).get("key")
-                    if isinstance(lf_to, dict) and isinstance(lf_to.get("lec"), dict)
-                    else None
-                )
-
-                files_from = (
-                    {
-                        f.get("path"): f
-                        for f in (lf_from.get("files", []) if isinstance(lf_from, dict) else [])
-                    }
-                    if isinstance(lf_from, dict)
-                    else {}
-                )
-                files_to = (
-                    {
-                        f.get("path"): f
-                        for f in (lf_to.get("files", []) if isinstance(lf_to, dict) else [])
-                    }
-                    if isinstance(lf_to, dict)
-                    else {}
-                )
-
+                mc_from = lf_from.mc if lf_from else None
+                mc_to = lf_to.mc if lf_to else None
+                loader_from = lf_from.loader.id if lf_from else None
+                loader_to = lf_to.loader.id if lf_to else None
+                loader_ver_from = lf_from.loader.version if lf_from else None
+                loader_ver_to = lf_to.loader.version if lf_to else None
+                lec_from = lf_from.lec.key if lf_from and lf_from.lec else None
+                lec_to = lf_to.lec.key if lf_to and lf_to.lec else None
+                files_from = {f.path: f.sha256 for f in lf_from.files} if lf_from else {}
+                files_to = {f.path: f.sha256 for f in lf_to.files} if lf_to else {}
                 added_mods = sorted(set(files_to) - set(files_from))
                 removed_mods = sorted(set(files_from) - set(files_to))
                 modified_mods = sorted(
                     p
                     for p in (set(files_from) & set(files_to))
-                    if files_from[p].get("sha256") != files_to[p].get("sha256")
+                    if files_from[p] != files_to[p]
                 )
 
                 diff_result = runner.run(
@@ -287,7 +266,30 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                     if (mc_from or "") != (mc_to or "")
                     else None
                 )
+                warning = False
+                if "server.properties" in line_changes:
+                    def properties(sha: str) -> str:
+                        result = runner.run("show", f"{sha}:server.properties", check=False)
+                        return result.stdout if result.returncode == 0 else ""
+
+                    warning = disables_online_mode(
+                        properties(from_resolved), properties(to_resolved)
+                    )
+                setup: dict[str, Any] = {"online_mode_disabled_warning": warning}
+                if lf_from and lf_to:
+                    setup.update(
+                        requires_environment_choice=(
+                            runtime_identity(lf_from) != runtime_identity(lf_to)
+                        ),
+                        target_summary=environment_summary(
+                            query.from_commit_id, from_resolved, lf_from, lf_to
+                        ),
+                        source_summary=environment_summary(
+                            query.to_commit_id, to_resolved, lf_to, lf_from
+                        ),
+                    )
                 return {
+                    **setup,
                     "from_commit_id": query.from_commit_id,
                     "to_commit_id": query.to_commit_id,
                     "has_changes": bool(

@@ -1,5 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { useNavigate, useLocation, Link } from "react-router-dom";
+import { useContext, useEffect, useState, type FormEvent } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import type { SystemStatusResponse } from "@/types";
+import { useNavigate, useLocation, Link, Navigate } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
 import { AuthPasswordInput, AuthShell } from "@/components/auth/AuthShell";
 
@@ -19,12 +21,16 @@ function safeRedirect(from: unknown): string {
 }
 
 export function LoginPage() {
+  const status = useContext(QueryClientContext)?.getQueryData<SystemStatusResponse>(["systemStatus"]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const login = useAuthStore((s) => s.login);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const authStatus = useAuthStore((s) => s.authStatus);
+  const hydrateAuth = useAuthStore((s) => s.hydrateAuth);
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTarget = safeRedirect((location.state as { from?: unknown } | null)?.from);
@@ -47,6 +53,12 @@ export function LoginPage() {
     );
   }, [location.hash, location.pathname, location.search, location.state, navigate]);
 
+  useEffect(() => {
+    if (authStatus === "unknown" && typeof hydrateAuth === "function") {
+      void hydrateAuth();
+    }
+  }, [authStatus, hydrateAuth]);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
@@ -68,6 +80,14 @@ export function LoginPage() {
     }
   };
 
+  if (authStatus === "unknown") {
+    return null;
+  }
+
+  if (isAuthenticated && !loading) {
+    return <Navigate to={redirectTarget} replace />;
+  }
+
   return (
     <AuthShell>
       <form
@@ -77,6 +97,7 @@ export function LoginPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-text-primary">Sign in</h1>
           <p className="text-sm text-text-muted mt-1">Sign in to manage your Minecraft servers.</p>
+          <p className="mt-2 text-xs text-text-secondary wrap-anywhere">Panel: <strong>{window.location.host}</strong></p>
         </div>
 
         {confirmation && (
@@ -102,7 +123,6 @@ export function LoginPage() {
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             className="h-11 w-full px-3.5 rounded-lg border border-border-default bg-surface-page text-text-primary text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-border-focus"
-            placeholder="admin"
             autoComplete="username"
           />
         </div>
@@ -142,9 +162,9 @@ export function LoginPage() {
         </button>
 
         <p className="text-sm text-center text-text-muted">
-          Don't have an account?{" "}
+          {status?.access_mode === "GLOBAL" ? "Invitation required. " : "Don't have an account? "}
           <Link to="/register" className="text-text-accent hover:underline font-medium">
-            Create one
+            {status?.access_mode === "GLOBAL" ? "Use an invitation" : "Create one"}
           </Link>
         </p>
       </form>

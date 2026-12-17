@@ -176,14 +176,14 @@ export function InstalledAddon({
         </div>
         {description && <p title={description} className="mt-3 line-clamp-2 text-[13px] leading-[1.45] text-text-muted">{description}</p>}
         {filename && (
-          <p title={filename} className="mt-2 truncate select-all font-mono text-[11px] text-text-muted">
+          <p title={filename} className="mt-2 wrap-anywhere select-all font-mono text-[11px] text-text-muted">
             {filename}
           </p>
         )}
       </div>
       <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
         <div onClick={(e) => e.stopPropagation()}>{status}</div>
-        <div className="ml-auto flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <div className="ml-auto flex items-center flex-wrap gap-3" onClick={(e) => e.stopPropagation()}>
           {actions}
         </div>
       </div>

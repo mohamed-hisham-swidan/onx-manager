@@ -70,7 +70,7 @@ database-backed authorization checks (`backend/app/core/authorization.py`).
 
 Login and refresh compute global permissions from the assigned role and capability denials. Request-time checks resolve live authorization rather than treating JWT role claims as sufficient.
 
-The [route contract](../../contracts/permissions.yaml) tracks 226 live routes (225 HTTP method/path pairs and one WebSocket). `missing` means no recognized declarative dependency, not public access. Self-service session and ticket routes require browser authority; other `missing` routes can apply in-handler role, account and server-scope checks.
+The [route contract](../../contracts/permissions.yaml) tracks 227 live routes (226 HTTP method/path pairs and one WebSocket). `missing` means no recognized declarative dependency, not public access. Self-service session and ticket routes require browser authority; other `missing` routes can apply in-handler role, account and server-scope checks.
 
 ### Server-scoped files & the sensitive-file guard
 

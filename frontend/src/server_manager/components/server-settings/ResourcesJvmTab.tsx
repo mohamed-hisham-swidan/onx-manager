@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { MemoryPresets } from "@/server_manager/components/MemoryPresets";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import type { HostResourceBudget } from "@/types";
@@ -75,37 +76,10 @@ export function ResourcesJvmTab({
 
       <SettingsCard title="Memory">
         <div className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {RAM_PRESETS.map((preset) => {
-              const selected =
-                form.minRam === preset.min && form.maxRam === preset.max;
-              const overCeiling = Boolean(
-                hostBudget && preset.max > hostBudget.allocatable_ram_mb,
-              );
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  disabled={disabled || overCeiling}
-                  title={
-                    overCeiling
-                      ? `Exceeds host allocatable RAM (${hostBudget?.allocatable_ram_mb} MB)`
-                      : undefined
-                  }
-                  onClick={() => onApplyRamPreset(preset.min, preset.max)}
-                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                    selected
-                      ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
-                      : "border-border-subtle bg-surface-muted text-text-secondary hover:text-text-primary hover:bg-surface-hover"
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+          <MemoryPresets presets={RAM_PRESETS} minimum={form.minRam} maximum={form.maxRam}
+            ceiling={hostBudget?.allocatable_ram_mb} disabled={disabled} onApply={onApplyRamPreset} />
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 @lg/form:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label
                 htmlFor="srv-setting-min-ram"
@@ -198,10 +172,11 @@ export function ResourcesJvmTab({
                     key={chip.label}
                     type="button"
                     disabled={disabled}
+                    aria-pressed={active}
                     onClick={() => onUpdateForm({ cpuCores: chip.value })}
-                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-45 ${
+                    className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 ${
                       active
-                        ? "border-accent-primary bg-accent-primary/12 text-accent-primary"
+                        ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
                         : "border-border-subtle bg-surface-muted text-text-secondary hover:text-text-primary"
                     }`}
                   >
@@ -243,10 +218,11 @@ export function ResourcesJvmTab({
                     key={preset.label}
                     type="button"
                     disabled={disabled}
+                    aria-pressed={active}
                     onClick={() => onUpdateForm({ startupTimeout: preset.value })}
-                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-45 ${
+                    className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 ${
                       active
-                        ? "border-accent-primary bg-accent-primary/12 text-accent-primary"
+                        ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
                         : "border-border-subtle bg-surface-muted text-text-secondary hover:text-text-primary"
                     }`}
                   >
@@ -283,7 +259,7 @@ export function ResourcesJvmTab({
               Advanced JVM &amp; CPU Pinning
             </span>
             {customizedAdvancedCount > 0 && (
-              <span className="rounded-full bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-secondary">
+              <span className="rounded-full bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-secondary">
                 {customizedAdvancedCount} customized
               </span>
             )}

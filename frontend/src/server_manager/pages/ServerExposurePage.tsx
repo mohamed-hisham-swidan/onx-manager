@@ -43,6 +43,7 @@ export function ServerExposurePage() {
   const [isMethodDirty, setIsMethodDirty] = useState(false);
   const [isConfirmDisableOpen, setIsConfirmDisableOpen] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
+  const [isRestartingAgent, setIsRestartingAgent] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
   const [cleanupError, setCleanupError] = useState("");
   const [isProbingReachability, setIsProbingReachability] = useState(false);
@@ -157,6 +158,19 @@ export function ServerExposurePage() {
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
+    }
+  };
+
+  const handleRestartAgent = async () => {
+    try {
+      setIsRestartingAgent(true);
+      await api.restartAgent();
+      await Promise.all([refetch(), refetchAgent?.()]);
+      toast("success", "Agent Restarted", "Playit host agent restarted to re-establish tunnels.");
+    } catch {
+      toast("error", "Restart Failed", "Could not restart the playit.gg host agent.");
+    } finally {
+      setIsRestartingAgent(false);
     }
   };
 
@@ -317,12 +331,12 @@ export function ServerExposurePage() {
     : reachabilityResult?.probe_reason === "dns_pending" ? "Waiting for DNS" : "Not tested";
   const actionClass = "inline-flex items-center gap-1.5 rounded-lg border border-border-default px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50";
   return (
-    <div className="@container mx-auto w-full max-w-6xl space-y-4">
+    <div className="@container mx-auto w-full space-y-4">
       <section aria-label="Connection summary" data-testid="connection-summary"
         className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold text-text-primary">Connection Status</h2>
-          <span className="text-xs text-text-secondary">{methodLabel}</span>
+            <span className="text-xs text-text-secondary">Configured route: {methodLabel}</span>
           {progress ? (
             <span role="status" data-testid="tunnel-status-pill" className="inline-flex items-center gap-2 text-xs text-text-secondary">
               <span className="size-3 shrink-0 rounded-full border-2 border-border-default border-t-accent-primary motion-safe:animate-spin" />
@@ -358,7 +372,7 @@ export function ServerExposurePage() {
           )}
           <button type="button" data-testid="test-reachability-btn" className={actionClass}
             disabled={!isEnabled || teardownPending || isProbingReachability || probeDisabledReason !== null}
-            title={probeDisabledReason ?? "Test from this host"}
+              title={teardownPending ? "Wait for route removal before testing" : probeDisabledReason ?? "Test from this host"}
             aria-label={probeDisabledReason ? `Test Reachability unavailable: ${probeDisabledReason}` : "Test Reachability"}
             onClick={() => void handleTestReachability()}>
             <Icon name="activity" size={14} /> {isProbingReachability ? "Testing…" : "Test"}
@@ -397,6 +411,7 @@ export function ServerExposurePage() {
             </button>
           )}
         </div>
+          {!isEnabled && !teardownPending && <p className="text-xs text-text-muted">{probeDisabledReason}</p>}
         {isEnabled && probeDisabledReason && (!isPendingStart || publicJavaAddress) && (
           <p role="status" className="text-xs text-text-muted">{isPendingStart ? pendingStartMessage : probeDisabledReason}</p>
         )}
@@ -421,7 +436,7 @@ export function ServerExposurePage() {
       {isNonMainBranch && (
         <div
           data-testid="branch-exposure-port-set-banner"
-          className="rounded-xl border border-border-default bg-surface-card p-4 text-xs shadow-2xs flex flex-wrap items-center justify-between gap-3"
+          className="rounded-lg border-s-2 border-border-focus bg-surface-muted px-4 py-2 text-sm flex flex-wrap items-center justify-between gap-3"
         >
           <div className="space-y-1">
             <p className="font-semibold text-text-primary">
@@ -500,10 +515,12 @@ export function ServerExposurePage() {
         }}
         onSaveExposure={handleSaveExposure}
         onGenerateClaim={handleGenerateClaim}
+        onRestartAgent={handleRestartAgent}
         onResetAgent={handleResetAgent}
         cleanupError={cleanupError}
         isUpdating={isSettingExposure || isSettingExposureState}
         isGeneratingClaim={isGeneratingClaim}
+        isRestartingAgent={isRestartingAgent}
         isResettingAgent={isResettingAgent}
         isReadOnly={isReadOnly}
         canManageHostAgent={canManageHostAgent}

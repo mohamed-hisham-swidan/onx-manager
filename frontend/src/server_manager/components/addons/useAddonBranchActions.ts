@@ -58,11 +58,14 @@ export function useAddonBranchActions({
   });
 
   const commitMutation = useMutation({
-    mutationFn: () =>
-      api.createServerCommit(serverId, {
+    mutationFn: async () => {
+      const scan = await api.scanLiveChanges(serverId, activeBranch!, { includeDiff: true })
+        .catch(() => null);
+      return api.createServerCommit(serverId, {
         branch_name: activeBranch!,
-        message: commitMessage,
-      }),
+        message: scan?.suggested_message?.trim() || commitMessage,
+      });
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.plugins.list(serverId, activeBranch),

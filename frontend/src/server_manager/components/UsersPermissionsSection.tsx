@@ -122,14 +122,15 @@ export function UsersPermissionsSection({
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
-        <div className="flex items-center gap-2 rounded-lg bg-surface-muted p-1">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setSubTab("users")}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+            aria-pressed={subTab === "users"}
+            className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
               subTab === "users"
-                ? "bg-surface-card text-text-primary shadow-2xs"
-                : "text-text-secondary hover:text-text-primary"
+                ? "border-border-focus text-text-primary"
+                : "border-transparent text-text-secondary hover:text-text-primary"
             }`}
           >
             Team Members ({users.length})
@@ -137,21 +138,17 @@ export function UsersPermissionsSection({
           <button
             type="button"
             onClick={() => setSubTab("invitations")}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+            aria-pressed={subTab === "invitations"}
+            className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
               subTab === "invitations"
-                ? "bg-surface-card text-text-primary shadow-2xs"
-                : "text-text-secondary hover:text-text-primary"
+                ? "border-border-focus text-text-primary"
+                : "border-transparent text-text-secondary hover:text-text-primary"
             }`}
           >
             Invitations
           </button>
         </div>
 
-        {subTab === "users" && (
-          <Button onClick={() => navigate("/settings/users/new")} icon="plus" size="md">
-            Add User
-          </Button>
-        )}
       </div>
 
       {subTab === "invitations" ? (
@@ -168,14 +165,17 @@ export function UsersPermissionsSection({
         />
       ) : (
         <div className="space-y-4">
-          <div>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 basis-80">
             <h3 className="text-lg font-semibold text-text-primary">Team Members</h3>
             <p className="text-sm text-text-secondary mt-0.5">
-              Assign canonical roles, per-server scope, and capability toggles. Changes take effect immediately across HTTP and live console sessions.
+              Choose which servers each member can access and what they can do.
             </p>
           </div>
+            <Button className="shrink-0 whitespace-nowrap" onClick={() => navigate("/settings/users/new")} icon="plus">Add User</Button>
+          </div>
 
-          <div className="overflow-x-auto rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
+          <div className="access-table rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs uppercase text-text-muted">
@@ -200,7 +200,7 @@ export function UsersPermissionsSection({
                   return (
                     <tr key={u.user_id} className="hover:bg-surface-hover/40 transition-colors">
                       <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium text-text-primary">
                             {u.display_name || u.username || u.user_id}
                           </span>
@@ -211,17 +211,16 @@ export function UsersPermissionsSection({
                           )}
                         </div>
                         <div className="text-xs text-text-muted">
-                          {u.username ? `@${u.username}` : ""}
-                          {u.username && u.email ? " · " : ""}
-                          {u.email || ""}
+                      {u.username ? `@${u.username}` : u.user_id}
+                      {u.email && u.username?.toLowerCase() !== u.email.toLowerCase() && ` · ${u.email}`}
                         </div>
                       </td>
-                      <td className="py-3 px-4">
+                      <td data-label="Role" className="py-3 px-4">
                         <span className="inline-flex items-center rounded-md border border-border-subtle bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-primary">
                           {ROLE_LABELS[resolvedRole]}
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-xs text-text-secondary">
+                      <td data-label="Servers" className="py-3 px-4 text-xs text-text-secondary">
                         {isGlobalRole || u.all_servers_access ? (
                           <span className="font-medium text-text-primary">All Servers</span>
                         ) : assignedIds.length > 0 ? (
@@ -239,7 +238,7 @@ export function UsersPermissionsSection({
                           <span className="text-text-muted">No servers</span>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-xs text-text-muted">
+                      <td data-label="Capabilities" className="py-3 px-4 text-xs text-text-muted">
                         {isGlobalRole ? (
                           "Full capabilities"
                         ) : denied.length > 0 ? (
@@ -250,7 +249,7 @@ export function UsersPermissionsSection({
                           <span>All server capabilities</span>
                         )}
                       </td>
-                      <td className="py-3 px-4">
+                      <td data-label="Status" className="py-3 px-4">
                         <span
                           className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium border ${
                             u.is_active
@@ -261,11 +260,11 @@ export function UsersPermissionsSection({
                           {u.is_active ? "Active" : "Disabled"}
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td data-actions className="py-3 px-4 text-right">
+                        <div className="inline-flex flex-wrap items-start justify-end gap-1.5">
                           <Button
                             variant="secondary"
-                            size="xs"
+                          size="sm" className="shrink-0 whitespace-nowrap"
                             disabled={!canEditTarget}
                             title={
                               canEditTarget
@@ -277,7 +276,16 @@ export function UsersPermissionsSection({
                             Edit Access
                           </Button>
                           {!isSelf && (
-                            <>
+                        <details className="relative shrink-0" 
+                  onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.currentTarget.open = false;
+                      event.currentTarget.querySelector("summary")?.focus();
+                    }
+                  }}>
+                  <summary className="cursor-pointer list-none rounded-lg px-2 py-1.5 text-sm font-medium text-text-secondary hover:bg-surface-hover" aria-label={`More actions for ${u.username || u.user_id}`}>More</summary>
+                          <div className="flex flex-col items-stretch gap-2 pt-2">
                               <Button
                                 variant="ghost"
                                 size="xs"
@@ -291,15 +299,17 @@ export function UsersPermissionsSection({
                               >
                                 {u.is_active ? "Disable" : "Enable"}
                               </Button>
+                            <hr className="border-border-subtle" />
                               <Button
                                 variant="danger"
                                 size="xs"
                                 disabled={!canEditTarget || deleteUserMutation.isPending}
                                 onClick={() => setDeleteTarget(u)}
                               >
-                                Delete
+                            Delete account
                               </Button>
-                            </>
+                          </div>
+                        </details>
                           )}
                         </div>
                       </td>
@@ -318,7 +328,7 @@ export function UsersPermissionsSection({
         title="Delete User Account?"
         description={
           deleteTarget
-            ? `Permanently delete user "${deleteTarget.display_name || deleteTarget.username}"? Active sessions will be disconnected immediately.`
+            ? `Permanently delete user "${deleteTarget.display_name || deleteTarget.username}" (${deleteTarget.username || deleteTarget.user_id})? Active sessions will be disconnected immediately.`
             : ""
         }
         confirmLabel="Delete User"

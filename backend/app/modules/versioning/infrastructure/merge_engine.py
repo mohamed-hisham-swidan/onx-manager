@@ -9,6 +9,7 @@ from typing import Any
 import tomli_w
 import yaml
 
+from app.modules.versioning.domain.diff import runtime_identity
 from app.modules.versioning.domain.lockfile import (
     LockfileV21,
     dump_lockfile,
@@ -710,6 +711,22 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
         except Exception:
             return None
 
+    def _parse(b):
+        if b is None:
+            return None
+        try:
+            return parse_lockfile(bytes(b))
+        except Exception:
+            return None
+
+    ours_lf = _parse(ours_bytes)
+    theirs_lf = _parse(theirs_bytes)
+    if ours_bytes is not None and theirs_bytes is not None:
+        if ours_lf is None or theirs_lf is None:
+            return _fail_closed("lockfile-parse-failed")
+        if runtime_identity(ours_lf) != runtime_identity(theirs_lf):
+            return _fail_closed("environment-choice-required")
+
     if ours_bytes == theirs_bytes:
         v = _validate(ours_bytes)
         if v is not None:
@@ -726,17 +743,7 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
         return _fail_closed("lockfile-parse-failed")
 
-    def _parse(b):
-        if b is None:
-            return None
-        try:
-            return parse_lockfile(bytes(b))
-        except Exception:
-            return None
-
     base_lf = _parse(base_bytes)
-    ours_lf = _parse(ours_bytes)
-    theirs_lf = _parse(theirs_bytes)
 
     conflicts = []
 
@@ -950,6 +957,8 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
 
 
 def merge_class_b_file(relpath, base_bytes, ours_bytes, theirs_bytes, *, set_mergeable_array_keys=SET_MERGEABLE_ARRAY_KEYS):  # noqa: E501
+    if relpath == "onx-jars.lock.json":
+        return merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes)
     if ours_bytes is None and theirs_bytes is None:
         return FileMergeOutcome(path=relpath, content=None, conflicts=(), warnings=(), used_strategy="deleted")  # noqa: E501
     if ours_bytes is None and (theirs_bytes == base_bytes if base_bytes is not None else False):
@@ -981,8 +990,6 @@ def merge_class_b_file(relpath, base_bytes, ours_bytes, theirs_bytes, *, set_mer
         return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(), used_strategy="fast-forward")  # noqa: E501
 
     lowered = relpath.lower()
-    if relpath == "onx-jars.lock.json":
-        return merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes)
 
     if lowered == "server-icon.png":
         conflicts = [MergeConflictItem(path=relpath, key_path="", reason="binary-conflict",

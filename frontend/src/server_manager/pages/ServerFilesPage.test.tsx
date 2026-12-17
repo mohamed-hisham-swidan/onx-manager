@@ -79,6 +79,10 @@ vi.mock("@/services/api", async (importOriginal) => {
       uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
       downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
       createServerCommit: createServerCommitMock,
+      scanLiveChanges: async () => ({
+        changes: [{ path: "server.properties", change: "modified" }],
+        suggested_message: "Change server properties",
+      }),
     }),
   };
 });
@@ -527,7 +531,7 @@ describe("ServerFilesPage", () => {
     renderPage();
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete" })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Delete / })[0]);
     const dialog = screen.getByRole("dialog");
     const confirmBtn = within(dialog).getByRole("button", { name: "Delete" });
     const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
@@ -636,6 +640,9 @@ describe("ServerFilesPage", () => {
     await user.click(screen.getByRole("button", { name: /save & commit/i }));
 
     const dialog = await screen.findByRole("dialog");
+    const message = await within(dialog).findByDisplayValue("Change server properties");
+    expect(within(dialog).getByText("server.properties")).toBeInTheDocument();
+    await user.clear(message);
     await user.type(within(dialog).getByLabelText("Commit message"), "Update properties");
     await user.click(within(dialog).getByRole("button", { name: /^commit$/i }));
 
@@ -914,6 +921,8 @@ describe("ServerFilesPage", () => {
       { branch: "main", setBranch: vi.fn(), selectedDataTemplateId: "", setSelectedDataTemplateId: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Select onx-jars.lock.json" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete paper.jar" })).toBeEnabled();
     expect(screen.queryByText("Managed Binary")).not.toBeInTheDocument();
     expect(screen.queryByText("Managed Lockfile")).not.toBeInTheDocument();
     expect(screen.queryByText("Class A")).not.toBeInTheDocument();
@@ -944,6 +953,11 @@ describe("ServerFilesPage", () => {
       "Managed by ONX (read-only in Files)",
     );
     expect(screen.getByText("Managed Lockfile")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete paper.jar" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete onx-jars.lock.json" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(screen.getByRole("checkbox", { name: "Select server.properties" })).toBeChecked();
+    expect(screen.queryByRole("checkbox", { name: "Select paper.jar" })).not.toBeInTheDocument();
     expect(screen.getByText("Managed Lockfile")).toHaveAttribute(
       "title",
       "Managed by ONX (read-only in Files)",

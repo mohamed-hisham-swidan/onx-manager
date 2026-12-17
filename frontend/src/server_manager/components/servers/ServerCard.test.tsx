@@ -82,7 +82,7 @@ describe("ServerCard", () => {
     expect(fallbackIcon).toHaveTextContent("");
   });
 
-  it("hides default MOTD filler and uses the secondary Start button", () => {
+  it("hides default MOTD filler and uses the primary Start button", () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -121,10 +121,10 @@ describe("ServerCard", () => {
 
     const startButton = screen.getByLabelText("Start Stopped World");
     expect(startButton).toHaveTextContent("Start");
-    expect(startButton.className).toContain("border-border-subtle");
-    expect(startButton.className).toContain("bg-surface-elevated");
-    expect(startButton.className).toContain("text-text-primary");
-    expect(startButton.className).toContain("hover:bg-surface-hover");
+    expect(startButton.className).toContain("border-transparent");
+    expect(startButton.className).toContain("bg-accent-primary");
+    expect(startButton.className).toContain("text-accent-contrast-text");
+    expect(startButton.className).toContain("hover:bg-accent-hover");
   });
 
   function renderCard(extraProps: { backupLabel?: string; canExpose?: boolean }) {
@@ -170,7 +170,7 @@ describe("ServerCard", () => {
     );
     const exposureLink = screen.getByRole("link", { name: "Exposure Purpur Survival" });
     expect(exposureLink).toHaveAttribute("href", "/servers/srv-1/network");
-    expect(exposureLink.className).toContain("text-text-muted");
+    expect(exposureLink.className).toContain("text-text-secondary");
     expect(exposureLink.className).toContain("hover:text-text-primary");
   });
 

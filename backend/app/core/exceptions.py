@@ -531,21 +531,43 @@ def _download_name(url: str) -> str:
     )
 
 
+def _is_modrinth_api_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() == "api.modrinth.com" and parsed.path.startswith("/v2/")
+
+
 class DownloadError(ProvisioningError):
     def __init__(self, url: str, status: int, detail: str = "") -> None:
-        if "not a valid" in detail.lower() and "domain" in detail.lower():
-            cause = "the host is not a valid Modrinth domain"
-        elif "timed out" in detail.lower():
-            cause = "the connection timed out or stalled"
-        elif status in (401, 403):
-            cause = "the download provider denied access"
-        elif status in (404, 410):
-            cause = "the file is no longer available from the download provider"
-        elif status == 429:
-            cause = "the download provider is limiting requests"
+        if _is_modrinth_api_url(url):
+            if "timed out" in detail.lower():
+                msg = "Modrinth API request timed out. Try again."
+            elif status == 429:
+                msg = "Modrinth API is rate-limiting requests. Wait a moment and try again."
+            elif status in (401, 403):
+                msg = "Modrinth API denied the request. Try again."
+            elif status in (404, 410):
+                msg = "Requested Modrinth metadata was not found. Try again."
+            elif status >= 500:
+                msg = f"Modrinth API is temporarily unavailable (HTTP {status}). Try again shortly."
+            else:
+                msg = "Could not reach the Modrinth API — check connectivity and try again."
         else:
-            cause = "the download provider could not deliver the file"
-        msg = f"Could not finish downloading {_download_name(url)} — {cause}. Try again."
+            if "not a valid" in detail.lower() and "domain" in detail.lower():
+                cause = "the host is not a valid Modrinth domain"
+            elif "timed out" in detail.lower():
+                cause = "the connection timed out or stalled"
+            elif status in (401, 403):
+                cause = "the download provider denied access"
+            elif status in (404, 410):
+                cause = "the file is no longer available from the download provider"
+            elif status == 429:
+                cause = "the download provider is limiting requests"
+            else:
+                cause = "the download provider could not deliver the file"
+            msg = f"Could not finish downloading {_download_name(url)} — {cause}. Try again."
         d: dict[str, Any] = {"url": url, "status": status}
         if detail:
             d["detail"] = detail

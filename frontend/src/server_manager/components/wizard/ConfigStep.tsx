@@ -1,4 +1,5 @@
 import { type WizardData, RAM_PRESETS } from "./types";
+import { MemoryPresets } from "@/server_manager/components/MemoryPresets";
 import { Icon } from "@/components/ui/Icon";
 import { ServerModeChooser } from "./ServerModeChooser";
 import type { HostResourceBudget } from "@/types";
@@ -185,34 +186,8 @@ export function ConfigStep({
             <div className="text-xs font-semibold text-text-muted mb-2 uppercase tracking-wider">
               Quick Memory Presets
             </div>
-            <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-9 gap-1.5">
-              {RAM_PRESETS.map((preset) => {
-                const isActive = data.minMemoryMb === preset.min && data.maxMemoryMb === preset.max;
-                const overCeiling = Boolean(hostBudget && preset.max > hostBudget.allocatable_ram_mb);
-                return (
-                  <button
-                    type="button"
-                    key={preset.label}
-                    disabled={overCeiling}
-                    title={
-                      overCeiling
-                        ? `Exceeds available system memory (${hostBudget?.allocatable_ram_mb} MB)`
-                        : undefined
-                    }
-                    onClick={() => onChange({ minMemoryMb: preset.min, maxMemoryMb: preset.max })}
-                    className={`py-1.5 px-2 text-xs font-semibold rounded-lg border transition-all text-center ${
-                      overCeiling
-                        ? "bg-surface-elevated border-border-subtle text-text-muted opacity-40 cursor-not-allowed"
-                        : isActive
-                          ? "bg-accent-primary text-accent-contrast-text border-accent-primary shadow-xs ring-2 ring-accent-primary/30 cursor-pointer"
-                          : "bg-surface-page border-border-default text-text-primary hover:border-accent-primary hover:bg-surface-hover cursor-pointer"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
+          <MemoryPresets presets={RAM_PRESETS} minimum={data.minMemoryMb} maximum={data.maxMemoryMb}
+            ceiling={hostBudget?.allocatable_ram_mb} onApply={(minMemoryMb, maxMemoryMb) => onChange({ minMemoryMb, maxMemoryMb })} />
           </div>
           {invalidRamRange && (
             <p role="alert" className="text-xs font-medium text-status-danger">
@@ -226,7 +201,7 @@ export function ConfigStep({
         <button
           type="button"
           onClick={onBack}
-          className="text-sm text-accent-primary hover:underline cursor-pointer"
+          className="text-sm text-text-accent hover:underline cursor-pointer"
         >
           Back
         </button>

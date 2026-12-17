@@ -55,6 +55,7 @@ from app.modules.versioning.infrastructure.git_repository import (
     scrub_gitattributes,
     validate_server_root,
 )
+from app.modules.versioning.infrastructure.git_runner import GitRunner
 from app.modules.versioning.infrastructure.jsonc import loads_jsonc
 from app.modules.versioning.infrastructure.secret_scanner import assert_no_secrets
 
@@ -114,6 +115,32 @@ def _parse_status(output: str) -> list[_StatusEntry]:
             )
         entries.append(_StatusEntry(code=record[:2], path=record[3:]))
     return entries
+
+
+def worktree_status(runner: GitRunner, worktree: Path) -> list[_StatusEntry]:
+    result = runner.run(
+        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+        cwd=worktree,
+    )
+    return _parse_status(result.stdout)
+
+
+def commit_candidates(runner: GitRunner, worktree: Path) -> dict[str, str]:
+    """Project status onto the paths Save can stage or route through CAS."""
+    changes: dict[str, str] = {}
+    for entry in worktree_status(runner, worktree):
+        path = entry.path
+        if classify_path(path) not in {"B", "A-JAR", "A-CAS", "A-LOCKFILE"}:
+            continue
+        if entry.code == "AD":
+            continue
+        if entry.deleted:
+            changes[path] = "deleted"
+        elif entry.code in ("??", "A ", "AM") and path not in changes:
+            changes[path] = "added"
+        else:
+            changes[path] = "modified"
+    return changes
 
 
 def _status_size(path: Path, relpath: str) -> int:
@@ -428,15 +455,7 @@ class GitSaveCommitService:
         # The panel owns staging. Drop any user-staged paths so an ignored
         # Class-C/Class-E blob can never ride along into the commit.
         runner.run("reset", "-q", cwd=worktree)
-        status = runner.run(
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            cwd=worktree,
-        )
-        entries = _parse_status(status.stdout)
+        entries = worktree_status(runner, worktree)
 
         if any(
             entry.path == LOCKFILE_RELPATH and entry.deleted for entry in entries

@@ -160,6 +160,9 @@ class MergeCommitsCommand(Command):
     caller_permissions: list[str] | None = None
     on_dirty: str = "reject"
     source_branch_name: str | None = None
+    environment_choice: str | None = None
+    expected_target_sha: str | None = None
+    expected_source_sha: str | None = None
 
 
 class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
@@ -500,6 +503,20 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             return pinned
 
         pinned_parent_ids = await asyncio.to_thread(_pin_parent_shas)
+        for expected, pinned, branch_name in (
+            (command.expected_target_sha, pinned_parent_ids[0], command.target_branch_name),
+            (command.expected_source_sha, pinned_parent_ids[1], command.source_branch_name),
+        ):
+            if expected is None:
+                continue
+            if expected != pinned or (
+                branch_name and await asyncio.to_thread(
+                    git_merge.resolve_commit_ref, command.server_id, f"refs/heads/{branch_name}"
+                ) != expected
+            ):
+                error = ConflictError("A branch changed. Review the latest setup before merging.")
+                error.code = "BRANCH_MOVED"
+                raise error
 
         merge_result = None
         if len(pinned_parent_ids) >= 2:
@@ -522,6 +539,8 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                     target_branch_name=command.target_branch_name,
                     parent_commit_ids=pinned_parent_ids,
                     message=command.message,
+                    environment_choice=command.environment_choice,
+                    source_branch_name=command.source_branch_name or command.parent_commit_ids[1],
                     dynamic_class_c=dynamic_class_c,
                 )
             )

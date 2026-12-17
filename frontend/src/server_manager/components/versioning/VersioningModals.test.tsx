@@ -3,7 +3,6 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import {
-  ClassCVaultModal,
   CreateBranchModal,
   CreateCommitModal,
   DeployLiveModal,
@@ -16,9 +15,6 @@ const mockMergeServerCommits = vi.fn();
 const mockDiffCommits = vi.fn();
 const mockGetLiveChanges = vi.fn();
 const mockDeleteServerBranch = vi.fn();
-const mockListClassCSnapshots = vi.fn();
-const mockListDynamicClassC = vi.fn();
-const mockListSecrets = vi.fn();
 const mockPreviewVersioningRefresh = vi.fn((serverId: string, target?: string) =>
   Promise.resolve({
     server_id: serverId,
@@ -34,12 +30,9 @@ vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => ({
     mergeServerCommits: mockMergeServerCommits,
     diffCommits: mockDiffCommits,
-    getLiveChanges: mockGetLiveChanges,
+    scanLiveChanges: mockGetLiveChanges,
     deleteServerBranch: mockDeleteServerBranch,
     previewVersioningRefresh: mockPreviewVersioningRefresh,
-    listClassCSnapshots: mockListClassCSnapshots,
-    listDynamicClassC: mockListDynamicClassC,
-    listSecrets: mockListSecrets,
   }),
 }));
 
@@ -76,9 +69,6 @@ describe("VersioningModals accessibility and migration contracts", () => {
     });
     mockDeleteServerBranch.mockResolvedValue({ deleted: true });
     mockGetLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
-    mockListClassCSnapshots.mockResolvedValue([]);
-    mockListDynamicClassC.mockResolvedValue([]);
-    mockListSecrets.mockResolvedValue([]);
   });
 
   describe("CreateBranchModal", () => {
@@ -134,13 +124,59 @@ describe("VersioningModals accessibility and migration contracts", () => {
   });
 
   describe("CreateCommitModal", () => {
+    function editor(client: QueryClient, branch: string, onSubmit = vi.fn(), open = true) {
+      return <QueryClientProvider client={client}>
+        <CreateCommitModal serverId="srv-1" selectedBranch={branch} isOpen={open}
+          currentBranchObj={null} isDirectCommitBlocked={false} allowForceBypass={false}
+          forceBypass={false} forceReason="" onForceBypassChange={vi.fn()} onForceReasonChange={vi.fn()}
+          onClose={vi.fn()} onSubmit={onSubmit} />
+      </QueryClientProvider>;
+    }
+
+    it("keeps edits across refetches, resets to the latest suggestion and scopes drafts to the open branch", async () => {
+      const client = new QueryClient();
+      const user = userEvent.setup();
+      const submit = vi.fn();
+      const changes = [{ path: "plugins.lock", change: "modified" }];
+      mockGetLiveChanges.mockResolvedValue({ changes, suggested_message: "Add WorldEdit" });
+      const { rerender } = render(editor(client, "test", submit));
+      const input = await screen.findByDisplayValue("Add WorldEdit");
+      expect(screen.getByText("plugins.lock")).toBeInTheDocument();
+      await user.clear(input);
+      await user.type(input, "My edit");
+      mockGetLiveChanges.mockResolvedValue({ changes, suggested_message: "Update plugins" });
+      await client.refetchQueries();
+      expect(input).toHaveValue("My edit");
+      await user.click(screen.getByRole("button", { name: "Reset" }));
+      expect(input).toHaveValue("Update plugins");
+      await user.click(screen.getByRole("button", { name: "Commit changes" }));
+      expect(submit).toHaveBeenCalledWith("Update plugins");
+      await user.type(input, " draft");
+      rerender(editor(client, "other"));
+      await user.type(await screen.findByDisplayValue("Update plugins"), " canceled");
+      rerender(editor(client, "other", submit, false));
+      rerender(editor(client, "other"));
+      expect(await screen.findByDisplayValue("Update plugins")).toBeInTheDocument();
+    });
+
+    it("keeps text entered before the scan resolves and blocks a clean commit", async () => {
+      let resolveScan!: (scan: unknown) => void;
+      mockGetLiveChanges.mockReturnValueOnce(new Promise(resolve => { resolveScan = resolve; }));
+      render(editor(new QueryClient(), "main"));
+      const input = screen.getByPlaceholderText("Describe your changes...");
+      fireEvent.change(input, { target: { value: "My draft" } });
+      resolveScan({ changes: [], suggested_message: "Automatic" });
+      expect(await screen.findByText("No uncommitted changes on this branch.")).toBeInTheDocument();
+      expect(input).toHaveValue("My draft");
+      expect(screen.getByRole("button", { name: "Commit changes" })).toBeDisabled();
+    });
     it("renders role='dialog' with accessible name, locks scroll, and responds to Escape", () => {
       const onClose = vi.fn();
       const { unmount } = render(
+        <QueryClientProvider client={new QueryClient()}>
         <CreateCommitModal
           isOpen={true}
-          message=""
-          onMessageChange={vi.fn()}
+          serverId="srv-1"
           forceBypass={false}
           onForceBypassChange={vi.fn()}
           forceReason=""
@@ -152,9 +188,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
           onSubmit={vi.fn()}
           onClose={onClose}
         />
+        </QueryClientProvider>
       );
 
-      const dialog = screen.getByRole("dialog", { name: "Commit unsaved changes" });
+      const dialog = screen.getByRole("dialog", { name: "Commit changes" });
       expect(dialog).toBeInTheDocument();
       expect(
         within(dialog).getByRole("button", { name: "Commit changes" }),
@@ -174,10 +211,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
     it("ignores Escape and disables cancel button while pending", () => {
       const onClose = vi.fn();
       render(
+        <QueryClientProvider client={new QueryClient()}>
         <CreateCommitModal
           isOpen={true}
-          message="test message"
-          onMessageChange={vi.fn()}
+          serverId="srv-1"
           forceBypass={false}
           onForceBypassChange={vi.fn()}
           forceReason=""
@@ -190,6 +227,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
           onClose={onClose}
           isPending={true}
         />
+        </QueryClientProvider>
       );
 
       const cancelBtn = screen.getByRole("button", { name: "Cancel" });
@@ -585,6 +623,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(
         await screen.findByText(/Changes merged to main\. Restart to sync them now\./),
       ).toBeInTheDocument();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+      expect(screen.getByText(/add_plugin was kept/)).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Restart" }));
       expect(onRestartMain).toHaveBeenCalledTimes(1);
@@ -800,6 +840,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       const deployBtn = await screen.findByRole("button", { name: "Sync" });
       await waitFor(() => expect(deployBtn).toBeDisabled());
       expect(screen.getByText("0 of 1 resolved")).toBeInTheDocument();
+      expect(screen.getByText(/does not change your selected Minecraft version/)).toBeInTheDocument();
 
       const details = dialog.querySelector("details");
       expect(details).not.toBeNull();
@@ -809,7 +850,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(within(details as HTMLElement).getByText(/bukkit\.yml/)).toBeInTheDocument();
       expect(within(dialog).getByText(/plugins\/new\.jar/)).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Use All Branch" }));
+      await user.click(screen.getByRole("button", { name: "Use all saved settings from main" }));
       expect(screen.getByText("1 of 1 resolved")).toBeInTheDocument();
       await waitFor(() => expect(deployBtn).not.toBeDisabled());
       await user.click(deployBtn);
@@ -961,6 +1002,51 @@ describe("VersioningModals accessibility and migration contracts", () => {
         is_protected: false,
       },
     ];
+
+    it.each(["source", "target"] as const)("applies the pinned %s setup and keeps the branch while syncing", async (side) => {
+      const user = userEvent.setup();
+      const target = { branch: "main", sha: "a".repeat(40), loader: "purpur", loader_version: "2329", minecraft_version: "1.21.1", plugins_count: 4 };
+      const source = { branch: "test", sha: "b".repeat(40), loader: "purpur", loader_version: "2568", minecraft_version: "1.21.11", plugins_count: 9, added_plugins_sample: ["TAB"] };
+      mockDiffCommits.mockResolvedValueOnce({ has_changes: true, requires_environment_choice: true,
+        target_summary: target, source_summary: source, online_mode_disabled_warning: true });
+      mockMergeServerCommits.mockResolvedValueOnce({ live_sync: "syncing", operation_id: "apply" });
+      render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
+      expect(await screen.findByText("Which server setup should main use?")).toBeInTheDocument();
+      const use = screen.getByRole("radio", { name: "Use test" });
+      const keep = screen.getByRole("radio", { name: "Keep main" });
+      expect(use).not.toBeChecked();
+      expect(keep).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
+      expect(screen.getByText("Includes TAB")).toBeInTheDocument();
+      expect(screen.getByText("9 plugins/mods")).toBeInTheDocument();
+      expect(screen.getByText("4 plugins/mods")).toBeInTheDocument();
+      expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
+      await user.click(use);
+      expect(screen.getByText(/test turns off Minecraft account verification/)).toBeInTheDocument();
+      if (side === "target") {
+        await user.click(keep);
+        expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
+      }
+      await user.click(screen.getByRole("button", { name: side === "source" ? "Apply test to main" : "Keep main setup" }));
+      expect(mockMergeServerCommits).toHaveBeenCalledWith("srv-1", expect.objectContaining({
+        environment_choice: side, expected_source_sha: source.sha, expected_target_sha: target.sha,
+      }));
+      expect(await screen.findByText(/Applying changes to your server/)).toBeInTheDocument();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+    });
+
+    it("offers the server's setup choice when the preview was outdated", async () => {
+      const user = userEvent.setup();
+      const summary = { loader: "purpur", minecraft_version: "1.21.1", loader_version: "2329", plugins_count: 4 };
+      mockMergeServerCommits.mockRejectedValueOnce({ code: "ENVIRONMENT_CHOICE_REQUIRED", detail: {
+        target: { ...summary, branch: "main", sha: "a" }, source: { ...summary, branch: "test", sha: "b", loader_version: "2330" },
+      } });
+      render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(await screen.findByRole("radio", { name: "Keep main" })).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+    });
 
     it("checks delete-after-merge by default for main and deletes after a clean merge", async () => {
       const user = userEvent.setup();
@@ -1246,48 +1332,4 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(onClose).toHaveBeenCalled();
     });
   });
-
-  describe("vault load errors", () => {
-    it("shows an error banner with Retry instead of an empty vault when loading fails", async () => {
-      const user = userEvent.setup();
-      mockListClassCSnapshots.mockRejectedValueOnce(
-        new Error("Forbidden: vault access denied"),
-      );
-
-      render(
-        <ClassCVaultModal isOpen serverId="srv-1" onClose={vi.fn()} />,
-      );
-
-      const banner = await screen.findByTestId("vault-load-error");
-      expect(banner).toHaveTextContent("Forbidden: vault access denied");
-
-      // Retry succeeds and clears the banner, showing loaded data.
-      mockListClassCSnapshots.mockResolvedValueOnce([
-        {
-          snapshot_id: "snap-retry-ok",
-          created_at: "2026-12-01T00:00:00Z",
-          entry_count: 3,
-          archive_size_bytes: 2048,
-          manifest_sha256: null,
-          pinned: false,
-        },
-      ]);
-      await user.click(screen.getByRole("button", { name: "Retry" }));
-
-      expect(await screen.findByText("snap-retry-ok")).toBeInTheDocument();
-      expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
-    });
-
-    it("does not show the load error banner when the vault loads empty", async () => {
-      render(
-        <ClassCVaultModal isOpen serverId="srv-1" onClose={vi.fn()} />,
-      );
-
-      expect(
-        await screen.findByRole("dialog", { name: "Live Data & Secret Vault" }),
-      ).toBeInTheDocument();
-      expect(screen.queryByTestId("vault-load-error")).not.toBeInTheDocument();
-    });
-  });
-
 });

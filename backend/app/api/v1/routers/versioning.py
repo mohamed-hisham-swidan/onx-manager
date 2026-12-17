@@ -18,6 +18,7 @@ from app.api.deps import (
     get_command_bus,
     get_event_bus,
     get_query_bus,
+    require_server_permission,
     require_versioning_permission,
 )
 from app.api.errors import check_command_result
@@ -1072,7 +1073,7 @@ async def _dispatch_live_sync_after_main_merge(
             event_bus,
         )
         return {
-            "live_sync": "applied",
+            "live_sync": "syncing",
             "server_running": False,
             "operation_id": resp.operation_id,
         }
@@ -1143,6 +1144,9 @@ async def merge_commits_endpoint(
         caller_permissions=_effective_commit_permissions(_current_user),
         on_dirty=body.on_dirty,
         source_branch_name=body.source_branch_name,
+        environment_choice=body.environment_choice,
+        expected_target_sha=body.expected_target_sha,
+        expected_source_sha=body.expected_source_sha,
     )
     try:
         res = await command_bus.send(cmd)
@@ -1227,12 +1231,12 @@ async def get_versioning_settings(
         retention = (
             lease.previous_tree_retention
             if lease is not None
-            else stored.get("previous_tree_retention", "until_health_gate")
+            else stored.get("previous_tree_retention", "24h")
         )
         try:
             retention = _parse_retention(retention)[0]
         except Exception:
-            retention = "until_health_gate"
+            retention = "24h"
 
         return VersioningSettingsResponse(
             server_id=server_id,
@@ -1258,7 +1262,7 @@ async def update_versioning_settings(
 
         lease = await session.get(ServerRepoLeaseModel, server_id)
         retention_value = (
-            lease.previous_tree_retention if lease is not None else "until_health_gate"
+            lease.previous_tree_retention if lease is not None else "24h"
         )
         if body.previous_tree_retention is not None:
             try:
@@ -1436,13 +1440,22 @@ async def remove_materialization(
 @router.post("/import-review/scan", response_model=ScanLiveChangesResponse)
 async def scan_live_changes(
     server_id: str,
+    request: Request,
     body: ScanLiveChangesRequest,
     query_bus: Annotated[QueryBus, Depends(get_query_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
 ) -> ScanLiveChangesResponse:
+    if body.path is not None:
+        # Always require file content access, even if the URL supplies scope=logs.
+        async with database.session_factory() as session:
+            await require_server_permission("files.read", "server:files:read")(
+                request, session, _current_user
+            )
     query = ScanLiveChangesQuery(
         server_id=server_id,
         source=body.source,
+        include_diff=body.include_diff,
+        path=body.path,
     )
     data = await query_bus.ask(query)
     return ScanLiveChangesResponse(**data)
@@ -1608,7 +1621,22 @@ async def get_refresh_state(
             and Path(_prev_dir(latest)).exists()
         )
     )
-    retention = lease.previous_tree_retention if lease is not None else "until_health_gate"
+    retention = lease.previous_tree_retention if lease is not None else "24h"
+    retained = False
+    if (
+        active is None and latest and latest.phase == "COMPLETED"
+        and getattr(latest, "previous_tree_retained", False) and _prev_dir(latest)
+    ):
+        from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
+
+        guard = RefreshStartupReconciler(
+            _rhl(), repository=journal_repo, live_root=server_root_path
+        )
+        with contextlib.suppress(ValidationError, OSError):
+            path = guard.validate_swap_path(
+                server_id, _prev_dir(latest), field="previous_path", live_root=latest.live_path
+            )
+            retained = path.is_dir()
     live_commit_sha: str | None = None
     with contextlib.suppress(Exception):
         deployed = await journal_repo.get_latest_deployed_for_server(server_id)
@@ -1630,6 +1658,11 @@ async def get_refresh_state(
         latest_journal=latest_s,
         can_confirm_upgrade=can_confirm,
         can_rollback=can_rollback,
+        has_retained_previous_tree=retained,
+        previous_tree_expires_at=(
+            latest.previous_tree_expires_at
+            if retained and latest.retention_policy.endswith("h") else None
+        ),
         previous_tree_retention=retention,
         live_commit_sha=live_commit_sha,
         main_sync_state=main_sync_state,  # type: ignore[arg-type]
@@ -1816,7 +1849,7 @@ async def post_refresh(
         async with database.session_factory() as session:
             lease = await session.get(ServerRepoLeaseModel, server_id)
             retention_policy = (
-                lease.previous_tree_retention if lease is not None else "until_health_gate"
+                lease.previous_tree_retention if lease is not None else "24h"
             )
 
     def _measure_export() -> int:
@@ -2284,6 +2317,21 @@ async def post_release_pins(
 # --- class-c snapshots / dynamic / secrets ---
 
 
+def _snapshot_response(svc: Any, row: Any, linked: bool) -> ClassCSnapshotResponse:
+    names, manual = svc.preview(row)
+    return ClassCSnapshotResponse(
+        snapshot_id=row.snapshot_id,
+        server_id=row.server_id,
+        created_at=row.created_at.isoformat() if row.created_at else None,
+        manifest_sha256=row.manifest_sha256,
+        pinned=row.pinned,
+        entry_count=row.file_count,
+        archive_size_bytes=row.total_bytes,
+        files_preview=names,
+        trigger="pre_deploy" if linked else "manual" if manual else "unknown",
+    )
+
+
 @router.get("/class-c/snapshots", response_model=list[ClassCSnapshotResponse])
 async def list_class_c_snapshots(
     server_id: str,
@@ -2291,24 +2339,26 @@ async def list_class_c_snapshots(
 ) -> list[ClassCSnapshotResponse]:
     from app.core.host_state import resolve_host_state_layout
     from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
+    from app.modules.versioning.infrastructure.models import RefreshJournalModel
 
     layout = resolve_host_state_layout()
     svc = ClassCSnapshotService(layout)
-    rows = svc.repository.list_active(server_id)
-    return [
-        ClassCSnapshotResponse(
-            snapshot_id=r.snapshot_id,
-            server_id=r.server_id,
-            created_at=r.created_at.isoformat()
-            if hasattr(r.created_at, "isoformat")
-            else str(r.created_at),
-            manifest_sha256=r.manifest_sha256,
-            pinned=r.pinned,
-            entry_count=r.file_count,
-            archive_size_bytes=r.total_bytes,
-        )
-        for r in rows
-    ]
+
+    async with database.session_factory() as session:
+        linked = set(await session.scalars(
+            select(RefreshJournalModel.class_c_snapshot_id).where(
+                RefreshJournalModel.server_id == server_id,
+                RefreshJournalModel.class_c_snapshot_id.is_not(None),
+            ).distinct()
+        ))
+
+    def _list() -> list[ClassCSnapshotResponse]:
+        return [
+            _snapshot_response(svc, row, row.snapshot_id in linked)
+            for row in svc.repository.list_active(server_id)
+        ]
+
+    return await asyncio.to_thread(_list)
 
 
 @router.post("/class-c/snapshots", response_model=ClassCSnapshotResponse, status_code=201)
@@ -2346,17 +2396,12 @@ async def create_class_c_snapshot(
         dynamic_paths = dyn.list_paths(server_id)
         svc = ClassCSnapshotService(layout)
         result = svc.create_snapshot(
-            server_id, live_dir, dynamic_class_c=dynamic_paths, pinned=body.pinned
+            server_id, live_dir, dynamic_class_c=dynamic_paths, pinned=body.pinned, manual=True
         )
-        return ClassCSnapshotResponse(
-            snapshot_id=result.snapshot_id,
-            server_id=server_id,
-            created_at=None,
-            manifest_sha256=result.manifest_sha256,
-            pinned=body.pinned,
-            entry_count=result.file_count,
-            archive_size_bytes=result.total_bytes,
-        )
+        row = svc.repository.get_snapshot(server_id, result.snapshot_id)
+        if row is None:
+            raise HTTPException(status_code=500, detail="Snapshot metadata unavailable")
+        return _snapshot_response(svc, row, False)
 
 
 @router.post(

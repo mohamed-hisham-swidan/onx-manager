@@ -515,7 +515,7 @@ export function ServerDetailPage() {
                       disabled={destroyDisabled}
                       title={isRunning || isStarting ? "Stop the branch container before destroying it" : activeLockLabel ?? "Remove the container and its world data"}
                       onClick={() => setShowDestroyConfirm(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors enabled:hover:border-status-danger-border enabled:hover:bg-status-danger-bg enabled:hover:text-status-danger disabled:cursor-not-allowed disabled:text-text-secondary"
+                      className="ms-3 inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors enabled:hover:border-status-danger-border enabled:hover:bg-status-danger-bg enabled:hover:text-status-danger disabled:cursor-not-allowed disabled:text-text-secondary"
                     >
                       <Icon name="trash" size={12} />
                       Destroy Container
@@ -534,7 +534,7 @@ export function ServerDetailPage() {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
               <span className="inline-flex items-center gap-1.5" title="Players">
                 <Icon name="users" size={13} className="text-text-muted shrink-0" />
-                <span>{isRunning ? currentMetric?.players ?? 0 : "—"} / {server.max_players}</span>
+                <span>{isRunning ? currentMetric?.players ?? "—" : "—"} / {server.max_players}</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <Icon name="activity" size={13} className="text-text-muted shrink-0" />
@@ -684,12 +684,14 @@ export function ServerDetailPage() {
       </div>
 
       {changeVersionOpen && (
-        <SafeUpgradeWizardModal serverId={effectiveServerId} isOpen onClose={() => setChangeVersionOpen(false)}
+        <SafeUpgradeWizardModal key={activeBranch} serverName={server.name} serverId={effectiveServerId} isOpen onClose={() => setChangeVersionOpen(false)}
           serverMode={server.mode} serverType={server.server_type} currentMc={server.minecraft_version} />
       )}
       {supportsModpacks && (
         <ModpackInstallWizardModal
+          key={activeBranch}
           serverId={serverId}
+          serverName={server.name}
           branch={activeBranch}
           serverStatus={server?.status}
           serverMode={server?.mode}

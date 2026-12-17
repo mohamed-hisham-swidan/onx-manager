@@ -2546,6 +2546,8 @@ def _commit_advanced_modpack_install(
             "main",
             [main_branch.sha, install_branch],
             f"Install modpack {version_label[:120]}",
+            environment_choice="source",
+            source_branch_name=install_branch,
         )
         ensure_server_commit_sync(
             server_id=server_id,

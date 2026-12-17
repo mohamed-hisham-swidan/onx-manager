@@ -22,6 +22,10 @@ export interface PlayitClaimCardProps {
   cleanupError?: string;
   /** True while the claim creation API request is in-flight */
   isGenerating?: boolean;
+  /** Optional handler to restart the host playit agent process */
+  onRestartAgent?: () => void | Promise<void>;
+  /** True while agent restart is in-flight */
+  isRestarting?: boolean;
   /** Optional handler to reset the host agent credentials */
   onResetAgent?: () => void | Promise<void>;
   /** True while agent reset is in-flight */
@@ -43,6 +47,8 @@ export function PlayitClaimCard({
   onGenerateClaim,
   cleanupError,
   isGenerating = false,
+  onRestartAgent,
+  isRestarting = false,
   onResetAgent,
   isResetting = false,
   title = "playit.gg Account Authorization",
@@ -127,10 +133,22 @@ export function PlayitClaimCard({
             <span>playit.gg Host Agent Claimed</span>
           </div>
           <div className="flex items-center gap-2">
+            {onRestartAgent && (
+              <button
+                type="button"
+                onClick={() => onRestartAgent()}
+                disabled={isRestarting || isGenerating || isResetting}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-default bg-surface-card hover:bg-surface-hover text-text-primary text-xs font-medium transition-colors shadow-xs disabled:opacity-50"
+                title="Restart the playit.gg host agent to re-establish tunnel connections without resetting credentials"
+              >
+                <Icon name="restart" size={13} className={isRestarting ? "animate-spin" : ""} />
+                <span>{isRestarting ? "Restarting Agent..." : "Restart Agent"}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onGenerateClaim("restart")}
-              disabled={isGenerating || isResetting}
+              disabled={isGenerating || isResetting || isRestarting}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-default bg-surface-card hover:bg-surface-hover text-text-secondary text-xs font-medium transition-colors shadow-xs disabled:opacity-50"
               title="Restart claiming to connect a different account or re-authorize"
             >
@@ -144,7 +162,7 @@ export function PlayitClaimCard({
                   setResetConfirmationInput("");
                   setIsResetConfirmOpen(true);
                 }}
-                disabled={isResetting || isGenerating}
+                disabled={isResetting || isGenerating || isRestarting}
                 className="text-xs text-status-danger hover:opacity-90 font-medium disabled:opacity-50 px-2 py-1"
               >
                 {isResetting ? "Resetting..." : "Reset Agent"}

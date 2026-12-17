@@ -35,7 +35,7 @@ export function RulesSecurityTab({
           label="Online Mode"
           description="Verify players with Mojang authentication."
           badge={!form.onlineMode ? "Critical" : undefined}
-          hint={!form.onlineMode ? "Cracked / offline launchers allowed" : null}
+          hint={!form.onlineMode ? "Player identity verification is off. Players can impersonate other usernames." : null}
           icon="shield"
           checked={form.onlineMode}
           disabled={disabled}

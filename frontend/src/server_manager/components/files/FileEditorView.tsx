@@ -9,7 +9,7 @@ import { ErrorState } from "@/components/ui/States";
 import { CodeEditor } from "@/components/CodeEditor";
 import { formatBytes } from "@/server_manager/utils/format";
 import type { FileItem } from "@/server_manager/types";
-import { extractApiErrorMessage, isImageFile } from "./filesUtils";
+import { extractApiErrorMessage, isImageFile, isPanelManagedPath } from "./filesUtils";
 
 export interface FileEditorViewProps {
   serverId: string;
@@ -139,18 +139,10 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       {/* Editor Header */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 border-b border-border-subtle bg-surface-card">
         <div className="flex items-center gap-3 min-w-0">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            icon="chevron-left"
-            onClick={requestClose}
-            aria-label="Back"
-          />
           <div className="min-w-0">
             <nav
               aria-label="Editor breadcrumb"
-              className="text-xs text-text-muted font-mono flex items-center gap-1.5 flex-wrap"
+              className="text-xs text-text-muted font-mono flex items-center gap-1.5 flex-wrap wrap-anywhere"
             >
               <button
                 type="button"
@@ -162,7 +154,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
               {editorPathParts.map((part, index) => {
                 const pathUpTo = editorPathParts.slice(0, index + 1).join("/");
                 return (
-                  <span key={pathUpTo} className="flex items-center gap-1.5">
+                  <span key={pathUpTo} className="flex min-w-0 items-center gap-1.5">
                     <span className="text-border-strong">/</span>
                     <button
                       type="button"
@@ -175,17 +167,15 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
                 );
               })}
               <span className="text-border-strong">/</span>
-              <span className="text-text-primary font-medium">{editingFile.name}</span>
-            </nav>
-
-            <div className="mt-0.5 flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-semibold text-text-primary truncate">
+              <h2 className="min-w-0 text-sm font-semibold text-text-primary wrap-anywhere">
                 {isImage
                   ? `Preview: ${editingFile.name}`
                   : isReadOnly
                     ? `Viewing: ${editingFile.name}`
                     : `Editing: ${editingFile.name}`}
               </h2>
+            </nav>
+            <div className="flex flex-wrap items-center gap-2">
               {isDirty && !isReadOnly && !isImage && (
                 <span
                   data-testid="editor-unsaved-badge"
@@ -201,7 +191,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
                   className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted"
                 >
                   <Icon name="lock" size={11} />
-                  Read-only
+                  Read-only{isPanelManagedPath(editingFile.path) ? " · Managed by ONX" : isLiveState ? " · Live data" : activeBranch ? " · Branch policy" : ""}
                 </span>
               )}
             </div>
@@ -209,14 +199,11 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={requestClose}
-          >
-            {isReadOnly || isImage ? "Close" : "Cancel"}
-          </Button>
+          {!compact && (
+            <Button type="button" variant="secondary" size="sm" onClick={requestClose}>
+              {isReadOnly || isImage ? "Back to files" : "Cancel"}
+            </Button>
+          )}
 
           {isImage && (
             <Button
@@ -268,6 +255,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
               className="inline-flex items-center justify-center rounded-lg border border-border-subtle bg-surface-page p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
             >
               <Icon name="x" size={14} />
+              <span className="ml-1 text-xs @[920px]:hidden">Back to files</span>
             </button>
           )}
         </div>

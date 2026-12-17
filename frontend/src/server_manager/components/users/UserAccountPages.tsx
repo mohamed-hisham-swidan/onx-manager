@@ -261,8 +261,8 @@ export function EditUserPage({ userId }: { userId: string }) {
     <div className="space-y-5">
       <BackLink to={USERS_TAB_PATH} />
       <PageHeading
-        title={`Edit Access: ${target.display_name || target.username || target.user_id}`}
-        description="Update global role, server assignments, and capability overrides."
+        title={`Edit Access: ${target.display_name || target.username || target.user_id} · ${target.username || target.user_id}`}
+        description="Saved access changes take effect immediately, including in live console sessions."
       />
       <AccountAccessForm
         key={target.user_id}
@@ -454,7 +454,7 @@ export function InviteUserPage() {
       <BackLink to={INVITATIONS_TAB_PATH} />
       <PageHeading
         title="Create User Invitation"
-        description="Configure an invitation link with a canonical role, server assignments, and optional capability limits."
+        description="Choose who can register, which servers they can access and what they can do."
       />
       <AccountAccessForm
         key={formKey}

@@ -74,13 +74,13 @@ export interface RetentionOption {
 export const RETENTION_POLICY_OPTIONS: readonly RetentionOption[] = [
   {
     value: "until_confirm",
-    label: "Keep until manually confirmed (Recommended)",
+    label: "Keep until manually confirmed",
     description:
       "Preserves your previous server files so you can undo anytime until you explicitly free disk space.",
   },
   {
     value: "24h",
-    label: "Keep for 24 hours",
+    label: "Keep for 24 hours (Recommended)",
     description:
       "Automatically frees previous server files 24 hours after deployment.",
   },

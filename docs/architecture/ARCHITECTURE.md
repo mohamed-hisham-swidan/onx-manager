@@ -6,7 +6,7 @@ This page describes the current development checkout, not the historical `v0.1.0
 
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **226/226 routes**: **225 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
+ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **227/227 routes**: **226 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
 
 ---
 

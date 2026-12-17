@@ -610,7 +610,9 @@ async def test_dead_branch_missing_from_stats_publishes_exit() -> None:
     listener = MagicMock(handle=AsyncMock())
     bus.subscribe("BranchRuntimeStoppedEvent", listener)
     collector = MetricsCollector(bus)
-    runner = AsyncMock(side_effect=[(0, "false|137|true|exited|2026-01-01T00:00:00Z"), (0, "end")])
+    finished_at = runtime.started_at + timedelta(seconds=5)
+    timestamp = finished_at.isoformat().replace("+00:00", "Z")
+    runner = AsyncMock(side_effect=[(0, f"false|137|true|exited|{timestamp}"), (0, "end")])
     with (
         patch.object(collector, "fetch_docker_stats", AsyncMock(return_value={})),
         patch.object(service, "_default_reconcile_docker_runner", runner),
@@ -625,7 +627,7 @@ async def test_dead_branch_missing_from_stats_publishes_exit() -> None:
     assert runner.await_count == 2
     async with database.session_factory() as session:
         row = await session.get(ServerRuntimeModel, "lost")
-        assert row.status == "crashed" and row.stopped_at.year == 2026
+        assert row.status == "crashed" and row.stopped_at.replace(tzinfo=UTC) == finished_at
         assert (await session.get(ServerBranchModel, "dev")).runtime_status == "crashed"
 
 

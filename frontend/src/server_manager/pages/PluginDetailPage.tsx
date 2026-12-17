@@ -389,7 +389,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
                       data-testid={`project-type-badge-${type}`}
                       className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${
                         isActiveShellRole
-                          ? "border-accent-primary/40 bg-accent-primary/12 text-accent-primary"
+                          ? "border-accent-primary/40 bg-accent-primary/12 text-text-accent"
                           : "border-status-info-border bg-status-info-bg text-status-info"
                       }`}
                     >
@@ -403,7 +403,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
                     className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2.5 py-0.5 text-xs font-semibold text-status-success"
                   >
                     <Icon name="check" size={12} />
-                    Installed
+                  Installed on {effectiveServerId}{effectiveBranch ? ` · ${effectiveBranch}` : ""}
                   </span>
                 )}
               </div>
@@ -440,6 +440,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
               <Icon name="plus" size={16} />
               {isModpack ? "Create Server" : "Install"}
             </button>
+            {installDisabled && !isModpack && <p className="mt-2 max-w-xs text-xs text-text-muted">{installDisabledReason}</p>}
           </div>
         </div>
       </div>

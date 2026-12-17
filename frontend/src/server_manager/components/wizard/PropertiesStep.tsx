@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Icon } from "@/components/ui/Icon";
-import type { WizardData } from "./types";
+import { INITIAL_DATA, type WizardData } from "./types";
 
 interface PropertiesStepProps {
   data: WizardData;
@@ -11,6 +11,12 @@ interface PropertiesStepProps {
 
 export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesStepProps) {
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
+  const changes = [
+    ["viewDistance", "View distance"], ["simulationDistance", "Simulation distance"],
+    ["spawnProtection", "Spawn protection"], ["pvp", "PvP"], ["enableCommandBlock", "Command blocks"],
+    ["onlineMode", "Online mode"], ["whitelist", "Whitelist"],
+  ] as const;
+  const edited = changes.filter(([key]) => data[key] !== INITIAL_DATA[key]).map(([, label]) => label);
 
   return (
     <div>
@@ -62,6 +68,7 @@ export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesSte
           <button
             type="button"
             onClick={() => setIsAdvancedOpen(!isAdvancedOpen)}
+            aria-expanded={isAdvancedOpen}
             className="w-full flex items-center justify-between p-3.5 text-left text-sm font-medium text-text-primary hover:bg-surface-hover/50 transition-colors cursor-pointer"
           >
             <span className="flex items-center gap-2">
@@ -74,6 +81,7 @@ export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesSte
               className="text-text-muted"
             />
           </button>
+          {!isAdvancedOpen && edited.length > 0 && <p className="px-4 pb-3 text-sm text-text-secondary">Changed: {edited.join(", ")}</p>}
 
           {isAdvancedOpen && (
             <div className="p-4 pt-2 border-t border-border-subtle space-y-4">
@@ -145,7 +153,7 @@ export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesSte
                       onChange={(e) =>
                         onChange({ [key]: e.target.checked } as Partial<WizardData>)
                       }
-                      className="rounded border-border-default text-accent-primary focus:ring-accent-primary"
+                      className="rounded border-border-default text-text-accent focus:ring-accent-primary"
                     />
                     <span className="text-sm text-text-secondary">{label}</span>
                   </label>
@@ -160,7 +168,7 @@ export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesSte
         <button
           type="button"
           onClick={onBack}
-          className="text-sm text-accent-primary hover:underline cursor-pointer"
+          className="text-sm text-text-accent hover:underline cursor-pointer"
         >
           Back
         </button>

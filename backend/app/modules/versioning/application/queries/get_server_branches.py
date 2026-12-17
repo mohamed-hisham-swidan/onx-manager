@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from typing import Any
 
 from app.core.query_bus import Query, QueryHandler
 from app.modules.versioning.domain.repository import VersioningRepository
+from app.modules.versioning.infrastructure.git_save_commit import commit_candidates
 
 
 class GetServerBranchesQuery(Query):
@@ -154,7 +156,7 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
         row["server_type"] = loader_id
         row["loader_version"] = loader_ver
         row["unmerged_commits_count"] = unmerged
-        if info.worktree_path is not None:
+        if info.worktree_path is not None and row["status"] != "archived":
             row["status"] = "active"
         merged.append(row)
         seen.add(row["name"])
@@ -189,6 +191,21 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
             }
         )
 
+    for row in merged:
+        info = git_by_name[row["name"]]
+        wt = info.worktree_path
+        if (
+            runner is None or row["is_protected"] or row["status"] == "archived"
+            or (info.name == "main" and info.name not in seen)
+            or wt is None or wt.is_symlink() or not wt.is_dir()
+            or wt != context.server_root / ".onx" / "worktrees" / info.name
+            or wt.resolve() != wt
+        ):
+            continue
+        count = len(commit_candidates(runner, wt))
+        row["uncommitted_changes_count"] = count
+        row["has_uncommitted_changes"] = count > 0
+
     merged.sort(key=lambda item: item["name"])
     return merged
 
@@ -214,5 +231,5 @@ class GetServerBranchesHandler(QueryHandler[GetServerBranchesQuery]):
             branches = await repo.list_branches(server_id=query.server_id)
             rows = [_branch_row(branch) for branch in branches]
             if server is not None and server.mode == ServerMode.ADVANCED:
-                rows = _with_git_metadata(server, rows)
+                rows = await asyncio.to_thread(_with_git_metadata, server, rows)
         return rows

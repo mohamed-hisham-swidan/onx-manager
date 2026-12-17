@@ -18,7 +18,7 @@ export function DeleteServerDialog({
     <ConfirmDialog
       open
       title={title}
-      description={`This permanently deletes the live files and worlds for "${serverName}". Backups and saved world snapshots are kept unless you choose to delete them.`}
+      description={`This affects the whole server and all branches. It permanently deletes the live files and worlds for "${serverName}". Backups and saved world snapshots are kept unless you choose to delete them.`}
       confirmLabel={isPending ? "Deleting..." : confirmLabel}
       isPending={isPending}
       onConfirm={() => onConfirm({

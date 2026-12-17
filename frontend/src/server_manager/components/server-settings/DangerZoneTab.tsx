@@ -6,7 +6,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 
-function NetworkIsolation({ serverId }: { serverId: string }) {
+function NetworkIsolation({ serverId, serverName }: { serverId: string; serverName: string }) {
   const [confirm, setConfirm] = useState(false);
   const client = useQueryClient();
   const key = ["exposure", "isolation", serverId] as const;
@@ -57,7 +57,7 @@ function NetworkIsolation({ serverId }: { serverId: string }) {
       <Button type="button" variant="danger" icon="kill-switch" disabled={isolate.isPending} onClick={() => setConfirm(true)}>
         {isolate.isPending ? "Isolating…" : "Kill Switch"}
       </Button>
-      <ConfirmDialog open={confirm} title="Isolate this server?" variant="danger"
+      <ConfirmDialog open={confirm} title={`Isolate "${serverName}" and all branches?`} variant="danger"
         description="Players will disconnect and may lose unsaved progress. ONX will stop this server and its branches and disable PlayIt, managed port forwarding and Cloudflare TCP. Manual router rules stay in place. Other servers stay online."
         confirmLabel="Isolate Server" isPending={isolate.isPending}
         onConfirm={() => isolate.mutate()} onCancel={() => setConfirm(false)} />
@@ -67,6 +67,7 @@ function NetworkIsolation({ serverId }: { serverId: string }) {
 
 export interface DangerZoneTabProps {
   serverId: string;
+  serverName: string;
   canIsolate: boolean;
   canDelete: boolean;
   isDeleting: boolean;
@@ -75,6 +76,7 @@ export interface DangerZoneTabProps {
 
 export function DangerZoneTab({
   serverId,
+  serverName,
   canIsolate,
   canDelete,
   isDeleting,
@@ -87,11 +89,11 @@ export function DangerZoneTab({
           Danger Zone
         </h2>
         <p className="text-xs text-text-muted">
-          Emergency controls and permanent deletion for this server.
+          These controls affect <strong>{serverName}</strong> and all its branches, not just the selected branch.
         </p>
       </header>
 
-      {canIsolate && <NetworkIsolation key={serverId} serverId={serverId} />}
+      {canIsolate && <NetworkIsolation key={serverId} serverName={serverName} serverId={serverId} />}
 
       <section
         data-testid="server-danger-zone"
@@ -108,7 +110,7 @@ export function DangerZoneTab({
               </h3>
             </div>
             <p className="text-xs text-text-muted">
-              Permanently deletes this server, its files, and container.
+            Permanently deletes {serverName}, its live files and container. Review backup and snapshot options before confirming.
             </p>
             {!canDelete && (
               <p className="text-xs text-text-muted pt-0.5">

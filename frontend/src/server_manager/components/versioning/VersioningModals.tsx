@@ -1,24 +1,22 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useMemo } from "react";
+import { Button } from "@/components/ui/Button";
+import { CommitEditor } from "./WorktreePreview";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
 import { EditPreviewReview, useEditPreview } from "./EditPreviewReview";
 import type { EditSelection } from "@/server_manager/types/editPreview";
-import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
 import {
   formatServerTypeLabel,
   validateBranchName,
 } from "@/server_manager/utils/versioningFormat";
 import type {
-  ClassCSnapshot,
   DiffResponse,
-  DynamicClassCEntry,
-  SecretMetadata,
+  EnvironmentSummary,
+  MergeCommitsResponse,
   ServerBranch,
   ServerCommit,
 } from "@/server_manager/types";
-
-type AuthenticatedApi = ReturnType<typeof createAuthenticatedApi>;
 
 // ==========================================
 // 1. Create Branch Modal
@@ -164,8 +162,7 @@ export function CreateBranchModal({
 // ==========================================
 interface CreateCommitModalProps {
   isOpen: boolean;
-  message: string;
-  onMessageChange: (val: string) => void;
+  serverId: string;
   forceBypass: boolean;
   onForceBypassChange: (val: boolean) => void;
   forceReason: string;
@@ -174,15 +171,14 @@ interface CreateCommitModalProps {
   currentBranchObj: ServerBranch | null;
   isDirectCommitBlocked: boolean;
   allowForceBypass: boolean;
-  onSubmit: () => void;
+  onSubmit: (message: string) => void;
   onClose: () => void;
   isPending?: boolean;
 }
 
 export function CreateCommitModal({
   isOpen,
-  message,
-  onMessageChange,
+  serverId,
   forceBypass,
   onForceBypassChange,
   forceReason,
@@ -200,7 +196,6 @@ export function CreateCommitModal({
   const submitDisabled =
     isPending ||
     isArchived ||
-    !message.trim() ||
     (isDirectCommitBlocked &&
       (!allowForceBypass || !forceBypass || !forceReason.trim()));
 
@@ -208,36 +203,12 @@ export function CreateCommitModal({
     <Modal
       open={isOpen}
       onClose={onClose}
-      title="Commit unsaved changes"
-      description={`Captures configs and addon lockfile changes into branch '${selectedBranch}'.`}
-      size="md"
+      title="Commit changes"
+      description={`Review changes on ${selectedBranch}.`}
+      size="lg"
       showCloseButton={false}
       closeOnBackdrop={false}
       closeOnEscape={!isPending}
-      footer={
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={isPending}
-            className="rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onSubmit}
-            disabled={submitDisabled}
-            className="rounded-lg bg-accent-primary px-3.5 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-xs"
-          >
-            {isPending
-              ? "Saving..."
-              : forceBypass
-                ? "Force commit changes"
-                : "Commit changes"}
-          </button>
-        </div>
-      }
     >
       <div className="space-y-4">
         {isBranchProtected && isDirectCommitBlocked && (
@@ -308,23 +279,18 @@ export function CreateCommitModal({
           </div>
         )}
 
-        <div>
-          <label
-            htmlFor="commit-message-input"
-            className="block text-xs font-medium text-text-secondary mb-1"
-          >
-            Commit Message
-          </label>
-          <input
-            id="commit-message-input"
-            type="text"
-            value={message}
-            onChange={(e) => onMessageChange(e.target.value)}
-            placeholder="e.g. Pre-WorldEdit update snapshot"
-            disabled={isPending || isArchived}
-            className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary disabled:opacity-50"
-          />
-        </div>
+        {isOpen && <CommitEditor key={`${serverId}:${selectedBranch}`} serverId={serverId}
+          branch={selectedBranch} serverType={currentBranchObj?.server_type ?? undefined}
+          disabled={isPending || isArchived} onSubmit={submitDisabled ? undefined : onSubmit}>
+          {ready => (
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="ghost" onClick={onClose} disabled={isPending}>Cancel</Button>
+              <Button type="submit" size="sm" disabled={!ready || submitDisabled} loading={isPending}>
+                {forceBypass ? "Force commit changes" : "Commit changes"}
+              </Button>
+            </div>
+          )}
+        </CommitEditor>}
       </div>
     </Modal>
   );
@@ -447,8 +413,8 @@ export function DeployLiveModal({
 
   const confirmLabel = conflictMode
     ? serverRunning
-      ? "Apply & Restart"
-      : runHealthGate ? "Apply & Start" : "Apply Resolution"
+      ? "Apply changes and restart server"
+      : runHealthGate ? "Apply changes and start server" : "Apply changes"
     : isRestore
       ? "Restore"
       : "Sync";
@@ -587,6 +553,57 @@ export function DeployLiveModal({
   );
 }
 
+type SetupChoice = "source" | "target";
+type SetupComparison = {
+  source: EnvironmentSummary;
+  target: EnvironmentSummary;
+  online_mode_warning?: boolean;
+};
+type SyncState = NonNullable<MergeCommitsResponse["live_sync"]> | null;
+
+function SetupPicker({ setup, choice, onChoose, disabled }: {
+  setup: SetupComparison;
+  choice: SetupChoice | null;
+  onChoose: (side: SetupChoice) => void;
+  disabled: boolean;
+}) {
+  return (
+    <fieldset disabled={disabled} className="min-w-0 space-y-3 text-sm text-text-primary">
+      <legend className="font-semibold">Which server setup should {setup.target.branch} use?</legend>
+      <p className="text-text-secondary">These branches use different Minecraft versions or loaders. Choose one complete setup.</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {(["source", "target"] as const).map((side) => {
+          const summary = setup[side];
+          const source = side === "source";
+          const label = (source ? "Use " : "Keep ") + summary.branch;
+          return (
+            <label key={side} className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 break-words focus-within:ring-2 focus-within:ring-accent-primary ${choice === side ? "border-accent-primary bg-surface-card" : "border-border-default bg-surface-page"}`}>
+              <input type="radio" name="server-setup" aria-label={label} checked={choice === side}
+                onChange={() => onChoose(side)} className="mt-1 shrink-0 accent-accent-primary" />
+              <span className="min-w-0 space-y-1 block">
+                <strong className="block">{label}</strong>
+                <span className="block font-medium">{formatServerTypeLabel(summary.loader)} {summary.minecraft_version} · build {summary.loader_version}</span>
+                <span className="block">{summary.plugins_count} plugins/mods</span>
+                {!!summary.added_plugins_sample?.length && (
+                  <span className="block text-xs text-text-secondary">Includes {summary.added_plugins_sample.join(", ")}</span>
+                )}
+                <span className="block text-xs text-text-secondary">
+                  {source ? `Use all settings, plugins/mods, and configs from ${summary.branch}.`
+                    : `Keep ${summary.branch}'s current Minecraft version, plugins/mods, and settings.`}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <p className="text-xs text-text-secondary">Your worlds and player data will be kept. A backup will be created before applying changes.</p>
+      {choice === "source" && setup.online_mode_warning && (
+        <p role="alert" className="notice-warning">Review: {setup.source.branch} turns off Minecraft account verification (online-mode=false).</p>
+      )}
+    </fieldset>
+  );
+}
+
 interface MergeConflictItem {
   path?: string;
   key_path?: string;
@@ -656,7 +673,9 @@ export function MergeBranchModal({
   const [pending, setPending] = useState(false);
   const [mergeCompleted, setMergeCompleted] = useState(false);
   const [deleteAfterMerge, setDeleteAfterMerge] = useState(true);
-  const [liveSync, setLiveSync] = useState<"applied" | "pending" | null>(null);
+  const [liveSync, setLiveSync] = useState<SyncState>(null);
+  const [setup, setSetup] = useState<SetupComparison | null>(null);
+  const [choice, setChoice] = useState<SetupChoice | null>(null);
   const [liveSyncReason, setLiveSyncReason] = useState<string | null>(null);
   const [branchDeleteNotice, setBranchDeleteNotice] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -673,7 +692,7 @@ export function MergeBranchModal({
   const [completedSnapshot, setCompletedSnapshot] = useState<{
     sourceBranch: string;
     targetBranch: string;
-    liveSync: "applied" | "pending" | null;
+    liveSync: SyncState;
     liveSyncReason: string | null;
     deleted: boolean;
   } | null>(null);
@@ -703,6 +722,8 @@ export function MergeBranchModal({
       setMergeCompleted(false);
       setDeleteAfterMerge(true);
       setLiveSync(null);
+      setSetup(null);
+      setChoice(null);
       setLiveSyncReason(null);
       setBranchDeleteNotice(null);
       setWarnings([]);
@@ -758,12 +779,18 @@ export function MergeBranchModal({
       .then((res) => {
         if (alive) {
           setRawPreviewDiff(res);
+          setChoice(null);
+          setSetup(res?.requires_environment_choice && res.source_summary && res.target_summary
+            ? { source: res.source_summary, target: res.target_summary, online_mode_warning: res.online_mode_disabled_warning }
+            : null);
           setPreviewError(null);
         }
       })
       .catch(() => {
         if (alive) {
           setRawPreviewDiff(null);
+          setSetup(null);
+          setChoice(null);
           setPreviewError("Could not load the change preview.");
         }
       })
@@ -782,7 +809,7 @@ export function MergeBranchModal({
     if (!isOpen || !serverId) {
       return;
     }
-    if (typeof api.getLiveChanges !== "function") {
+    if (typeof api.scanLiveChanges !== "function") {
       return;
     }
     const branchesToScan = [sourceBranch, targetBranch].filter(
@@ -797,7 +824,7 @@ export function MergeBranchModal({
       for (const branch of branchesToScan) {
         if (!alive) return;
         try {
-          const res = await api.getLiveChanges(serverId, branch);
+          const res = await api.scanLiveChanges(serverId, branch);
           if (!alive) return;
           const paths = Array.isArray(res?.changes)
             ? res.changes
@@ -894,7 +921,7 @@ export function MergeBranchModal({
         commitsAhead > 0),
   );
 
-  const isUpToDate = Boolean(previewDiff && !previewLoading && !hasAnyChanges);
+  const isUpToDate = Boolean(!setup && previewDiff && !previewLoading && !hasAnyChanges);
 
   // The source can already be merged into main's history while the live
   // main server still runs an older version (for example when the
@@ -919,6 +946,7 @@ export function MergeBranchModal({
   );
 
   const canSubmit =
+    (!setup || choice !== null) &&
     !pending &&
     !isUpToDate &&
     !previewLoading &&
@@ -948,7 +976,7 @@ export function MergeBranchModal({
   };
 
   const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
-    if (pending) return;
+    if (pending || (setup && !choice)) return;
     if (onDirty === "reject") {
       if (!canSubmit) return;
     } else if (
@@ -976,6 +1004,11 @@ export function MergeBranchModal({
       const res = await api.mergeServerCommits(serverId, {
         target_branch_name: targetBranch,
         source_branch_name: sourceBranch,
+        ...(setup && choice ? {
+          environment_choice: choice,
+          expected_target_sha: setup.target.sha,
+          expected_source_sha: setup.source.sha,
+        } : {}),
         message: message.trim() || `Merge branch '${sourceBranch}' into ${targetBranch}`,
         force: forceBypass,
         force_reason: forceBypass ? forceReason.trim() || null : null,
@@ -992,7 +1025,7 @@ export function MergeBranchModal({
         ? res.warnings.map((w) => String(w))
         : [];
       const nextLiveSync =
-        res?.live_sync === "applied" || res?.live_sync === "pending"
+        res?.live_sync === "applied" || res?.live_sync === "pending" || res?.live_sync === "syncing"
           ? res.live_sync
           : null;
       setLiveSync(nextLiveSync);
@@ -1004,14 +1037,20 @@ export function MergeBranchModal({
       setWarnings(nextWarnings);
 
       let deleteFailed = false;
+      let deleted = false;
+      const waiting = targetBranch === "main" && nextLiveSync !== "applied";
+      if (waiting && deleteAfterMerge && sourceBranch !== "main") {
+        setBranchDeleteNotice(`${sourceBranch} was kept until changes finish applying safely.`);
+      }
       if (
-        deleteAfterMerge &&
+        deleteAfterMerge && !waiting &&
         sourceBranch &&
         sourceBranch !== "main" &&
         typeof api.deleteServerBranch === "function"
       ) {
         try {
           await api.deleteServerBranch(serverId, sourceBranch);
+          deleted = true;
           onSourceBranchDeleted?.(sourceBranch);
         } catch {
           deleteFailed = true;
@@ -1028,9 +1067,7 @@ export function MergeBranchModal({
           typeof res?.live_sync_reason === "string" && res.live_sync_reason.trim()
             ? res.live_sync_reason
             : null,
-        deleted: Boolean(
-          deleteAfterMerge && sourceBranch && sourceBranch !== "main" && !deleteFailed,
-        ),
+        deleted,
       });
       onMerged?.();
 
@@ -1042,6 +1079,18 @@ export function MergeBranchModal({
     } catch (e: unknown) {
       const errObj = e as { code?: string; detail?: unknown; message?: string } | null;
       const detail = errObj?.detail ?? null;
+      if (errObj?.code === "BRANCH_MOVED") {
+        setChoice(null);
+        setPreviewNonce((n) => n + 1);
+        setError("A branch changed. Review the latest setup and choose again.");
+        return;
+      }
+      if (errObj?.code === "ENVIRONMENT_CHOICE_REQUIRED" && detail && typeof detail === "object"
+        && "source" in detail && "target" in detail) {
+        setSetup(detail as SetupComparison);
+        setChoice(null);
+        return;
+      }
       let handledDirty = false;
       if (detail && typeof detail === "object" && !Array.isArray(detail)) {
         const detailRec = detail as {
@@ -1093,7 +1142,10 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            {completedTargetBranch === "main" && completedLiveSync !== "applied" && serverRunning ? (
+            {completedTargetBranch === "main" &&
+            completedLiveSync !== "applied" &&
+            completedLiveSync !== "syncing" &&
+            serverRunning ? (
               <>
                 <button
                   type="button"
@@ -1143,7 +1195,8 @@ export function MergeBranchModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
               <Icon name="version-branch" size={13} />
-              {pending ? "Merging..." : "Merge Branch"}
+              {pending ? "Merging..." : !setup ? "Merge Branch" : choice === "target"
+                ? `Keep ${targetBranch} setup` : `Apply ${sourceBranch} to ${targetBranch}`}
             </button>
           </div>
         )
@@ -1159,6 +1212,9 @@ export function MergeBranchModal({
                 <code className="font-mono">{completedTargetBranch}</code>
               </span>
             </div>
+            {completedLiveSync === "syncing" && (
+              <p role="status">Applying changes to your server. Check progress in the Operation Inbox.</p>
+            )}
             {completedTargetBranch === "main" && completedLiveSync === "applied" && (
               <p className="text-text-secondary">
                 These changes are now live on your server. The next time you press Start, the
@@ -1226,6 +1282,8 @@ export function MergeBranchModal({
                 onChange={(e) => {
                   setSourceSelectionTouched(true);
                   setSourceBranch(e.target.value);
+                  setSetup(null);
+                  setChoice(null);
                   setDirtyState(null);
                   setConfirmDiscardOpen(false);
                   if (e.target.value === "main") {
@@ -1256,6 +1314,8 @@ export function MergeBranchModal({
                 value={targetBranch}
                 onChange={(e) => {
                   setTargetBranch(e.target.value);
+                  setSetup(null);
+                  setChoice(null);
                 }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
@@ -1296,8 +1356,10 @@ export function MergeBranchModal({
             </div>
           )}
 
-          {/* Pre-merge Diff Preview */}
-          {sourceBranch && targetBranch && sourceBranch !== targetBranch && (
+          {setup && !previewLoading && !previewError && (
+            <SetupPicker setup={setup} choice={choice} onChoose={setChoice} disabled={pending} />
+          )}
+          {(!setup || previewLoading || previewError) && sourceBranch && targetBranch && sourceBranch !== targetBranch && (
             <div className="min-h-[72px] rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
               <div className="font-semibold text-text-secondary flex items-center justify-between">
                 <span>
@@ -1497,7 +1559,7 @@ export function MergeBranchModal({
               htmlFor="merge-message-input"
               className="block text-xs font-medium text-text-secondary mb-1"
             >
-              Merge Commit Message (optional)
+              Optional description
             </label>
             <input
               id="merge-message-input"
@@ -1554,18 +1616,18 @@ export function MergeBranchModal({
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
                       <div className="rounded bg-surface-page p-1.5 text-text-muted">
-                        <span className="block text-[10px] uppercase">Base</span>
+                        <span className="block text-[10px] uppercase">Previous shared version</span>
                         {c.base ?? "—"}
                       </div>
                       <div className="rounded bg-surface-page p-1.5 text-text-primary">
                         <span className="block text-[10px] uppercase text-text-muted">
-                          Target ({targetBranch})
+                          Current {targetBranch}
                         </span>
                         {c.ours ?? "—"}
                       </div>
                       <div className="rounded bg-surface-page p-1.5 text-accent-primary">
                         <span className="block text-[10px] uppercase text-text-muted">
-                          Incoming ({sourceBranch})
+                          From {sourceBranch}
                         </span>
                         {c.theirs ?? "—"}
                       </div>
@@ -1645,8 +1707,8 @@ export function MergeBranchModal({
               {dirtyState.branch === "main" ? (
                 <div className="space-y-2 pt-1">
                   <p className="text-text-secondary">
-                    Production branch <code className="font-mono">main</code> has uncommitted
-                    changes in its worktree that must be resolved before merging. Automatic
+                    Production branch <code className="font-mono">main</code> has unsaved
+                    changes that must be resolved before merging. Automatic
                     discard is disabled for <code className="font-mono">main</code>.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1739,408 +1801,6 @@ export function MergeBranchModal({
           )}
         </div>
       )}
-    </Modal>
-  );
-}
-
-// ==========================================
-// 6. Live Data & Secret Vault Modal (upgraded to size="xl" + sticky footer)
-// ==========================================
-interface ClassCVaultModalProps {
-  isOpen: boolean;
-  serverId: string;
-  canEdit?: boolean;
-  onClose: () => void;
-}
-
-export function ClassCVaultModal({
-  isOpen,
-  serverId,
-  canEdit = true,
-  onClose,
-}: ClassCVaultModalProps) {
-  const [tab, setTab] = useState("snapshots");
-  const [snapshots, setSnapshots] = useState<ClassCSnapshot[]>([]);
-  const [dynamic, setDynamic] = useState<DynamicClassCEntry[]>([]);
-  const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
-  const [pinned, setPinned] = useState(false);
-  const [branch, setBranch] = useState("");
-  const [path, setPath] = useState("");
-  const [keyName, setKeyName] = useState("");
-  const [secretValue, setSecretValue] = useState("");
-  const [message, setMessage] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const fetchVaultData = useCallback(async () => {
-    const api = (await import("@/services/api")).createAuthenticatedApi();
-    const [s, d, sec] = await Promise.all([
-      api.listClassCSnapshots(serverId),
-      api.listDynamicClassC(serverId),
-      api.listSecrets(serverId),
-    ]);
-    return { snapshots: s, dynamic: d, secrets: sec };
-  }, [serverId]);
-
-  const applyVaultData = useCallback(
-    (data: {
-      snapshots: ClassCSnapshot[];
-      dynamic: DynamicClassCEntry[];
-      secrets: SecretMetadata[];
-    }) => {
-      setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
-      setDynamic(Array.isArray(data.dynamic) ? data.dynamic : []);
-      setSecrets(Array.isArray(data.secrets) ? data.secrets : []);
-      setLoadError(null);
-    },
-    [],
-  );
-
-  const reloadVault = useCallback(async () => {
-    try {
-      const data = await fetchVaultData();
-      applyVaultData(data);
-    } catch (e: unknown) {
-      setLoadError(
-        e instanceof Error ? e.message : "Failed to load vault data.",
-      );
-    }
-  }, [fetchVaultData, applyVaultData]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    let active = true;
-    void (async () => {
-      try {
-        const data = await fetchVaultData();
-        if (!active) return;
-        applyVaultData(data);
-      } catch (e: unknown) {
-        if (active) {
-          setLoadError(
-            e instanceof Error ? e.message : "Failed to load vault data.",
-          );
-        }
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [isOpen, fetchVaultData, applyVaultData]);
-
-  if (!isOpen) return null;
-
-  const apiCall = async <T,>(fn: (api: AuthenticatedApi) => Promise<T>): Promise<T> => {
-    const api = (await import("@/services/api")).createAuthenticatedApi();
-    return fn(api);
-  };
-
-  return (
-    <Modal
-      open={isOpen}
-      onClose={onClose}
-      title="Live Data & Secret Vault"
-      size="xl"
-      footer={
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-border-default bg-surface-page px-4 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-      }
-    >
-      <div className="space-y-3">
-        {loadError && (
-          <div
-            role="alert"
-            data-testid="vault-load-error"
-            className="notice-danger flex items-center justify-between gap-3"
-          >
-            <span>
-              Could not load vault data: {loadError}
-            </span>
-            <button
-              type="button"
-              onClick={() => void reloadVault()}
-              className="shrink-0 rounded-lg border border-status-danger-border bg-surface-card px-2.5 py-1 font-medium text-status-danger hover:bg-surface-hover cursor-pointer"
-            >
-              Retry
-            </button>
-          </div>
-        )}
-        <div className="flex gap-2 border-b border-border-subtle pb-2">
-          <button
-            type="button"
-            onClick={() => setTab("snapshots")}
-            className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-              tab === "snapshots"
-                ? "bg-accent-primary text-accent-contrast-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-            }`}
-          >
-            Snapshots
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("dynamic")}
-            className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-              tab === "dynamic"
-                ? "bg-accent-primary text-accent-contrast-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-            }`}
-          >
-            Live Runtime
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("secrets")}
-            className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-              tab === "secrets"
-                ? "bg-accent-primary text-accent-contrast-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
-            }`}
-          >
-            Secrets
-          </button>
-        </div>
-
-        {tab === "snapshots" && (
-          <div className="space-y-2">
-            {canEdit && (
-              <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pinned}
-                    onChange={(e) => setPinned(e.target.checked)}
-                    className="rounded border-border-default text-accent-primary focus:ring-accent-primary"
-                  />
-                  Pin snapshot
-                </label>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await apiCall((api) => api.createClassCSnapshot(serverId, { pinned }));
-                      setMessage(null);
-                      await reloadVault();
-                    } catch (e: unknown) {
-                      setMessage(e instanceof Error ? e.message : "Failed to create snapshot");
-                    }
-                  }}
-                  className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
-                >
-                  Create Live Data Snapshot
-                </button>
-              </div>
-            )}
-            {snapshots.map((s) => (
-              <div
-                key={s.snapshot_id}
-                className="flex items-center justify-between gap-2 text-xs border border-border-subtle bg-surface-page rounded-lg p-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="font-mono text-text-primary truncate">{s.snapshot_id}</div>
-                  <div className="text-text-muted">
-                    {formatDateTime(s.created_at)} · {s.entry_count} entries ·{" "}
-                    {formatBytes(s.archive_size_bytes)}
-                    {s.manifest_sha256 ? ` · ${s.manifest_sha256.slice(0, 8)}` : ""}
-                  </div>
-                  {s.pinned && (
-                    <span className="text-[10px] font-medium text-accent-primary">Pinned</span>
-                  )}
-                </div>
-                {canEdit && (
-                  <div className="flex gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await apiCall((api) =>
-                            api.restoreClassCSnapshot(serverId, s.snapshot_id),
-                          );
-                          setMessage("Live data snapshot restored.");
-                        } catch (e: unknown) {
-                          setMessage(
-                            e instanceof Error
-                              ? e.message
-                              : "Server must be stopped before restoring a live data snapshot",
-                          );
-                        }
-                        await reloadVault();
-                      }}
-                      className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer"
-                    >
-                      Restore
-                    </button>
-                    <button
-                      type="button"
-                      disabled={s.pinned}
-                      title={
-                        s.pinned
-                          ? "Pinned snapshot cannot be deleted until pins are released"
-                          : undefined
-                      }
-                      onClick={async () => {
-                        try {
-                          await apiCall((api) =>
-                            api.deleteClassCSnapshot(serverId, s.snapshot_id),
-                          );
-                          setMessage(null);
-                          await reloadVault();
-                        } catch (e: unknown) {
-                          setMessage(
-                            e instanceof Error ? e.message : "Failed to delete snapshot",
-                          );
-                        }
-                      }}
-                      className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer"
-                    >
-                      Delete
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {tab === "dynamic" && (
-          <div className="space-y-2">
-            {dynamic.map((e) => (
-              <div
-                key={e.relpath}
-                className="flex items-center justify-between gap-2 text-xs border border-border-subtle bg-surface-page rounded-lg p-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="font-mono text-text-primary truncate">{e.relpath}</div>
-                  <div className="text-[11px] text-text-muted">
-                    Promoted {formatDateTime(e.promoted_at)}
-                    {e.main_commit_sha ? ` · ${e.main_commit_sha.slice(0, 8)}` : ""}
-                  </div>
-                </div>
-                {canEdit && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await apiCall((api) => api.resetDynamicClassC(serverId, e.relpath));
-                        setMessage(null);
-                        await reloadVault();
-                      } catch (err: unknown) {
-                        setMessage(err instanceof Error ? err.message : "Failed to reset file");
-                      }
-                    }}
-                    className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer shrink-0"
-                  >
-                    Track in Git (from main)
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {tab === "secrets" && (
-          <div className="space-y-2">
-            {secrets.map((s) => (
-              <div
-                key={s.key_name}
-                className="flex items-center justify-between gap-2 text-xs border border-border-subtle bg-surface-page rounded-lg p-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="font-semibold text-text-primary truncate">
-                    {s.key_name}{" "}
-                    <code className="font-mono font-normal text-text-secondary">
-                      {s.placeholder}
-                    </code>
-                  </div>
-                  <div className="text-[11px] text-text-muted">
-                    Key v{s.kek_version} · Updated {formatDateTime(s.updated_at)}
-                  </div>
-                </div>
-                {canEdit && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await apiCall((api) => api.deleteSecret(serverId, s.key_name));
-                        setMessage(null);
-                        await reloadVault();
-                      } catch (err: unknown) {
-                        setMessage(
-                          err instanceof Error ? err.message : "Failed to delete secret",
-                        );
-                      }
-                    }}
-                    className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg cursor-pointer shrink-0"
-                  >
-                    Delete
-                  </button>
-                )}
-              </div>
-            ))}
-            {canEdit && (
-              <div className="space-y-2 border-t border-border-subtle pt-3">
-                <input
-                  value={branch}
-                  onChange={(e) => setBranch(e.target.value)}
-                  placeholder="Branch"
-                  className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <input
-                  value={path}
-                  onChange={(e) => setPath(e.target.value)}
-                  placeholder="Config File Path"
-                  className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <input
-                  value={keyName}
-                  onChange={(e) => setKeyName(e.target.value)}
-                  placeholder="Secret Key Name"
-                  className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder="Secret Plaintext Value"
-                  className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:border-accent-primary"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const value = secretValue;
-                    setSecretValue("");
-                    try {
-                      await apiCall((api) =>
-                        api.extractSecret(serverId, {
-                          branch,
-                          path,
-                          key_name: keyName,
-                          secret_value: value,
-                        }),
-                      );
-                      setMessage(null);
-                      await reloadVault();
-                    } catch (e: unknown) {
-                      setMessage(e instanceof Error ? e.message : "Extract failed");
-                    }
-                  }}
-                  className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
-                >
-                  Extract Secret
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-        {message && <div className="text-xs text-text-secondary">{message}</div>}
-      </div>
     </Modal>
   );
 }

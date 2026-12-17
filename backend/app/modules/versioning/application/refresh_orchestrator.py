@@ -417,7 +417,7 @@ def check_worktree_locks(
 def parse_retention_policy(raw: str | int) -> tuple[str, timedelta | None]:
     """Validate a previous-tree retention policy.
 
-    Accepts ``"until_health_gate"`` (default), ``"until_confirm"``, or bounded
+    Accepts ``"until_health_gate"``, ``"until_confirm"``, or bounded
     hours ``1..168`` in either integer or ``"<N>h"`` form. Returns the
     normalized policy and, for hour policies, its retention window.
     """
@@ -783,7 +783,7 @@ class RefreshOrchestrator:
         self,
         server_id: str,
         *,
-        retention_policy: str | int = RETENTION_UNTIL_HEALTH_GATE,
+        retention_policy: str | int = "24h",
         clean: bool = True,
         confirm_completed_until_confirm: bool = False,
     ) -> tuple[str, ...]:
@@ -2011,7 +2011,7 @@ class LiveRefreshRequest:
     class_c_snapshot_bytes: int = 0
     retained_prev_tree_bytes: int = 0
     rollback_headroom: int = 0
-    retention_policy: str | int = RETENTION_UNTIL_HEALTH_GATE
+    retention_policy: str | int = "24h"
     previous_main_sha: str = ""
     target_main_sha: str = ""
     export_id: str = ""
@@ -2487,7 +2487,7 @@ class LiveRefreshService:
         segment = validate_server_segment(request.server_id)
         effective_retention = (
             RETENTION_UNTIL_CONFIRM
-            if request.is_full_upgrade or request.edit_selection is not None
+            if request.is_full_upgrade
             else request.retention_policy
         )
         policy, delta = parse_retention_policy(effective_retention)
@@ -3355,6 +3355,8 @@ class LiveRefreshService:
         removed = await run_thread_shielded(
             partial(self._orchestrator.clean_previous_tree, journal)
         )
+        if guard is not None:
+            await guard.assert_live()
         await self._repository.mark_previous_tree_cleaned(journal.journal_id)
         return removed
 
@@ -3393,7 +3395,7 @@ class LiveRefreshService:
                     segment,
                     record.class_c_snapshot_id,
                 )
-            if record.retention_policy == RETENTION_UNTIL_CONFIRM:
+            if record.previous_tree_retained:
                 await self._clean_previous(record, guard)
             if guard is not None:
                 await guard.assert_live()

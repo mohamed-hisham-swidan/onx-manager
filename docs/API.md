@@ -6,7 +6,7 @@
 
 > Cross-references: [Architecture](architecture/ARCHITECTURE.md), [Security](architecture/SECURITY.md), [Frontend](architecture/FRONTEND.md), [Deployment Guide](DEPLOYMENT.md)
 >
-> FastAPI routers and schemas own behavior. The [repository contract inventory](../contracts/README.md) checks 225 HTTP method/path pairs and one WebSocket route (226/226) against the live router and dependency shape, not authorization behavior.
+> FastAPI routers and schemas own behavior. The [repository contract inventory](../contracts/README.md) checks 226 HTTP method/path pairs and one WebSocket route (227/227) against the live router and dependency shape, not authorization behavior.
 
 ---
 
@@ -584,6 +584,7 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `GET` | `/api/v1/exposure/agent` | `exposure.credentials.manage` | — | `200 dict` | Host status; `claim_code` and `claim_url` are available only during an active claim. |
 | `POST` | `/api/v1/exposure/agent/claim` | `owner` | — | `201 dict` | Use `?restart=true` to replace an active claim. If cleanup fails, retry or remove tunnels manually. `?force=true` skips cleanup and may leave public tunnels on the account. |
 | `POST` | `/api/v1/exposure/agent/reset` | `owner` | — | `200 dict` | Reset Playit.gg agent state |
+| `POST` | `/api/v1/exposure/agent/restart` | `exposure.credentials.manage` | — | `200 dict` | Restart Playit.gg host agent without resetting credentials or tunnels |
 | `POST` | `/api/v1/exposure/agent/reconcile` | `exposure.credentials.manage` | — | `200 dict` | Reconcile agent runtime |
 | `POST` | `/api/v1/exposure/stop-all` | `owner` | — | `200 dict` | Stop all active exposure tunnels |
 | `POST` | `/api/v1/exposure/credentials/remove` | `owner` | — | `200 dict` | Remove stored exposure credentials |

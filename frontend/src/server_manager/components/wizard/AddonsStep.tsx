@@ -141,6 +141,7 @@ export function AddonsStep({
             ? "Select Modrinth mods to download and install automatically once your server is created, or skip for now."
             : "Select Modrinth plugins to download and install automatically once your server is created, or skip for now."}
         </p>
+        <p className="mt-1 text-sm text-text-secondary">Search results are filtered by loader and version, not verified in this server.</p>
       </div>
 
       {selectedAddons.length > 0 && (
@@ -240,7 +241,7 @@ export function AddonsStep({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-80 overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {results.map((item) => {
               const isSelected = selectedIds.has(item.project_id);
               return (
@@ -269,11 +270,11 @@ export function AddonsStep({
                   )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-semibold text-text-primary">
+                      <span className="wrap-anywhere text-sm font-semibold text-text-primary">
                         {item.title}
                       </span>
                       <span
-                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        className={`shrink-0 rounded-md border border-border-default px-2.5 py-1.5 text-xs font-semibold ${
                           isSelected
                             ? "bg-accent-primary text-accent-contrast-text"
                             : "bg-surface-elevated text-text-secondary"
@@ -302,7 +303,7 @@ export function AddonsStep({
         <button
           type="button"
           onClick={onBack}
-          className="text-sm text-accent-primary hover:underline cursor-pointer"
+          className="text-sm text-text-accent hover:underline cursor-pointer"
         >
           Back
         </button>
@@ -312,7 +313,7 @@ export function AddonsStep({
             onClick={onSkip}
             className="rounded-lg border border-border-default px-4 py-2 text-sm font-medium text-text-secondary hover:bg-surface-hover transition-colors cursor-pointer"
           >
-            Skip for now
+            {selectedAddons.length ? "Clear selection and skip" : "Skip for now"}
           </button>
           <button
             type="button"

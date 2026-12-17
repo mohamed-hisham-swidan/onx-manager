@@ -6500,6 +6500,7 @@ class TestModpackUpgradeApi:
             "main",
             [main_before.sha, "modpack-b-test"],
             "Merge Modpack B",
+            environment_choice="source",
         )
         assert merge_res.commit_id
 

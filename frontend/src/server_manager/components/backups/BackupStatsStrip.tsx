@@ -61,17 +61,17 @@ export function BackupStatsStrip({
         <span>{snapshots} {snapshots === 1 ? "snapshot" : "snapshots"} · {archives} {archives === 1 ? "archive" : "archives"}</span>
       </section>
       <section className={cell}>
-        <h2>Storage Used</h2>
+        <h2>Backup storage</h2>
         <span className={value}>{formatBytes(totalBytes)}</span>
         {canAccessGlobalSettings && (
           <div className="flex flex-wrap gap-x-1">
-            <Link to="/settings?tab=integrations" className="text-text-accent hover:underline">ONX cache storage</Link>
+            <Link to="/settings?tab=integrations" className="text-text-accent hover:underline">Shared loader &amp; modpack cache</Link>
             {cache.data ? formatBytes(cache.data.loader_bytes + cache.data.modpack_bytes) : cache.isError ? "Unavailable" : "Loading…"}
           </div>
         )}
       </section>
       <section className={cell}>
-        <h2>Last Successful</h2>
+        <h2>Last completed job</h2>
         {latest && lastServer ? (
           <>
             <span className={value} title={formatDateTime(latestTime)}>{formatRelativeTime(latestTime)}</span>
@@ -89,15 +89,16 @@ export function BackupStatsStrip({
         ) : <span>Automatic backups</span>}
       </section>
       <section className={`${cell} col-span-2 lg:col-span-1`}>
-        <h2>Backup Health</h2>
+        <h2>Backup jobs</h2>
         {failed > 0 ? (
           <button type="button" className="w-fit text-lg font-semibold text-status-danger hover:underline" onClick={onFilterFailed}>{failed} Failed</button>
         ) : running > 0 ? (
           <span className="text-lg font-semibold text-status-info">{running} Running</span>
         ) : backups.length ? (
-          <span className="text-lg font-semibold text-status-success">All Healthy</span>
+          <span className="text-lg font-semibold text-text-primary">No failed jobs</span>
         ) : <span className={value}>—</span>}
         <span>{pinned} pinned</span>
+        <span>Job status does not verify files or guarantee recovery.</span>
       </section>
     </div>
   );

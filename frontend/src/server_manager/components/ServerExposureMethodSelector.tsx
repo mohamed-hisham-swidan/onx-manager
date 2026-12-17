@@ -69,10 +69,12 @@ export interface ServerExposureMethodSelectorProps {
     acknowledged_warning?: boolean;
   }) => Promise<void> | void;
   onGenerateClaim: (action: ClaimAction) => Promise<void>;
+  onRestartAgent?: () => Promise<void>;
   onResetAgent: () => Promise<void>;
   cleanupError?: string;
   isUpdating?: boolean;
   isGeneratingClaim?: boolean;
+  isRestartingAgent?: boolean;
   isResettingAgent?: boolean;
   isReadOnly?: boolean;
   canManageHostAgent?: boolean;
@@ -85,10 +87,12 @@ export function ServerExposureMethodSelector({
   onSelectMethod,
   onSaveExposure,
   onGenerateClaim,
+  onRestartAgent,
   onResetAgent,
   cleanupError,
   isUpdating = false,
   isGeneratingClaim = false,
+  isRestartingAgent = false,
   isResettingAgent = false,
   isReadOnly = false,
   canManageHostAgent = true,
@@ -290,9 +294,23 @@ export function ServerExposureMethodSelector({
                 <span>Shared agent: {isReclaimRequired ? "Reauthorize" : agent?.claimed
                   ? agent.process_status.toLowerCase() : "Not claimed"}</span>
                 {canManageHostAgent && agent?.claimed && !isReclaimRequired && (
-                  <a className="font-medium text-text-accent hover:underline" href="/settings?tab=access">
-                    Host Agent Settings →
-                  </a>
+                  <>
+                    <a className="font-medium text-text-accent hover:underline" href="/settings?tab=access">
+                      Host Agent Settings →
+                    </a>
+                    {onRestartAgent && (
+                      <button
+                        type="button"
+                        onClick={() => onRestartAgent()}
+                        disabled={isRestartingAgent || isUpdating || isReadOnly}
+                        className="inline-flex items-center gap-1 rounded-lg border border-border-default bg-surface-card px-2.5 py-1.5 text-xs font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                        title="Restart the shared playit.gg host agent to re-establish stalled tunnels"
+                      >
+                        <Icon name="restart" size={12} className={isRestartingAgent ? "animate-spin" : ""} />
+                        <span>{isRestartingAgent ? "Restarting…" : "Restart Agent"}</span>
+                      </button>
+                    )}
+                  </>
                 )}
                 {agent?.claimed && !isReclaimRequired && (
                   <button type="button" onClick={handleSave} disabled={isUpdating}

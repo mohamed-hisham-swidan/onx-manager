@@ -237,6 +237,7 @@ export function ServerP55SettingsCard({
             {showModpackOptionalToggle
               ? "Optional server files and trusted download hosts for this server."
               : "Trusted download hosts for this server."}
+            Saving here only updates this section.
           </p>
         </div>
 

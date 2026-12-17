@@ -973,6 +973,7 @@ export function ServerModsPage() {
       {effectiveServerId && supportsModpacks && (
         <ModpackInstallWizardModal
           serverId={effectiveServerId}
+          serverName={activeServer?.name}
           branch={activeBranch}
           serverStatus={activeServer?.status}
           serverMode={activeServer?.mode}
