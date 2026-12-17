@@ -369,7 +369,7 @@ async def _run_main_forward_sync(
         )
     )
 
-    retention_policy: str = "until_health_gate"
+    retention_policy: str = "24h"
     with contextlib.suppress(Exception):
         from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
 

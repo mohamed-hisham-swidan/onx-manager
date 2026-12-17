@@ -56,6 +56,8 @@ class BranchResponse(BaseResponse):
     server_type: str | None = None
     loader_version: str | None = None
     unmerged_commits_count: int = 0
+    uncommitted_changes_count: int = 0
+    has_uncommitted_changes: bool = False
 
 
 class CreateCommitRequest(BaseModel):
@@ -160,6 +162,7 @@ class DiffResponse(BaseResponse):
     settings_changed: bool = False
     settings_changed_count: int = 0
     commits_ahead: int = 0
+    summary: dict[str, int] = Field(default_factory=dict)
 
 
 class VersioningSettingsRequest(BaseModel):
@@ -170,7 +173,7 @@ class VersioningSettingsRequest(BaseModel):
 
 class VersioningSettingsResponse(BaseResponse):
     server_id: str
-    previous_tree_retention: str = "until_health_gate"
+    previous_tree_retention: str = "24h"
 
 
 class PreflightResponse(BaseResponse):
@@ -247,6 +250,26 @@ class WriteMaterializedFileResponse(BaseResponse):
 
 class ScanLiveChangesRequest(BaseModel):
     source: str = Field(..., min_length=1)
+    include_diff: bool = False
+    path: str | None = None
+
+
+class WorktreeDiffLine(BaseModel):
+    type: Literal["hunk", "context", "add", "remove"]
+    old_line: int | None
+    new_line: int | None
+    content: str
+
+
+class WorktreeFileDiffResponse(BaseModel):
+    path: str
+    status: str
+    is_binary: bool
+    truncated: bool
+    redacted_lines: int
+    additions: int
+    deletions: int
+    lines: list[WorktreeDiffLine]
 
 
 class LiveChangeEntry(BaseResponse):
@@ -258,6 +281,10 @@ class LiveChangeEntry(BaseResponse):
 class ScanLiveChangesResponse(BaseResponse):
     changes: list[LiveChangeEntry]
     auto_commit: str | None = None
+    base_commit_id: str | None = None
+    diff: DiffResponse | None = None
+    suggested_message: str | None = None
+    file_diff: WorktreeFileDiffResponse | None = None
 
 
 class AutoCommitLiveChangesRequest(BaseModel):
@@ -324,7 +351,9 @@ class RefreshStateResponse(BaseModel):
     latest_journal: RefreshJournalSummaryResponse | None = None
     can_confirm_upgrade: bool = False
     can_rollback: bool = False
-    previous_tree_retention: str = "until_health_gate"
+    has_retained_previous_tree: bool = False
+    previous_tree_expires_at: datetime | None = None
+    previous_tree_retention: str = "24h"
     live_commit_sha: str | None = None
     main_sync_state: Literal["current", "sync", "conflict", "dirty_main", "diverged"] | None = None
 
@@ -408,6 +437,8 @@ class ClassCSnapshotResponse(BaseModel):
     pinned: bool = False
     entry_count: int = 0
     archive_size_bytes: int = 0
+    files_preview: list[str] = Field(default_factory=list)
+    trigger: Literal["pre_deploy", "manual", "unknown"] = "unknown"
 
 
 class ClassCSnapshotRestoreResponse(BaseModel):

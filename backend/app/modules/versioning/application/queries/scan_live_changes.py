@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
-from app.core.exceptions import NotFoundError
+from app.core.allowlist import validate_canonical_relpath
+from app.core.exceptions import GitRepositoryStateError, NotFoundError, ValidationError
 from app.core.query_bus import Query, QueryHandler
 from app.modules.server.domain.repository import ServerRepository
+from app.modules.versioning.application.queries.worktree_diff import scan_worktree
 from app.modules.versioning.domain.diff import diff_trees
 from app.modules.versioning.domain.entities import ServerCommit
 from app.modules.versioning.domain.repository import VersioningRepository
@@ -16,6 +19,8 @@ from app.modules.versioning.infrastructure.manifest_builder import ManifestBuild
 class ScanLiveChangesQuery(Query):
     server_id: str
     source: str  # commit_id or branch_name
+    include_diff: bool = False
+    path: str | None = None
 
 
 def extract_classified_changes(source_tree: Tree, live_tree: Tree) -> list[dict[str, Any]]:
@@ -83,10 +88,15 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
             raise NotFoundError(f"Server '{query.server_id}' not found") from exc
 
         source = (query.source or "").strip()
+        if query.path is not None:
+            try:
+                validate_canonical_relpath(query.path)
+            except ValueError as exc:
+                raise ValidationError("Invalid worktree path", field="path") from exc
 
         from app.modules.versioning.application.git_branch_adapter import git_branch_context
 
-        git_context = git_branch_context(server)
+        git_context = await asyncio.to_thread(git_branch_context, server)
         if git_context is not None:
             return await self._execute_native_git(
                 query, server, source, git_context, versioning_repo
@@ -154,21 +164,25 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
             if main_branch is None or getattr(main_branch, "is_protected", True):
                 return {"changes": [], "auto_commit": None}
 
-        from app.core.exceptions import ValidationError
-
-        info = None
-        if "/" not in source and source:
-            try:
-                info = git_context.service.get_branch(
-                    str(server.id), git_context.server_root, source
-                )
-            except ValidationError:
-                info = None
+        try:
+            info = await asyncio.to_thread(
+                git_context.service.get_branch, str(server.id), git_context.server_root, source
+            )
+        except ValidationError:
+            info = None
+        except GitRepositoryStateError:
+            # A registered Git worktree may have disappeared since the last listing.
+            expected = git_context.server_root / ".onx" / "worktrees" / source
+            if not expected.is_symlink() and not expected.exists():
+                return {"changes": [], "auto_commit": None}
+            raise
+        runner = await asyncio.to_thread(
+            git_context.service.open_runner, str(server.id), git_context.server_root
+        )
         if info is None:
-            # Verify source exists as a commit/branch in Git or DB
-            runner = git_context.service.open_runner(str(server.id), git_context.server_root)
-            rev = runner.run(
-                "rev-parse", "--verify", "--quiet", f"{source}^{{commit}}", check=False
+            rev = await asyncio.to_thread(
+                runner.run, "rev-parse", "--verify", "--quiet", "--end-of-options",
+                f"{source}^{{commit}}", check=False,
             )
             if rev.returncode == 0:
                 return {"changes": [], "auto_commit": None}
@@ -183,45 +197,9 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
                 f"'{query.server_id}'"
             )
 
-        if info.worktree_path is None or not info.worktree_path.is_dir():
+        if info.worktree_path is None:
             return {"changes": [], "auto_commit": None}
-
-        runner = git_context.service.open_runner(str(server.id), git_context.server_root)
-        result = runner.run(
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=normal",
-            cwd=info.worktree_path,
-            check=False,
+        return await asyncio.to_thread(
+            scan_worktree, runner, info.worktree_path, info.sha, source,
+            include_diff=query.include_diff, path=query.path,
         )
-        if result.returncode != 0 or not result.stdout.strip():
-            return {"changes": [], "auto_commit": None}
-
-        changes: list[dict[str, Any]] = []
-        for raw_line in result.stdout.splitlines():
-            if len(raw_line) < 4:
-                continue
-            xy = raw_line[:2]
-            relpath = raw_line[3:].strip()
-            if " -> " in relpath:
-                relpath = relpath.split(" -> ", 1)[1].strip()
-            if len(relpath) >= 2 and relpath.startswith('"') and relpath.endswith('"'):
-                relpath = relpath[1:-1]
-            if not relpath:
-                continue
-            if "?" in xy or "A" in xy:
-                change_type = "added"
-            elif "D" in xy:
-                change_type = "removed"
-            else:
-                change_type = "modified"
-            changes.append(
-                {
-                    "path": relpath,
-                    "change": change_type,
-                    "classification": "tracked",
-                }
-            )
-
-        changes.sort(key=lambda c: c["path"])
-        return {"changes": changes, "auto_commit": None}

@@ -238,5 +238,14 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
 
         await session.commit()
 
+    # The pruner owns its own write sessions and leases; release the SQLite writer first.
+    from app.core.host_state import resolve_host_state_layout
+    from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
+
+    recovery = RefreshStartupReconciler(resolve_host_state_layout())
+    removed = await recovery.prune_expired_previous_trees()
+    if removed:
+        counts["previous_trees_deleted"] = len(removed)
+
     logger.info("Cleanup task completed: %s", counts)
     return counts

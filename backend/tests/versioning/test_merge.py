@@ -2109,9 +2109,12 @@ async def test_versioning_settings_retention_validation_and_normalization(
         headers=header,
     )
     assert res.status_code == 200
-    assert res.json()["previous_tree_retention"] == "until_health_gate"
+    assert res.json()["previous_tree_retention"] == "24h"
 
-    for raw, expected in (("until_confirm", "until_confirm"), (24, "24h"), ("48h", "48h")):
+    for raw, expected in (
+        ("until_confirm", "until_confirm"), (24, "24h"), ("48h", "48h"),
+        ("until_health_gate", "until_health_gate"), ("72h", "72h"),
+    ):
         res = await client.put(
             f"/api/v1/servers/{SERVER_ID}/versioning/settings",
             json={"previous_tree_retention": raw},
@@ -2119,6 +2122,8 @@ async def test_versioning_settings_retention_validation_and_normalization(
         )
         assert res.status_code == 200, res.text
         assert res.json()["previous_tree_retention"] == expected
+        saved = await client.get(f"/api/v1/servers/{SERVER_ID}/versioning/settings", headers=header)
+        assert saved.json()["previous_tree_retention"] == expected
 
     for bad in (0, 169, "invalid"):
         res = await client.put(
