@@ -10,7 +10,7 @@ const backendWs = `ws://localhost:${backendPort}`;
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
-    emptyOutDir: false,
+    emptyOutDir: true,
   },
   resolve: {
     alias: {
