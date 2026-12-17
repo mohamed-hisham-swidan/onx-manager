@@ -3466,8 +3466,12 @@ async def test_branch_console_persistent_client(
 ) -> None:
     from app.core.exceptions import InfrastructureError
     from app.modules.monitoring.infrastructure.collector import MetricsCollector
+    from app.modules.versioning.domain import port_sets
     from app.modules.versioning.infrastructure import branch_runtime_service as runtimes
 
+    posix = SimpleNamespace(name="posix")
+    monkeypatch.setattr(port_sets, "os", posix)
+    monkeypatch.setattr(runtimes, "os", posix)
     runtime = SimpleNamespace(
         id="runtime-1",
         server_id="server",
@@ -3490,7 +3494,6 @@ async def test_branch_console_persistent_client(
     )
     service._rcon_credentials[runtime.id] = ("127.0.0.1", 25601, "first")
     with (
-        patch.object(runtimes, "os", SimpleNamespace(name="posix")),
         patch.object(runtimes, "_teardown_branch_exposure_best_effort"),
         patch.object(runtimes, "_destroy_export_root"),
         patch.object(runtimes.PersistentRCONClient, "send_command", autospec=True) as send,

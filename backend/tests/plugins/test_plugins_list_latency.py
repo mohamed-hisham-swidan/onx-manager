@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import time
 import zipfile
 from pathlib import Path
@@ -68,6 +69,10 @@ from app.modules.versioning.infrastructure.git_repository import (
 )
 from tests.helpers import build_test_app
 
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name != "posix", reason="Advanced plugin tests require POSIX artifact CAS and Git worktrees"
+)
+
 
 def _make_jar(entries: dict[str, bytes | str]) -> bytes:
     buf = io.BytesIO()
@@ -128,6 +133,7 @@ class _FailingHttpResponse:
 
 
 class TestNonBlockingEnrichment:
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_advanced_list_plugins_returns_immediately_when_modrinth_is_slow(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -315,6 +321,7 @@ class TestNegativeCaching:
 
 
 class TestCacheInvalidation:
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_branch_plugin_cache_invalidates_immediately_on_toggle_and_remove(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

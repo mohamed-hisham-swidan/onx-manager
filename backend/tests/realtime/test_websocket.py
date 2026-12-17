@@ -946,10 +946,19 @@ async def test_ws_quiet_session_expires_without_an_inbound_or_outbound_frame() -
         registry, WSAuthenticator(), ChannelAuthorizer(), OfflineMessageBuffer(), WSRateLimiter()
     )
     ws = _QuietWS()
-    await asyncio.wait_for(
-        handler.handle(ws, "u", {"server:read"}, sid="s", auth_expires_at=time.time() + 0.05),
-        timeout=1,
-    )
+    # Advance wall time only once the socket is idle, independent of CI scheduling.
+    deadline = time.time() + 60
+    clock = MagicMock()
+    clock.time.side_effect = lambda: deadline if ws.receiving.is_set() else deadline - 60
+    with (
+        patch("app.websocket.authentication.time", clock),
+        patch("app.websocket.manager.time", clock),
+        patch("app.websocket.handlers.time", clock),
+    ):
+        await asyncio.wait_for(
+            handler.handle(ws, "u", {"server:read"}, sid="s", auth_expires_at=deadline),
+            timeout=1,
+        )
     assert ws.receiving.is_set()
     assert ws.close_details == {"code": 1008, "reason": "Authentication expired"}
     assert ws.sent_bytes == []
