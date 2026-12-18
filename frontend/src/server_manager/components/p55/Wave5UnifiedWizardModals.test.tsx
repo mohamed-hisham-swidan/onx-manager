@@ -1105,6 +1105,10 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       // Advance from Review (Step 2) to Apply / Test (Step 3)
       await user.click(await screen.findByRole("button", { name: "Review changes" }));
 
+      // --forceUpgrade is hidden in default direct mode and revealed in sandbox mode
+      expect(screen.queryByTestId("force-upgrade-world-toggle")).not.toBeInTheDocument();
+      await user.click(await screen.findByTestId("apply-mode-sandbox"));
+
       const checkbox = (await screen.findByTestId(
         "force-upgrade-world-toggle",
       )) as HTMLInputElement;
@@ -1130,7 +1134,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       );
       fwdView.unmount();
 
-      // Downgrade (1.21.4 -> 1.20.4) hides the checkbox cleanly
+      // Downgrade (1.21.4 -> 1.20.4) hides the checkbox cleanly even in sandbox mode
       const downgradePlanned: ServerUpgradeResponse = {
         ...forwardPlanned,
         id: "upg-down-1",
@@ -1161,13 +1165,14 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
         />,
       );
       await user.click(await screen.findByRole("button", { name: "Review changes" }));
+      await user.click(await screen.findByTestId("apply-mode-sandbox"));
       expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
       expect(
         screen.queryByTestId("force-upgrade-world-toggle"),
       ).not.toBeInTheDocument();
       downView.unmount();
 
-      // Same MC version (1.21.4 -> 1.21.4) also hides the checkbox cleanly
+      // Same MC version (1.21.4 -> 1.21.4) also hides the checkbox cleanly even in sandbox mode
       const samePlanned: ServerUpgradeResponse = {
         ...forwardPlanned,
         id: "upg-same-1",
@@ -1198,6 +1203,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
         />,
       );
       await user.click(await screen.findByRole("button", { name: "Review changes" }));
+      await user.click(await screen.findByTestId("apply-mode-sandbox"));
       expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
       expect(
         screen.queryByTestId("force-upgrade-world-toggle"),

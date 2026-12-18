@@ -4558,6 +4558,161 @@ class TestUpgradeMatrixAndMerge:
         restored_kept = {e.path: e for e in restored.entries}["plugins/KeptLegacy.jar"]
         assert restored_kept.kept_by_operator is True
         assert restored_kept.action_label == "kept_current"
+        assert restored_kept.has_compatible_build is False
+
+    @pytest.mark.asyncio
+    async def test_matrix_keep_paths_resolves_pack_and_missing_project_id_blockers(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.modpack_parser import (
+            InstallPlan,
+            InstallPlanFile,
+            ManualDownloadBlocker,
+        )
+
+        cas = ArtifactCas(tmp_path / "cas")
+        orphan_mod = b"orphan-mod-bytes-v1"
+        pack_mod = b"pack-manual-mod-v1"
+        o_sha256, o_sha512, o_sha1 = _hashes(orphan_mod)
+        p_sha256, p_sha512, p_sha1 = _hashes(pack_mod)
+        cas.put_bytes(orphan_mod)
+        cas.put_bytes(pack_mod)
+
+        # 1. Hash-only pipeline: incompatible Modrinth mod with missing src_project_id
+        lockfile_orphan = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="mods/OrphanMod.jar",
+                    sha256=o_sha256,
+                    size=len(orphan_mod),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.MODRINTH,
+                    sha512=o_sha512,
+                    sha1=o_sha1,
+                    project_id=None,
+                    version_id=None,
+                ),
+            ),
+        )
+        client = _FakeModrinth(updates={})
+        blocked_matrix = await build_compatibility_matrix(
+            lockfile_orphan,
+            target_mc="1.21.4",
+            target_loader=LoaderRef(id="fabric", version="0.16.9"),
+            modrinth_client=client,  # type: ignore[arg-type]
+            cas=cas,
+        )
+        assert blocked_matrix.has_blockers is True
+        orphan_entry = blocked_matrix.entries[0]
+        assert orphan_entry.status == MatrixStatus.BLOCKER_NO_TARGET_BUILD
+        assert orphan_entry.has_compatible_build is False
+
+        kept_matrix = await build_compatibility_matrix(
+            lockfile_orphan,
+            target_mc="1.21.4",
+            target_loader=LoaderRef(id="fabric", version="0.16.9"),
+            modrinth_client=client,  # type: ignore[arg-type]
+            cas=cas,
+            keep_paths=["mods/OrphanMod.jar"],
+        )
+        assert kept_matrix.has_blockers is False
+        kept_entry = kept_matrix.entries[0]
+        assert kept_entry.kept_by_operator is True
+        assert kept_entry.is_blocker is False
+        assert kept_entry.has_compatible_build is False
+        restored = CompatibilityMatrix.from_dict(kept_matrix.to_dict())
+        assert restored.has_blockers is False
+        assert restored.entries[0].has_compatible_build is False
+
+        # 2. Pack A -> B short-circuit honors keep_paths for unresolved manual/untrusted blockers
+        lockfile_pack = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="mods/ManualPackMod.jar",
+                    sha256=p_sha256,
+                    size=len(pack_mod),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.CURSEFORGE,
+                    sha512=p_sha512,
+                    sha1=p_sha1,
+                    project_id=None,
+                    version_id=None,
+                ),
+            ),
+        )
+        target_plan = InstallPlan(
+            source="curseforge",
+            project_id="99",
+            version_id="100",
+            version_label="2.0",
+            index_sha256="a" * 64,
+            mc_version="1.21.4",
+            loader_id="fabric",
+            loader_version="0.16.9",
+            files=(
+                InstallPlanFile(
+                    path="mods/ManualPackMod.jar",
+                    sha1=p_sha1,
+                    sha512=p_sha512,
+                    sha256=p_sha256,
+                    size=len(pack_mod),
+                    downloads=("https://untrusted.example.invalid/mod.jar",),
+                    origin=Origin.CURSEFORGE,
+                ),
+            ),
+            manual_blockers=(
+                ManualDownloadBlocker(
+                    path="mods/ManualPackMod.jar",
+                    filename="ManualPackMod.jar",
+                    project_id=99,
+                    file_id=100,
+                    webpage_url="https://example.com/mod",
+                    expected_size=len(pack_mod),
+                    expected_sha1=p_sha1,
+                    expected_sha512=p_sha512,
+                ),
+            ),
+            overrides=(),
+        )
+        pack_kept_matrix = await build_compatibility_matrix(
+            lockfile_pack,
+            target_mc="1.21.4",
+            target_loader=LoaderRef(id="fabric", version="0.16.9"),
+            modrinth_client=client,  # type: ignore[arg-type]
+            cas=cas,
+            target_install_plan=target_plan,
+            keep_paths=["mods/ManualPackMod.jar"],
+        )
+        assert pack_kept_matrix.has_blockers is False
+        pack_entry = {e.path: e for e in pack_kept_matrix.entries}["mods/ManualPackMod.jar"]
+        assert pack_entry.kept_by_operator is True
+        assert pack_entry.is_blocker is False
+
+        # 3. Phantom #optional: entries never contribute to has_blockers
+        phantom = MatrixEntry(
+            path="plugins/ViaVersion.jar#optional:NpvuJQoq",
+            status=MatrixStatus.BLOCKER_NO_TARGET_BUILD,
+            origin="modrinth",
+        )
+        matrix_with_phantom = CompatibilityMatrix(
+            source_mc="1.20.4",
+            target_mc="1.21.4",
+            source_loader=LoaderRef(id="paper", version="1"),
+            target_loader=LoaderRef(id="paper", version="2"),
+            entries=(phantom,),
+        )
+        assert matrix_with_phantom.has_blockers is False
+        assert matrix_with_phantom.blockers == ()
 
     @pytest.mark.asyncio
     async def test_root_server_jar_excluded_and_purpur_native_loader(self, tmp_path: Path) -> None:
@@ -10407,6 +10562,60 @@ async def test_cv20_apply_advanced_preflight_blocks_dirty_worktree_before_backup
             "upg1", server_root=tmp_path, refresh_service=refresh_svc
         )
     refresh_svc.refresh.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_apply_main_upgrade_fails_fast_on_locked_sandbox_worktree_before_download(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = p55_api
+    _use_offline_core_jar(api, monkeypatch)
+    svc = get_operation_service(api.event_bus)
+    lec_key = "fabric/1.21.1/0.16.5/1.0.1"
+    await api.lec_builder.ensure_lec(lec_key)
+    baseline = LockfileV21(
+        format=2,
+        mc="1.20.4",
+        loader=LoaderRef(id="fabric", version="0.16.0"),
+        files=(),
+        base_overrides={},
+    )
+    GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, baseline)
+    LockfileService(api.layout).write(ADV_SERVER_ID, baseline)
+
+    branch_svc = GitBranchService(api.layout)
+    branch_svc.create_branch(ADV_SERVER_ID, api.adv_root, "test")
+    branch_svc.lock_worktree(ADV_SERVER_ID, api.adv_root, "test", reason="runtime:rt-test-1")
+
+    plan = await api.client.post(
+        f"{_ADVANCED}/upgrades/plan",
+        json={
+            "target_mc": "1.21.1",
+            "target_loader_id": "fabric",
+            "target_loader_version": "0.16.5",
+            "target_lec_key": lec_key,
+        },
+        headers=api.headers,
+    )
+    assert plan.status_code == 201, plan.text
+    upg_id = plan.json()["id"]
+
+    prepare_spy = AsyncMock(side_effect=AssertionError("prepare must not run when locked"))
+    apply_spy = AsyncMock(side_effect=AssertionError("apply must not run when locked"))
+    monkeypatch.setattr(ModpackUpgradeService, "prepare_advanced_upgrade_branch", prepare_spy)
+    monkeypatch.setattr(ModpackUpgradeService, "apply_advanced_upgrade_to_live", apply_spy)
+
+    apply_res = await api.client.post(
+        f"{_ADVANCED}/upgrades/{upg_id}/apply",
+        json={"async_mode": True},
+        headers=api.headers,
+    )
+    assert apply_res.status_code == 409, apply_res.text
+    assert "Stop running branch sandbox(es) before updating main: test" in apply_res.text
+    prepare_spy.assert_not_awaited()
+    apply_spy.assert_not_awaited()
+    ops = await svc.list_operations(target_type="server", target_id=ADV_SERVER_ID)
+    assert [op for op in ops if op.type == "SERVER_UPGRADE"] == []
 
 
 @pytest.mark.asyncio

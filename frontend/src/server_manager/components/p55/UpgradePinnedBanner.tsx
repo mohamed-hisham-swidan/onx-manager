@@ -550,7 +550,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                   : "bg-status-info-bg text-status-info"
               }`}
             >
-              <Icon name={needsAttention ? "alert" : "restart"} size={18} />
+              <Icon name={needsAttention ? "alert" : "version-switch"} size={18} />
             </span>
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -680,7 +680,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     data-testid="banner-resume-upgrade-btn"
                     size="sm"
                     variant={canApplyDirect ? "secondary" : "primary"}
-                    icon="restart"
+                    icon="version-switch"
                     onClick={() => navigate(changeVersionUrl)}
                   >
                     {active.status === "planned" ? "Review plan" : "Resume"}

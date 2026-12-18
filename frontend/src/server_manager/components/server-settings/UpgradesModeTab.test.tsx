@@ -141,4 +141,13 @@ describe("UpgradesModeTab change-version deep link", () => {
     expect(screen.queryByTestId("change-version-modal")).not.toBeInTheDocument();
     expect(consumed).toHaveBeenCalledTimes(1);
   });
+
+  it("renders the version-switch icon on the Change Version card heading and button", () => {
+    renderTab();
+    const card = screen.getByTestId("server-version-loader-card");
+    const btn = screen.getByTestId("open-change-version-btn");
+    expect(card.querySelectorAll('path[d="m21 16-4 4-4-4"]')).toHaveLength(2);
+    expect(btn.querySelector('path[d="m21 16-4 4-4-4"]')).toBeInTheDocument();
+    expect(btn.querySelector('path[d="M3 3v5h5"]')).not.toBeInTheDocument();
+  });
 });

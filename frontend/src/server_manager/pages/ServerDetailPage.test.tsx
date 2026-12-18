@@ -114,9 +114,21 @@ let mockBranchContext: {
   selectedDataTemplateId: string;
   setSelectedDataTemplateId: ReturnType<typeof vi.fn>;
 } | null = null;
+let mockBranchRuntimeData: {
+  runtime_status: string;
+  worktree_locked?: boolean;
+  container_provisioned?: boolean;
+} | null = null;
 
 vi.mock("@/server_manager/context/ServerBranchContext", () => ({
   useServerBranchContext: vi.fn(() => mockBranchContext),
+}));
+
+vi.mock("@/server_manager/hooks/useVersioning", () => ({
+  useBranchRuntimeQuery: vi.fn(() => ({
+    data: mockBranchRuntimeData,
+    dataUpdatedAt: 0,
+  })),
 }));
 
 vi.mock("@/server_manager/components/ServerConsole", () => ({
@@ -201,6 +213,7 @@ describe("ServerDetailPage", () => {
     mockMetricsData = null;
     mockExposureData = null;
     mockBranchContext = null;
+    mockBranchRuntimeData = null;
     subscribeChannelsMock.mockClear();
     unsubscribeChannelsMock.mockClear();
   });
@@ -731,6 +744,46 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("starting-monitor-inline")).toBeInTheDocument();
     expect(screen.queryByTestId("starting-monitor-banner")).not.toBeInTheDocument();
     expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:00 / 10:00");
+  });
+
+  it("uses the version-switch icon and disables Change Version on a locked working branch while keeping main enabled", () => {
+    mockBranchContext = {
+      branch: "test",
+      gitBacked: true,
+      isMainBranch: false,
+      isReadOnly: false,
+      setBranch: vi.fn(),
+      selectedDataTemplateId: "",
+      setSelectedDataTemplateId: vi.fn(),
+    };
+    mockBranchRuntimeData = {
+      runtime_status: "stopped",
+      worktree_locked: true,
+      container_provisioned: true,
+    };
+
+    const { unmount } = renderPage("srv-1");
+    const lockedBtn = screen.getByTestId("detail-open-safe-upgrade-wizard-btn");
+    expect(lockedBtn).toBeDisabled();
+    expect(lockedBtn).toHaveAttribute(
+      "title",
+      expect.stringMatching(/worktree is locked/i),
+    );
+    expect(lockedBtn.querySelector('path[d="m21 16-4 4-4-4"]')).toBeInTheDocument();
+    expect(lockedBtn.querySelector('path[d="M3 3v5h5"]')).not.toBeInTheDocument();
+    unmount();
+
+    mockBranchContext = {
+      branch: "main",
+      gitBacked: true,
+      isMainBranch: true,
+      isReadOnly: false,
+      setBranch: vi.fn(),
+      selectedDataTemplateId: "",
+      setSelectedDataTemplateId: vi.fn(),
+    };
+    renderPage("srv-1");
+    expect(screen.getByTestId("detail-open-safe-upgrade-wizard-btn")).toBeEnabled();
   });
 
 });

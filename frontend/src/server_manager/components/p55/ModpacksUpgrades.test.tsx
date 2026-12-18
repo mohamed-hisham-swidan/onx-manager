@@ -45,6 +45,7 @@ const mockApi = {
   stopBranchRun: vi.fn(),
   destroyBranchRun: vi.fn(),
   deleteServerBranch: vi.fn(),
+  getServerBranches: vi.fn(),
   getServerExposure: vi.fn(),
 };
 
@@ -75,6 +76,7 @@ function renderWithProviders(ui: React.ReactElement) {
 
 function resetApi() {
   for (const fn of Object.values(mockApi)) fn.mockReset();
+  mockApi.getServerBranches.mockResolvedValue([]);
   mockApi.getMe.mockResolvedValue({
     user_id: "admin-1",
     email: "admin@example.com",
@@ -1386,6 +1388,7 @@ describe("SafeUpgradeWizardModal", () => {
     await screen.findByTestId("upgrade-compatibility-matrix");
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
+    await user.click(screen.getByTestId("apply-mode-sandbox"));
     const prepare = screen.getByTestId("prepare-upgrade-test-btn");
     expect(prepare).toHaveTextContent(
       "Test in sandbox",
@@ -1407,6 +1410,7 @@ describe("SafeUpgradeWizardModal", () => {
       screen.getByText("game 25570 · rcon 25575"),
     ).toBeInTheDocument();
 
+    await user.click(screen.getByTestId("apply-mode-direct"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
     await waitFor(() =>
       expect(mockApi.applyServerUpgrade).toHaveBeenCalledTimes(1),
@@ -2122,11 +2126,13 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await screen.findByTestId("upgrade-compatibility-matrix");
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
+    await user.click(screen.getByTestId("apply-mode-sandbox"));
     await user.click(screen.getByTestId("prepare-upgrade-test-btn"));
     const prepareBanner = await screen.findByTestId("upgrade-error-banner");
     expect(prepareBanner).toHaveTextContent("No changes to commit");
     expect(prepareBanner).toHaveTextContent(/fresh plan/i);
 
+    await user.click(screen.getByTestId("apply-mode-direct"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
     const banners = await screen.findAllByTestId("upgrade-error-banner");
     expect(
@@ -3022,5 +3028,217 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await waitFor(() => expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"));
     expect(screen.queryByTestId("upgrade-pinned-banner")).not.toBeInTheDocument();
     expect(screen.queryByTestId("upgrade-outcome-banner")).not.toBeInTheDocument();
+  });
+
+  it("renders two-button Keep/Exclude defaulting to Exclude for incompatible rows, keeps 2-button mode after re-plan, and ignores phantom optional blockers", async () => {
+    const user = userEvent.setup();
+    const incompatibleOnlyMatrix: CompatibilityMatrixPayload = {
+      ...CLEAN_MATRIX,
+      entries: [
+        WARNING_ENTRY,
+        BROKEN_ENTRY,
+        {
+          ...BROKEN_ENTRY,
+          path: "plugins/ViaVersion.jar#optional:NpvuJQoq",
+          status: "blocker: no_target_build",
+          is_blocker: true,
+        },
+      ],
+      excluded_paths: [],
+      kept_paths: [],
+      has_blockers: true,
+      blockers_count: 2,
+    };
+    const replannedExcludedMatrix: CompatibilityMatrixPayload = {
+      ...CLEAN_MATRIX,
+      entries: [
+        WARNING_ENTRY,
+        {
+          ...BROKEN_ENTRY,
+          status: "remove",
+          excluded_by_operator: true,
+          action_label: "excluded",
+          has_compatible_build: false,
+          is_blocker: false,
+        },
+      ],
+      excluded_paths: ["mods/BrokenMod.jar"],
+      kept_paths: [],
+      has_blockers: false,
+      blockers_count: 0,
+    };
+    const replannedKeptMatrix: CompatibilityMatrixPayload = {
+      ...CLEAN_MATRIX,
+      entries: [
+        WARNING_ENTRY,
+        {
+          ...BROKEN_ENTRY,
+          status: "carried",
+          kept_by_operator: true,
+          action_label: "kept_current",
+          has_compatible_build: false,
+          is_blocker: false,
+        },
+      ],
+      excluded_paths: [],
+      kept_paths: ["mods/BrokenMod.jar"],
+      has_blockers: false,
+      blockers_count: 0,
+    };
+
+    mockApi.planServerUpgrade
+      .mockResolvedValueOnce({
+        ...UPGRADE_BASE,
+        mode: "advanced",
+        matrix: incompatibleOnlyMatrix,
+        status: "blocked",
+      })
+      .mockResolvedValueOnce({
+        ...UPGRADE_BASE,
+        mode: "advanced",
+        matrix: replannedKeptMatrix,
+        status: "planned",
+      })
+      .mockResolvedValueOnce({
+        ...UPGRADE_BASE,
+        mode: "advanced",
+        matrix: replannedExcludedMatrix,
+        status: "planned",
+      });
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="fabric"
+        currentMc="1.20.4"
+      />,
+    );
+
+    const targetMc = screen.getByLabelText("Target Minecraft");
+    await user.clear(targetMc);
+    await user.type(targetMc, "1.21.4");
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+
+    await screen.findByTestId("upgrade-compatibility-matrix");
+
+    // Modal header uses the dedicated version-switch icon, not the retry/restart icon
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelector('path[d="m21 16-4 4-4-4"]')).toBeInTheDocument();
+
+    // Incompatible row renders ONLY Keep and Exclude (no Auto), and defaults to Exclude
+    expect(
+      screen.queryByTestId("auto-entry-mods/BrokenMod.jar"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("keep-entry-mods/BrokenMod.jar"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("exclude-entry-mods/BrokenMod.jar"),
+    ).toBeInTheDocument();
+    // Compatible/custom row still renders Auto
+    expect(
+      screen.getByTestId("auto-entry-mods/UnresolvedLib.jar"),
+    ).toBeInTheDocument();
+    // Phantom #optional: row is hidden and does NOT disable Review changes
+    expect(
+      screen.queryByTestId("matrix-row-plugins/ViaVersion.jar#optional:NpvuJQoq"),
+    ).not.toBeInTheDocument();
+
+    const continueBtn = screen.getByTestId("continue-upgrade-btn");
+    expect(continueBtn).toBeEnabled();
+
+    // Toggle to Keep and recheck -> stays in 2-button mode (no Auto)
+    await user.click(screen.getByTestId("keep-entry-mods/BrokenMod.jar"));
+    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
+    await waitFor(() =>
+      expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
+        "srv-p55",
+        expect.objectContaining({ keep_paths: ["mods/BrokenMod.jar"], excluded_paths: [] }),
+      ),
+    );
+    expect(
+      screen.queryByTestId("auto-entry-mods/BrokenMod.jar"),
+    ).not.toBeInTheDocument();
+
+    // Switch back to Exclude and click Review changes -> re-plans and advances straight to Step 3
+    await user.click(screen.getByTestId("exclude-entry-mods/BrokenMod.jar"));
+    await user.click(screen.getByTestId("continue-upgrade-btn"));
+    expect(await screen.findByTestId("main-upgrade-apply-card")).toBeInTheDocument();
+  });
+
+  it("renders unified single-card Step 3 with running-sandbox warning that disables direct main update while keeping sandbox mode enabled", async () => {
+    const user = userEvent.setup();
+    mockApi.getServerBranches.mockResolvedValue([
+      { name: "main", runtime_status: "running", worktree_locked: false },
+      { name: "test", runtime_status: "running", worktree_locked: true },
+    ]);
+    mockApi.planServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      mode: "advanced",
+      source_mc: "1.20.4",
+      target_mc: "1.21.4",
+      matrix: CLEAN_MATRIX,
+      status: "planned",
+    });
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="fabric"
+        currentMc="1.20.4"
+      />,
+    );
+
+    const targetMc = screen.getByLabelText("Target Minecraft");
+    await user.clear(targetMc);
+    await user.type(targetMc, "1.21.4");
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+    await screen.findByTestId("upgrade-compatibility-matrix");
+    await user.click(screen.getByTestId("continue-upgrade-btn"));
+
+    // Compact summary strip + unified single Apply card
+    expect(await screen.findByTestId("step3-plan-summary-strip")).toHaveTextContent(
+      /Branch: main/,
+    );
+    expect(screen.getByTestId("main-upgrade-apply-card")).toBeInTheDocument();
+    expect(screen.queryByTestId("force-upgrade-world-toggle")).not.toBeInTheDocument();
+
+    // Default direct mode warns about running sandbox "test" and disables direct apply
+    const warning = await screen.findByTestId("main-sandbox-lock-warning");
+    expect(warning).toHaveTextContent(/Stop running sandbox test before updating main directly/i);
+    expect(screen.getByTestId("apply-upgrade-live-btn")).toBeDisabled();
+
+    // Switching to sandbox mode hides the direct warning, reveals --forceUpgrade, and enables Test in sandbox
+    await user.click(screen.getByTestId("apply-mode-sandbox"));
+    expect(screen.queryByTestId("main-sandbox-lock-warning")).not.toBeInTheDocument();
+    expect(screen.getByTestId("force-upgrade-world-toggle")).toBeInTheDocument();
+    expect(screen.getByTestId("prepare-upgrade-test-btn")).toBeEnabled();
+  });
+
+  it("uses the version-switch icon on UpgradePinnedBanner in-progress banner and resume button", async () => {
+    mockApi.listServerUpgrades.mockResolvedValueOnce({
+      server_id: "srv-p55",
+      items: [],
+      active_upgrade: {
+        ...UPGRADE_BASE,
+        status: "planned",
+        target_mc: "1.21.4",
+      },
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+
+    const banner = await screen.findByTestId("upgrade-pinned-banner");
+    const resumeBtn = screen.getByTestId("banner-resume-upgrade-btn");
+    expect(banner.querySelectorAll('path[d="m21 16-4 4-4-4"]').length).toBeGreaterThanOrEqual(2);
+    expect(resumeBtn.querySelector('path[d="m21 16-4 4-4-4"]')).toBeInTheDocument();
   });
 });

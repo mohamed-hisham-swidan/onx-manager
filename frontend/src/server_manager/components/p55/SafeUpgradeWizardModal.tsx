@@ -410,6 +410,105 @@ function filterPhantomOptionalEntries(
   return entries.filter((entry) => !isPhantomOptionalEntry(entry));
 }
 
+function hasVisibleBlockers(
+  matrix: CompatibilityMatrixPayload | null | undefined,
+): boolean {
+  if (!matrix) return false;
+  return filterPhantomOptionalEntries(matrix.entries ?? []).some(
+    (entry) => entry.is_blocker,
+  );
+}
+
+function isAddonEntryPath(path: string): boolean {
+  return path.startsWith("mods/") || path.startsWith("plugins/");
+}
+
+function isIncompatibleAddonEntry(
+  entry: MatrixEntryItem,
+  knownIncompatible?: ReadonlySet<string>,
+): boolean {
+  if (!isAddonEntryPath(entry.path)) return false;
+  if (entry.status === "blocker: no_target_build") return true;
+  if (entry.has_compatible_build === false) return true;
+  if (knownIncompatible?.has(entry.path)) return true;
+  return false;
+}
+
+function collectIncompatiblePaths(entries: MatrixEntryItem[]): string[] {
+  return entries
+    .filter(
+      (entry) =>
+        isAddonEntryPath(entry.path) &&
+        (entry.status === "blocker: no_target_build" ||
+          entry.has_compatible_build === false),
+    )
+    .map((entry) => entry.path);
+}
+
+function applyDefaultIncompatibleExclusions(
+  matrix: CompatibilityMatrixPayload | null | undefined,
+  baseExcluded: string[],
+  baseKept: string[],
+): string[] {
+  if (!matrix) return baseExcluded;
+  const keptSet = new Set(baseKept);
+  const nextExcluded = new Set(baseExcluded);
+  for (const entry of filterPhantomOptionalEntries(matrix.entries ?? [])) {
+    if (
+      isAddonEntryPath(entry.path) &&
+      entry.status === "blocker: no_target_build" &&
+      !entry.kept_by_operator &&
+      !entry.excluded_by_operator &&
+      !keptSet.has(entry.path)
+    ) {
+      nextExcluded.add(entry.path);
+    }
+  }
+  return Array.from(nextExcluded);
+}
+
+function isBlockerLocallyResolved(
+  entry: MatrixEntryItem,
+  excludedPaths: string[],
+  keepPaths: string[],
+): boolean {
+  if (!entry.is_blocker) return true;
+  if (entry.manual_blocker?.resolved) return true;
+  if (excludedPaths.includes(entry.path)) return true;
+  if (keepPaths.includes(entry.path) && !entry.manual_blocker) return true;
+  return false;
+}
+
+function describeRemainingBlockers(
+  matrix: CompatibilityMatrixPayload | null | undefined,
+): string {
+  const blockers = filterPhantomOptionalEntries(matrix?.entries ?? []).filter(
+    (entry) => entry.is_blocker,
+  );
+  const depBlockers = blockers.filter(
+    (entry) =>
+      entry.status === "blocker: missing_dependency" ||
+      entry.status === "blocker: missing_transitive_dependency",
+  );
+  if (depBlockers.length > 0) {
+    const details = depBlockers
+      .slice(0, 3)
+      .map((entry) =>
+        entry.detail ? `${entry.path} (${entry.detail})` : entry.path,
+      )
+      .join("; ");
+    return `Required dependency blockers remain: ${details}. Keep the required dependency or exclude the dependent add-on.`;
+  }
+  if (blockers.length > 0) {
+    const names = blockers
+      .slice(0, 3)
+      .map((entry) => entry.path)
+      .join(", ");
+    return `Compatibility blockers remain for ${names}. Resolve them before continuing.`;
+  }
+  return "Compatibility blockers remain. Resolve them before continuing.";
+}
+
 function recomputeMatrix(
   matrix: CompatibilityMatrixPayload,
   entries: MatrixEntryItem[],
@@ -577,10 +676,9 @@ function SafeUpgradeWizardModalInner({
 
   const branchesQuery = useQuery({
     queryKey: queryKeys.versioning.branches(serverId),
-    queryFn: async () => api.getServerBranches?.(serverId) ?? [],
+    queryFn: async () => (await api.getServerBranches?.(serverId)) ?? [],
     enabled:
-      isGitAdvanced &&
-      activeBranch !== "main" &&
+      serverMode === "advanced" &&
       typeof api.getServerBranches === "function" &&
       Boolean(serverId),
     staleTime: 10_000,
@@ -593,6 +691,21 @@ function SafeUpgradeWizardModalInner({
       (activeBranchInfo.runtime_status === "running" ||
         activeBranchInfo.runtime_status === "starting" ||
         activeBranchInfo.worktree_locked),
+  );
+  const blockingSandboxBranches = useMemo(
+    () =>
+      (branchesQuery.data ?? [])
+        .filter(
+          (b) =>
+            b.name !== "main" &&
+            Boolean(
+              b.worktree_locked ||
+                b.runtime_status === "running" ||
+                b.runtime_status === "starting",
+            ),
+        )
+        .map((b) => b.name),
+    [branchesQuery.data],
   );
 
   const initialLoader = useMemo(
@@ -677,6 +790,13 @@ function SafeUpgradeWizardModalInner({
   const [upgrade, setUpgrade] = useState<ServerUpgradeResponse | null>(null);
   const [excludedPaths, setExcludedPaths] = useState<string[]>([]);
   const [keepPaths, setKeepPaths] = useState<string[]>([]);
+  const [incompatiblePaths, setIncompatiblePaths] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [mainApplyMode, setMainApplyMode] = useState<"direct" | "sandbox">(
+    "direct",
+  );
+  const [showStep3PathDetails, setShowStep3PathDetails] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [isPlanning, setIsPlanning] = useState(false);
 
@@ -758,8 +878,18 @@ function SafeUpgradeWizardModalInner({
         setTargetLoaderId(activeRun.target_loader_id as P55LoaderId);
       }
       setTargetLoaderVersion(activeRun.target_loader_version);
-      setExcludedPaths(activeRun.matrix?.excluded_paths ?? []);
-      setKeepPaths(activeRun.matrix?.kept_paths ?? []);
+      const hydratedEntries = filterPhantomOptionalEntries(
+        activeRun.matrix?.entries ?? [],
+      );
+      const hydratedKept = activeRun.matrix?.kept_paths ?? [];
+      const hydratedExcluded = applyDefaultIncompatibleExclusions(
+        activeRun.matrix,
+        activeRun.matrix?.excluded_paths ?? [],
+        hydratedKept,
+      );
+      setIncompatiblePaths(new Set(collectIncompatiblePaths(hydratedEntries)));
+      setExcludedPaths(hydratedExcluded);
+      setKeepPaths(hydratedKept);
       if (activeRun.operation_id && activeRun.status === "applying") {
         setActiveOperationId(activeRun.operation_id);
       }
@@ -774,7 +904,7 @@ function SafeUpgradeWizardModalInner({
         activeRun.status === "ready" ||
         activeRun.status === "applying" ||
         Boolean(activeRun.error_message) ||
-        (savedStep === 3 && !activeRun.matrix?.has_blockers)
+        (savedStep === 3 && !hasVisibleBlockers(activeRun.matrix))
       ) {
         setStep(3);
       } else {
@@ -966,7 +1096,14 @@ function SafeUpgradeWizardModalInner({
     () => filterPhantomOptionalEntries(matrix?.entries ?? []),
     [matrix?.entries],
   );
-  const hasBlockers = entries.some((entry) => entry.is_blocker);
+  const hasBlockers = useMemo(() => hasVisibleBlockers(matrix), [matrix]);
+  const hasUnresolvedBlockers = useMemo(
+    () =>
+      entries.some(
+        (entry) => !isBlockerLocallyResolved(entry, excludedPaths, keepPaths),
+      ),
+    [entries, excludedPaths, keepPaths],
+  );
   const needsResolution = upgrade?.status === "needs_resolution";
   const planMatchesTarget = upgrade?.target_mc === targetMc.trim() && upgrade.target_loader_id === targetLoaderId;
   const downgradeDetail = planMatchesTarget ? matrix?.downgrade_world_and_config_warning : null;
@@ -1124,6 +1261,9 @@ function SafeUpgradeWizardModalInner({
     setActiveOperationId(null);
     setExcludedPaths([]);
     setKeepPaths([]);
+    setIncompatiblePaths(new Set());
+    setMainApplyMode("direct");
+    setShowStep3PathDetails(false);
     setConflictChoices({});
     setPlanError(null);
     setPrepareError(null);
@@ -1170,8 +1310,20 @@ function SafeUpgradeWizardModalInner({
       setStartedFresh(false);
       setHydratedRunId(response.id);
       setUpgrade(response);
-      setExcludedPaths(response.matrix?.excluded_paths ?? excludedPaths);
-      setKeepPaths(response.matrix?.kept_paths ?? keepPaths);
+      const plannedEntries = filterPhantomOptionalEntries(
+        response.matrix?.entries ?? [],
+      );
+      const nextKept = response.matrix?.kept_paths ?? keepPaths;
+      const nextExcluded = applyDefaultIncompatibleExclusions(
+        response.matrix,
+        response.matrix?.excluded_paths ?? excludedPaths,
+        nextKept,
+      );
+      setIncompatiblePaths(new Set(collectIncompatiblePaths(plannedEntries)));
+      setExcludedPaths(nextExcluded);
+      setKeepPaths(nextKept);
+      setMainApplyMode("direct");
+      setShowStep3PathDetails(false);
       setMatrixFilter("all");
       setStep(2);
       invalidateUpgradeQueries();
@@ -1202,8 +1354,21 @@ function SafeUpgradeWizardModalInner({
         version_types: effectiveVersionTypes,
       });
       setUpgrade(response);
-      setExcludedPaths(response.matrix?.excluded_paths ?? excludedPaths);
-      setKeepPaths(response.matrix?.kept_paths ?? keepPaths);
+      const refreshedEntries = filterPhantomOptionalEntries(
+        response.matrix?.entries ?? [],
+      );
+      const nextIncompatible = collectIncompatiblePaths(refreshedEntries);
+      if (nextIncompatible.length > 0) {
+        setIncompatiblePaths((prev) => new Set([...prev, ...nextIncompatible]));
+      }
+      const nextKept = response.matrix?.kept_paths ?? keepPaths;
+      const nextExcluded = applyDefaultIncompatibleExclusions(
+        response.matrix,
+        response.matrix?.excluded_paths ?? excludedPaths,
+        nextKept,
+      );
+      setExcludedPaths(nextExcluded);
+      setKeepPaths(nextKept);
       invalidateUpgradeQueries();
       return response;
     } catch (error) {
@@ -1225,15 +1390,13 @@ function SafeUpgradeWizardModalInner({
     if (matrixSelectionDirty) {
       const refreshed = await handleReevaluate();
       if (!refreshed) return;
-      if (refreshed.matrix?.has_blockers) {
-        setPlanError(
-          "Compatibility blockers remain. Resolve them before continuing.",
-        );
+      if (hasVisibleBlockers(refreshed.matrix)) {
+        setPlanError(describeRemainingBlockers(refreshed.matrix));
         return;
       }
       writeSavedUpgradeStep(refreshed.id, 3);
     } else if (hasBlockers) {
-      setPlanError("Resolve all compatibility blockers before continuing.");
+      setPlanError(describeRemainingBlockers(matrix));
       return;
     } else if (upgrade) {
       writeSavedUpgradeStep(upgrade.id, 3);
@@ -1877,7 +2040,7 @@ function SafeUpgradeWizardModalInner({
             icon="chevron-right"
             iconPosition="right"
             loading={isPlanning}
-            disabled={hasBlockers && !matrixSelectionDirty}
+            disabled={hasUnresolvedBlockers}
             onClick={() => void handleContinueToApply()}
           >
             Review changes
@@ -2063,11 +2226,17 @@ function SafeUpgradeWizardModalInner({
       </div>
     );
 
+  const isAdvancedMainStep3 =
+    effectiveStep === 3 &&
+    Boolean(upgrade) &&
+    serverMode === "advanced" &&
+    upgradeTargetsMain;
+
   return (
     <LifecycleWizardModal
       open
       onClose={onClose}
-      icon="restart"
+      icon="version-switch"
       title="Change Version"
       subtitle={`${serverName} · ${serverMode === "simple" ? "Simple Mode · Live server" : activeBranch === "main" ? "Production (main)" : `Sandbox (${activeBranch})`} · Minecraft ${currentMc ?? "unknown"} → ${effectiveStep === 1 ? targetMc || "…" : upgrade?.target_mc ?? targetMc}`}
       steps={UPGRADE_WIZARD_STEPS}
@@ -2079,7 +2248,7 @@ function SafeUpgradeWizardModalInner({
       {/* Active plan bar */}
       {upgrade &&
         !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) &&
-        effectiveStep < 4 && !isOperationInFlight && (
+        effectiveStep < 4 && !isOperationInFlight && !isAdvancedMainStep3 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
@@ -2102,7 +2271,7 @@ function SafeUpgradeWizardModalInner({
         )}
 
       {/* Shared Target Context Banner across Steps 1, 2, 3 */}
-      {effectiveStep < 4 && (
+      {effectiveStep < 4 && !isAdvancedMainStep3 && (
         <TargetContextBanner
           serverMode={serverMode}
           branch={activeBranch}
@@ -2167,6 +2336,7 @@ function SafeUpgradeWizardModalInner({
                 onChange={(event) => {
                   setTargetMc(event.target.value);
                   setTargetLoaderVersion("latest");
+                  setIncompatiblePaths(new Set());
                 }}
                 placeholder={availableMcVersions[0] ?? "1.21.4"}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
@@ -2194,6 +2364,7 @@ function SafeUpgradeWizardModalInner({
                   const nextLoader = event.target.value as P55LoaderId;
                   setTargetLoaderId(nextLoader);
                   setTargetLoaderVersion(defaultLoaderVersionFor(nextLoader));
+                  setIncompatiblePaths(new Set());
                 }}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
               >
@@ -2300,7 +2471,7 @@ function SafeUpgradeWizardModalInner({
             </div>
             {downgradeNotice}
 
-          {matrix?.has_blockers && (
+          {hasUnresolvedBlockers && (
             <Banner
               variant="danger"
               title="Compatibility blockers found"
@@ -2347,7 +2518,7 @@ function SafeUpgradeWizardModalInner({
           </div>
 
           {/* Spacious Responsive Matrix Rows (Blockers Hoisted First) */}
-            <p className="text-sm text-text-secondary">Auto follows the compatibility plan. Keep uses the existing JAR. Exclude removes it from the target.</p>
+            <p className="text-sm text-text-secondary">Compatible items support Auto, Keep, or Exclude. Incompatible items default to Exclude, or choose Keep at your own risk.</p>
             <fieldset disabled={isPlanning} className="min-w-0 divide-y divide-border-subtle">
             {filteredEntries.length === 0 ? (
               <p className="px-4 py-5 text-center text-xs text-text-muted">
@@ -2356,16 +2527,22 @@ function SafeUpgradeWizardModalInner({
             ) : (
               filteredEntries.map((entry) => {
                 const badge = resolveActionBadge(entry);
-                const isAddon =
-                  entry.path.startsWith("mods/") ||
-                  entry.path.startsWith("plugins/");
+                const isAddon = isAddonEntryPath(entry.path);
+                const isIncompatible = isIncompatibleAddonEntry(
+                  entry,
+                  incompatiblePaths,
+                );
                 const isKept = keepPaths.includes(entry.path);
                 const isExcluded = excludedPaths.includes(entry.path);
-                const currentAction: "auto" | "keep" | "exclude" = isExcluded
-                  ? "exclude"
-                  : isKept
+                const currentAction: "auto" | "keep" | "exclude" = isIncompatible
+                  ? isKept
                     ? "keep"
-                    : "auto";
+                    : "exclude"
+                  : isExcluded
+                    ? "exclude"
+                    : isKept
+                      ? "keep"
+                      : "auto";
 
                 return (
                   <div
@@ -2407,19 +2584,21 @@ function SafeUpgradeWizardModalInner({
                         aria-label={`Action for ${entry.path}`}
                         className="inline-flex shrink-0 flex-nowrap gap-0.5 self-start sm:self-center rounded-lg border border-border-subtle bg-surface-muted p-0.5 text-[11px] font-medium"
                       >
-                        <button
-                          type="button"
-                          data-testid={`auto-entry-${entry.path}`}
-                          title="Automatic — update to a compatible version"
-                          onClick={() => setEntryMode(entry.path, "auto")}
-                          className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
-                            currentAction === "auto"
-                              ? "bg-surface-card text-text-primary shadow-2xs"
-                              : "text-text-muted hover:text-text-primary"
-                          }`}
-                        >
-                          Auto
-                        </button>
+                        {!isIncompatible && (
+                          <button
+                            type="button"
+                            data-testid={`auto-entry-${entry.path}`}
+                            title="Automatic — update to a compatible version"
+                            onClick={() => setEntryMode(entry.path, "auto")}
+                            className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
+                              currentAction === "auto"
+                                ? "bg-surface-card text-text-primary shadow-2xs"
+                                : "text-text-muted hover:text-text-primary"
+                            }`}
+                          >
+                            Auto
+                          </button>
+                        )}
                         <button
                           type="button"
                           data-testid={`keep-entry-${entry.path}`}
@@ -2541,7 +2720,7 @@ function SafeUpgradeWizardModalInner({
       {effectiveStep === 3 && upgrade && (
         <div className="space-y-4">
             {(!isOperationInFlight || isApplying) && <>
-            {(keepPaths.length > 0 || excludedPaths.length > 0) && (
+            {!isAdvancedMainStep3 && (keepPaths.length > 0 || excludedPaths.length > 0) && (
               <div className="text-sm text-text-secondary wrap-anywhere">
                 {keepPaths.length > 0 && <p>Keep: {keepPaths.join(", ")}</p>}
                 {excludedPaths.length > 0 && <p>Exclude: {excludedPaths.join(", ")}</p>}
@@ -2692,21 +2871,156 @@ function SafeUpgradeWizardModalInner({
           {serverMode === "advanced" ? (
             <div className="space-y-4">
               {upgradeTargetsMain ? (
-                <>
+                <div className="space-y-3">
+                  {/* Compact single-row plan strip */}
                   <div
-                    data-testid="main-upgrade-test-card"
-                    className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                    data-testid="step3-plan-summary-strip"
+                    className="rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2.5 text-xs space-y-2"
                   >
-                    <div>
-                      <h4 className="text-sm font-bold text-text-primary">
-                        Test Sandbox (Optional)
-                      </h4>
-                      <p className="text-xs text-text-muted">
-                        Create an isolated branch and test container on separate ports before touching main.
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="inline-flex items-center gap-1 font-semibold text-text-primary">
+                          <Icon name="version-branch" size={13} className="text-text-muted" />
+                          Branch: main
+                        </span>
+                        <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
+                          {formatUpgradeStatus(upgrade.status)}
+                        </span>
+                        <span className="text-text-secondary tabular-nums">
+                          {[
+                            `${matrixCounts.updates} ${matrixCounts.updates === 1 ? "update" : "updates"}`,
+                            keepPaths.length > 0 ? `${keepPaths.length} kept` : null,
+                            excludedPaths.length > 0 ? `${excludedPaths.length} excluded` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                        {(keepPaths.length > 0 || excludedPaths.length > 0) && (
+                          <button
+                            type="button"
+                            data-testid="step3-toggle-path-details-btn"
+                            onClick={() => setShowStep3PathDetails((prev) => !prev)}
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-text-accent hover:underline cursor-pointer"
+                          >
+                            <span>{showStep3PathDetails ? "Hide details" : "Details"}</span>
+                            <Icon
+                              name={showStep3PathDetails ? "chevron-up" : "chevron-down"}
+                              size={12}
+                            />
+                          </button>
+                        )}
+                      </div>
+                      {!isOperationInFlight && (
+                        <Button
+                          type="button"
+                          data-testid="start-fresh-upgrade-btn"
+                          size="sm"
+                          variant="ghost"
+                          icon="restart"
+                          disabled={isOperationInFlight || isPlanning}
+                          onClick={() => handleStartFresh()}
+                        >
+                          Start Fresh
+                        </Button>
+                      )}
+                    </div>
+                    {showStep3PathDetails &&
+                      (keepPaths.length > 0 || excludedPaths.length > 0) && (
+                        <div className="border-t border-border-subtle pt-2 text-xs text-text-secondary space-y-1 wrap-anywhere">
+                          {keepPaths.length > 0 && (
+                            <p>
+                              <span className="font-medium text-text-primary">Keep:</span>{" "}
+                              {keepPaths.join(", ")}
+                            </p>
+                          )}
+                          {excludedPaths.length > 0 && (
+                            <p>
+                              <span className="font-medium text-text-primary">Exclude:</span>{" "}
+                              {excludedPaths.join(", ")}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                  </div>
+
+                  {/* Unified Single-Card Apply Panel */}
+                  <div
+                    data-testid="main-upgrade-apply-card"
+                    className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-4"
+                  >
+                    <div
+                      role="radiogroup"
+                      aria-label="Apply mode"
+                      className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+                    >
+                      <label
+                        data-testid="apply-mode-direct"
+                        className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors cursor-pointer ${
+                          mainApplyMode === "direct"
+                            ? "border-accent-primary bg-accent-primary/5"
+                            : "border-border-subtle bg-surface-page hover:border-border-hover"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="main-apply-mode"
+                          value="direct"
+                          checked={mainApplyMode === "direct"}
+                          disabled={isOperationInFlight}
+                          onChange={() => setMainApplyMode("direct")}
+                          className="mt-0.5 h-4 w-4 accent-accent-primary"
+                        />
+                        <span className="min-w-0 space-y-0.5">
+                          <span className="block text-sm font-semibold text-text-primary">
+                            Apply directly to main
+                          </span>
+                          <span className="block text-xs text-text-muted">
+                            {runHealthGate
+                              ? "Creates a backup, updates main, and runs Boot Check with automatic rollback."
+                              : "Creates a backup and updates main without running Boot Check."}
+                          </span>
+                        </span>
+                      </label>
+
+                      <label
+                        data-testid="apply-mode-sandbox"
+                        className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors cursor-pointer ${
+                          mainApplyMode === "sandbox"
+                            ? "border-accent-primary bg-accent-primary/5"
+                            : "border-border-subtle bg-surface-page hover:border-border-hover"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="main-apply-mode"
+                          value="sandbox"
+                          checked={mainApplyMode === "sandbox"}
+                          disabled={isOperationInFlight}
+                          onChange={() => setMainApplyMode("sandbox")}
+                          className="mt-0.5 h-4 w-4 accent-accent-primary"
+                        />
+                        <span className="min-w-0 space-y-0.5">
+                          <span className="block text-sm font-semibold text-text-primary">
+                            Test in isolated sandbox first
+                          </span>
+                          <span className="block text-xs text-text-muted">
+                            Creates a separate test branch and container on isolated ports before touching main.
+                          </span>
+                        </span>
+                      </label>
                     </div>
 
-                    {isForwardMcUpgrade && (
+                    {mainApplyMode === "direct" && blockingSandboxBranches.length > 0 && (
+                      <div data-testid="main-sandbox-lock-warning">
+                        <Banner
+                          variant="warning"
+                          title="Running sandbox blocks direct main update"
+                          description={`Stop running sandbox ${blockingSandboxBranches.join(", ")} before updating main directly, or choose "Test in isolated sandbox first".`}
+                        />
+                      </div>
+                    )}
+
+                    {mainApplyMode === "sandbox" && isForwardMcUpgrade && (
                       <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer rounded-lg border border-border-subtle bg-surface-muted p-3">
                         <input
                           type="checkbox"
@@ -2728,56 +3042,77 @@ function SafeUpgradeWizardModalInner({
                       </label>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        data-testid="prepare-upgrade-test-btn"
-                      variant={showDowngradeAdvisory ? "primary" : "secondary"}
-                        icon="server"
-                        loading={isPreparing}
-                        disabled={
-                          hasBlockers || isOperationInFlight || !allConflictsResolved
-                        }
-                        onClick={() => void handlePrepareTest()}
-                      >
-                      Test in sandbox
-                      </Button>
-                      {upgrade.upgrade_branch && (
-                        <span className="basis-full wrap-anywhere font-mono text-xs text-text-secondary">
-                          Branch: {upgrade.upgrade_branch}
-                        </span>
-                      )}
-                    </div>
+                    {downgradeNotice}
 
                     {upgrade.upgrade_branch && (
-                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-muted p-3">
-                        {branchCtx && (
-                          <Button
-                            type="button"
-                            data-testid="switch-to-upgrade-branch-btn"
-                            size="sm"
-                            variant="primary"
-                            icon="terminal"
-                            onClick={() => {
-                              branchCtx.setBranch(upgrade.upgrade_branch!);
-                              onClose();
-                            }}
-                          >
-                            Switch to Branch &amp; Inspect
-                          </Button>
+                      <div className="space-y-2.5 rounded-lg border border-border-subtle bg-surface-muted p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="wrap-anywhere font-mono text-xs text-text-secondary">
+                            Branch: {upgrade.upgrade_branch}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {branchCtx && (
+                              <Button
+                                type="button"
+                                data-testid="switch-to-upgrade-branch-btn"
+                                size="sm"
+                                variant="primary"
+                                icon="terminal"
+                                onClick={() => {
+                                  branchCtx.setBranch(upgrade.upgrade_branch!);
+                                  onClose();
+                                }}
+                              >
+                                Switch to Branch &amp; Inspect
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              data-testid="discard-upgrade-test-btn"
+                              size="sm"
+                              variant="danger"
+                              icon="x"
+                              loading={isDiscarding}
+                              disabled={isOperationInFlight}
+                              onClick={() => void handleDiscardTest()}
+                            >
+                              Discard Test
+                            </Button>
+                          </div>
+                        </div>
+
+                        {(runtime || upgrade.data_template_id) && (
+                          <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
+                            <div className="rounded-lg border border-border-subtle bg-surface-card p-2.5">
+                              <dt className="text-[10px] uppercase text-text-muted">
+                                World Clone
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] break-all">
+                                {runtime?.data_template_id ??
+                                  upgrade.data_template_id ??
+                                  "—"}
+                              </dd>
+                            </div>
+                            <div className="rounded-lg border border-border-subtle bg-surface-card p-2.5">
+                              <dt className="text-[10px] uppercase text-text-muted">
+                                Container
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] break-all">
+                                {runtime?.container_name ?? "Not started"}
+                              </dd>
+                            </div>
+                            <div className="rounded-lg border border-border-subtle bg-surface-card p-2.5">
+                              <dt className="text-[10px] uppercase text-text-muted">
+                                Ports
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px]">
+                                {runtime
+                                  ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port}`
+                                  : "—"}
+                              </dd>
+                            </div>
+                          </dl>
                         )}
-                        <Button
-                          type="button"
-                          data-testid="discard-upgrade-test-btn"
-                          size="sm"
-                          variant="danger"
-                          icon="x"
-                          loading={isDiscarding}
-                          disabled={isOperationInFlight}
-                          onClick={() => void handleDiscardTest()}
-                        >
-                          Discard Test
-                        </Button>
                       </div>
                     )}
 
@@ -2791,71 +3126,51 @@ function SafeUpgradeWizardModalInner({
                       </div>
                     )}
 
-                    {(runtime || upgrade.data_template_id) && (
-                      <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
-                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                          <dt className="text-[10px] uppercase text-text-muted">
-                            World Clone
-                          </dt>
-                          <dd className="mt-0.5 font-mono text-[11px] break-all">
-                            {runtime?.data_template_id ??
-                              upgrade.data_template_id ??
-                              "—"}
-                          </dd>
-                        </div>
-                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                          <dt className="text-[10px] uppercase text-text-muted">
-                            Container
-                          </dt>
-                          <dd className="mt-0.5 font-mono text-[11px] break-all">
-                            {runtime?.container_name ?? "Not started"}
-                          </dd>
-                        </div>
-                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                          <dt className="text-[10px] uppercase text-text-muted">
-                            Ports
-                          </dt>
-                          <dd className="mt-0.5 font-mono text-[11px]">
-                            {runtime
-                              ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port}`
-                              : "—"}
-                          </dd>
-                        </div>
-                      </dl>
-                    )}
-                  </div>
-
-                  <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-                    <div>
-                      <h4 className="text-sm font-bold text-text-primary">
-                        Apply to Live (main)
-                      </h4>
-                      <p className="text-xs text-text-muted">
-                        {runHealthGate
-                          ? "Backs up the server, merges into main, and runs Boot Check verification."
-                          : "Backs up the server and merges into main without booting for Boot Check."}
-                      </p>
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-border-subtle">
+                      {mainApplyMode === "direct" ? (
+                        <Button
+                          type="button"
+                          data-testid="apply-upgrade-live-btn"
+                          variant="primary"
+                          icon="download"
+                          loading={isOperationInFlight}
+                          disabled={
+                            hasBlockers ||
+                            isOperationInFlight ||
+                            !allConflictsResolved ||
+                            blockingSandboxBranches.length > 0
+                          }
+                          title={
+                            blockingSandboxBranches.length > 0
+                              ? `Stop running sandbox ${blockingSandboxBranches.join(", ")} before updating main directly.`
+                              : undefined
+                          }
+                          onClick={() => void handleApply()}
+                        >
+                          {isApplying
+                            ? "Starting update…"
+                            : isOperationInFlight
+                              ? "Updating version…"
+                              : `${showDowngradeAdvisory ? "Downgrade" : "Update"} main to ${upgrade.target_mc}`}
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          data-testid="prepare-upgrade-test-btn"
+                          variant="primary"
+                          icon="server"
+                          loading={isPreparing}
+                          disabled={
+                            hasBlockers || isOperationInFlight || !allConflictsResolved
+                          }
+                          onClick={() => void handlePrepareTest()}
+                        >
+                          Test in sandbox
+                        </Button>
+                      )}
                     </div>
-                    {downgradeNotice}
-                    <Button
-                      type="button"
-                      data-testid="apply-upgrade-live-btn"
-                    variant={showDowngradeAdvisory ? "secondary" : "primary"}
-                      icon="download"
-                      loading={isOperationInFlight}
-                      disabled={
-                        hasBlockers || isOperationInFlight || !allConflictsResolved
-                      }
-                      onClick={() => void handleApply()}
-                    >
-                      {isApplying
-                        ? "Starting update…"
-                        : isOperationInFlight
-                          ? "Updating version…"
-                        : `${showDowngradeAdvisory ? "Downgrade" : "Update"} main to ${upgrade.target_mc}`}
-                    </Button>
                   </div>
-                </>
+                </div>
               ) : (
                 <div
                   data-testid="branch-scoped-upgrade-card"

@@ -134,7 +134,7 @@ export function UpgradesModeTab({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Icon name="restart" size={16} className="text-accent-primary" />
+              <Icon name="version-switch" size={16} className="text-accent-primary" />
               <h3 className="text-sm font-bold text-text-primary">
                 Server Version &amp; Loader
               </h3>
@@ -157,7 +157,7 @@ export function UpgradesModeTab({
               data-testid="open-change-version-btn"
               variant="primary"
               size="sm"
-              icon="restart"
+              icon="version-switch"
               disabled={isChangeVersionOpen || isWorktreeLocked || isServerLocked}
               title={
                 isWorktreeLocked

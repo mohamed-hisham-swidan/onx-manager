@@ -114,6 +114,7 @@ from app.modules.versioning.application.refresh_operation import ROLLBACK_STEPS
 from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshService,
     Tier1BackupServiceAdapter,
+    check_worktree_locks,
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.application.upgrade_health_gate import (
@@ -4600,6 +4601,14 @@ async def apply_server_upgrade(
     branch_policy = extract_upgrade_branch_policy(row.matrix_json)
     targets_main = bool(branch_policy["targets_main"])
     in_place_branch_upgrade = bool(branch_policy["in_place"])
+
+    if targets_main:
+        segment = validate_server_segment(server_id)
+        await asyncio.to_thread(
+            check_worktree_locks,
+            server_root,
+            repo_git_dir=layout.repo_dir(segment) / "repo.git",
+        )
 
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)

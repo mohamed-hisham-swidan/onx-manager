@@ -1547,6 +1547,7 @@ export interface MatrixEntryItem {
   excluded_by_operator: boolean;
   kept_by_operator?: boolean;
   action_label?: string;
+  has_compatible_build?: boolean | null;
   is_blocker: boolean;
 }
 

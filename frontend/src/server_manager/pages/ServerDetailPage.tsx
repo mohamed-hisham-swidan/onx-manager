@@ -356,6 +356,9 @@ export function ServerDetailPage() {
   const status = isBranchView ? branchStatus : server.status;
   const isRunning = status === "running";
   const isStarting = status === "starting";
+  const isBranchWorktreeLocked =
+    isBranchView &&
+    (isRunning || isStarting || Boolean(branchRuntime?.worktree_locked));
   const branchUptime =
     branchRuntime?.uptime_seconds && branchRuntime.uptime_seconds > 0
       ? branchRuntime.uptime_seconds
@@ -599,18 +602,20 @@ export function ServerDetailPage() {
               <button
                 type="button"
                 data-testid="detail-open-safe-upgrade-wizard-btn"
-                disabled={isServerLocked || (isBranchView && (isRunning || isStarting))}
+                disabled={isServerLocked || isBranchWorktreeLocked}
                 title={
                   isBranchView && (isRunning || isStarting)
                     ? "Stop the running branch container before changing versions."
-                    : isServerLocked && activeLockLabel
-                    ? `Locked while ${activeLockLabel.toLowerCase()}`
-                    : undefined
+                    : isBranchWorktreeLocked
+                      ? "This branch worktree is locked. Stop or unlock the branch before changing versions."
+                      : isServerLocked && activeLockLabel
+                        ? `Locked while ${activeLockLabel.toLowerCase()}`
+                        : undefined
                 }
                 onClick={() => { useOperationStore.getState().closeDetails(); setChangeVersionOpen(true); }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
-                <Icon name="restart" size={13} />
+                <Icon name="version-switch" size={13} />
                 <span>Change Version</span>
               </button>
             )}

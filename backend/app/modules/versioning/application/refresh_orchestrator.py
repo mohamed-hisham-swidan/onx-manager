@@ -362,6 +362,16 @@ def _has_locked_marker(directory: Path) -> bool:
     return os.path.lexists(marker) and not marker.is_symlink()
 
 
+def _read_locked_reason(directory: Path) -> str | None:
+    if not _has_locked_marker(directory):
+        return None
+    marker = directory / "locked"
+    try:
+        return marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
 def check_worktree_locks(
     live_dir: str | os.PathLike[str],
     *,
@@ -375,7 +385,13 @@ def check_worktree_locks(
     directly as well.
     """
     live = _absolute_path(live_dir, "live_dir")
-    locked: set[str] = set()
+    locked_reasons: dict[str, str] = {}
+
+    def _record_lock(name: str, reason: str | None) -> None:
+        if reason is None:
+            return
+        if name not in locked_reasons or (not locked_reasons[name] and reason):
+            locked_reasons[name] = reason
 
     worktrees_root = live / ".onx" / "worktrees"
     if worktrees_root.is_dir() and not worktrees_root.is_symlink():
@@ -383,11 +399,10 @@ def check_worktree_locks(
             if not entry.is_dir(follow_symlinks=False):
                 continue
             worktree = Path(entry.path)
-            if _has_locked_marker(worktree):
-                locked.add(entry.name)
+            _record_lock(entry.name, _read_locked_reason(worktree))
             gitdir = _worktree_gitdir(worktree)
-            if gitdir is not None and _has_locked_marker(gitdir):
-                locked.add(entry.name)
+            if gitdir is not None:
+                _record_lock(entry.name, _read_locked_reason(gitdir))
 
     candidates: list[Path] = []
     if repo_git_dir is not None:
@@ -400,12 +415,32 @@ def check_worktree_locks(
         if not worktree_meta.is_dir() or worktree_meta.is_symlink():
             continue
         for entry in sorted(os.scandir(worktree_meta), key=lambda item: item.name):
-            if entry.is_dir(follow_symlinks=False) and _has_locked_marker(Path(entry.path)):
-                locked.add(entry.name)
+            if entry.is_dir(follow_symlinks=False):
+                _record_lock(entry.name, _read_locked_reason(Path(entry.path)))
 
-    if locked:
+    if locked_reasons:
+        runtime_locked = sorted(
+            name for name, reason in locked_reasons.items() if reason.startswith("runtime:")
+        )
+        other_locked = sorted(
+            name for name, reason in locked_reasons.items() if not reason.startswith("runtime:")
+        )
+        if runtime_locked and not other_locked:
+            raise ConflictError(
+                "Stop running branch sandbox(es) before updating main: "
+                + ", ".join(runtime_locked)
+            )
+        if runtime_locked and other_locked:
+            raise ConflictError(
+                "Stop running branch sandbox(es) ("
+                + ", ".join(runtime_locked)
+                + ") and unlock Git worktree(s) ("
+                + ", ".join(other_locked)
+                + ") before updating main"
+            )
         raise ConflictError(
-            "A locked Git worktree blocks refresh; unlock it first: " + ", ".join(sorted(locked))
+            "A locked Git worktree blocks refresh; unlock it first: "
+            + ", ".join(other_locked)
         )
 
 

@@ -146,6 +146,7 @@ class MatrixEntry:
     excluded_by_operator: bool = False
     kept_by_operator: bool = False
     action_label: str = ""
+    has_compatible_build: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.action_label:
@@ -194,6 +195,7 @@ class MatrixEntry:
             "excluded_by_operator": self.excluded_by_operator,
             "kept_by_operator": self.kept_by_operator,
             "action_label": self.action_label,
+            "has_compatible_build": self.has_compatible_build,
             "is_blocker": self.is_blocker,
         }
 
@@ -240,6 +242,11 @@ class MatrixEntry:
             excluded_by_operator=bool(data.get("excluded_by_operator", False)),
             kept_by_operator=bool(data.get("kept_by_operator", False)),
             action_label=str(data.get("action_label") or ""),
+            has_compatible_build=(
+                bool(data["has_compatible_build"])
+                if data.get("has_compatible_build") is not None
+                else None
+            ),
         )
 
 
@@ -259,7 +266,11 @@ class CompatibilityMatrix:
 
     @property
     def blockers(self) -> tuple[MatrixEntry, ...]:
-        return tuple(entry for entry in self.entries if entry.is_blocker)
+        return tuple(
+            entry
+            for entry in self.entries
+            if entry.is_blocker and "#optional:" not in entry.path
+        )
 
     @property
     def warnings(self) -> tuple[MatrixEntry, ...]:
@@ -713,6 +724,30 @@ async def build_compatibility_matrix(
                 )
                 continue
             cur = current_pack_files.get(path)
+            if path in kept_set and cur is not None:
+                if cur.project_id:
+                    installed_project_ids.add(cur.project_id)
+                cur_sha512 = await _source_sha512(cur)
+                entries_by_path[path] = MatrixEntry(
+                    path=path,
+                    status=MatrixStatus.CARRIED,
+                    origin=cur.origin.value,
+                    source_sha256=cur.sha256,
+                    source_sha512=cur_sha512,
+                    source_project_id=cur.project_id,
+                    source_version_id=cur.version_id,
+                    target_sha256=cur.sha256,
+                    target_sha512=cur_sha512,
+                    target_sha1=cur.sha1,
+                    target_size=cur.size,
+                    target_project_id=cur.project_id,
+                    target_version_id=cur.version_id,
+                    detail="Kept current JAR on target version by operator choice",
+                    kept_by_operator=True,
+                    action_label="kept_current",
+                    has_compatible_build=False,
+                )
+                continue
             entries_by_path[path] = MatrixEntry(
                 path=path,
                 status=MatrixStatus.BLOCKER_MANUAL_DOWNLOAD_REQUIRED,
@@ -748,6 +783,33 @@ async def build_compatibility_matrix(
             cur = current_pack_files.get(path)
             plan_file = target_plan_files.get(path)
             override = target_class_a_overrides.get(path)
+
+            if path in kept_set and cur is not None:
+                if cur.project_id:
+                    installed_project_ids.add(cur.project_id)
+                cur_sha512 = await _source_sha512(cur)
+                entries_by_path[path] = MatrixEntry(
+                    path=path,
+                    status=MatrixStatus.CARRIED,
+                    origin=cur.origin.value,
+                    source_sha256=cur.sha256,
+                    source_sha512=cur_sha512,
+                    source_project_id=cur.project_id,
+                    source_version_id=cur.version_id,
+                    target_sha256=cur.sha256,
+                    target_sha512=cur_sha512,
+                    target_sha1=cur.sha1,
+                    target_size=cur.size,
+                    target_project_id=cur.project_id,
+                    target_version_id=cur.version_id,
+                    detail="Kept current JAR on target version by operator choice",
+                    kept_by_operator=True,
+                    action_label="kept_current",
+                    has_compatible_build=(
+                        False if (plan_file is None and override is None) else None
+                    ),
+                )
+                continue
 
             if plan_file is not None:
                 if plan_file.project_id:
@@ -992,9 +1054,48 @@ async def build_compatibility_matrix(
         src_project_id = entry.project_id or (identified.project_id if identified else None)
         src_version_id = entry.version_id or (identified.version_id if identified else None)
 
+        # Filter client-only targets strictly from Version.environment (OD-v8.4-10)
+        if target_rec is not None and target_rec.environment == "client_only":
+            target_rec = None
+        elif (
+            target_rec is not None
+            and target_rec.environment not in ("server_only", "client_and_server")
+            and target_rec.project_id
+        ):
+            proj = projects_cache.get(target_rec.project_id)
+            if proj is not None and proj.server_side == "unsupported":
+                target_rec = None
+
         if entry.path in kept_set:
             if src_project_id:
                 installed_project_ids.add(src_project_id)
+            kept_target_rec = target_rec
+            if (
+                kept_target_rec is None
+                and src_project_id
+                and (identified is not None or entry.origin == Origin.MODRINTH)
+            ):
+                kept_target_rec = await _resolve_project_fallback_version(
+                    project_id=src_project_id,
+                    modrinth_client=modrinth_client,
+                    target_mc=target_mc,
+                    target_loader_id=target_loader.id,
+                    version_types=version_types,
+                    projects_cache=projects_cache,
+                    fallback_versions_cache=fallback_versions_cache,
+                )
+            kept_has_compat: bool | None = (
+                True
+                if (
+                    kept_target_rec is not None
+                    and _select_primary_file(kept_target_rec) is not None
+                )
+                else (
+                    False
+                    if (identified is not None or entry.origin == Origin.MODRINTH)
+                    else None
+                )
+            )
             entries_by_path[entry.path] = MatrixEntry(
                 path=entry.path,
                 status=MatrixStatus.CARRIED,
@@ -1012,20 +1113,9 @@ async def build_compatibility_matrix(
                 detail="Kept current JAR on target version by operator choice",
                 kept_by_operator=True,
                 action_label="kept_current",
+                has_compatible_build=kept_has_compat,
             )
             continue
-
-        # Filter client-only targets strictly from Version.environment (OD-v8.4-10)
-        if target_rec is not None and target_rec.environment == "client_only":
-            target_rec = None
-        elif (
-            target_rec is not None
-            and target_rec.environment not in ("server_only", "client_and_server")
-            and target_rec.project_id
-        ):
-            proj = projects_cache.get(target_rec.project_id)
-            if proj is not None and proj.server_side == "unsupported":
-                target_rec = None
 
         if identified is None and entry.origin != Origin.MODRINTH:
             # Paper/SpigotMC/Hangar/user/curseforge-unclassified/override not on Modrinth
@@ -1079,6 +1169,7 @@ async def build_compatibility_matrix(
                 detail=(
                     f"No compatible {target_loader.id} build for Minecraft {target_mc}"
                 ),
+                has_compatible_build=False,
             )
             continue
 
@@ -1095,6 +1186,7 @@ async def build_compatibility_matrix(
                 target_project_id=target_rec.project_id,
                 target_version_id=target_rec.version_id,
                 detail="Target Modrinth version has no downloadable files",
+                has_compatible_build=False,
             )
             continue
 
@@ -1144,6 +1236,7 @@ async def build_compatibility_matrix(
             target_version_number=target_rec.version_number,
             target_filename=None if unchanged else (primary_file.filename or None),
             download_url=primary_file.url,
+            has_compatible_build=True,
         )
         active_root_records.append((entry.path, target_rec))
 
