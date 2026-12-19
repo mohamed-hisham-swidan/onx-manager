@@ -202,6 +202,10 @@ async def test_prepare_test_force_upgrade_rejects_downgrade_and_same_version_422
             new=AsyncMock(return_value=fake_srv),
         ),
         patch(
+            "app.api.v1.routers.modpacks_upgrades._assert_test_branch_capacity",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
             "app.api.v1.routers.modpacks_upgrades.ensure_host_state_layout",
             return_value=ensure_host_state_layout(
                 AppSettings(host_state_dir=str(tmp_path / "hs"))
