@@ -33,17 +33,9 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 ### In Action
 
-**Live Console & Metrics**
+**Live Console & Metrics, Change Version & Automatic Rollback, Modrinth Marketplace Install**
 
-[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
-
-**Change Version & Automatic Rollback**
-
-[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
-
-**Modrinth Marketplace Install**
-
-[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
+[Watch the demo video](https://github.com/mohamed-hisham-swidan/onx-manager/issues/9)
 
 **Network & Public Exposure**
 
@@ -61,7 +53,14 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
    ./install.sh
    ```
 
-   On Windows, see [Docker Desktop setup](docs/getting-started.md#windows-docker-desktop), extract the [`v0.1.1` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.1.zip), and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.1`.
+   On Windows, set up [Docker Desktop](docs/getting-started.md#windows-docker-desktop) first, then run this in PowerShell:
+
+   ```powershell
+   Invoke-WebRequest https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.1.zip -OutFile onx-manager.zip
+   Expand-Archive onx-manager.zip -DestinationPath .
+   cd onx-manager-0.1.1
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
 
 2. **Docker Compose with DooD.** Follow the [Compose setup and socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood). The Compose service name for logs is `backend` (`docker compose logs backend`; use both Compose files for DooD).
 
