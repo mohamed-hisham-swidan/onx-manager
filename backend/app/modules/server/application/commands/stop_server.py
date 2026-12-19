@@ -54,6 +54,7 @@ class PinnedDockerStop:
 
     expected_external_id: str
     stop: Callable[[], Awaitable[bool]]
+    expected_container_id: str | None = None
 
 
 class StopServerCommand(Command):
@@ -81,8 +82,13 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                 provider_type = server.runtime.provider or default_provider_for_platform()
                 directory = server.deployment.server_directory() if server.deployment else None
                 handle = build_server_handle(server, provider_type, server_dir=directory)
+                expected_handles = (
+                    {pinned.expected_external_id, pinned.expected_container_id}
+                    if pinned and pinned.expected_container_id
+                    else ({pinned.expected_external_id} if pinned else set())
+                )
                 if pinned and (
-                    provider_type != "docker" or handle.external_id != pinned.expected_external_id
+                    provider_type != "docker" or handle.external_id not in expected_handles
                 ):
                     raise ConflictError(
                         f"Server '{sid}' runtime handle changed before maintenance stop"

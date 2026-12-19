@@ -117,6 +117,10 @@ from app.modules.versioning.application.refresh_orchestrator import (
     check_worktree_locks,
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
+from app.modules.versioning.application.scheduling.admission import (
+    MAX_CONCURRENT_BRANCH_RUNS_LIMIT,
+    build_branch_limit_error,
+)
 from app.modules.versioning.application.upgrade_health_gate import (
     UpgradeHealthGateEvaluator,
     validate_health_gate_timeout,
@@ -178,6 +182,7 @@ from app.modules.versioning.infrastructure.lec_store import (
 from app.modules.versioning.infrastructure.models import (
     LoaderEnvCacheEntryModel,
     ServerBranchModel,
+    ServerRuntimeModel,
 )
 from app.modules.versioning.infrastructure.modpack_icons import (
     SERVER_ICON_PATH,
@@ -347,6 +352,45 @@ def _operation_steps(*stages: tuple[str, str]) -> list[dict[str, Any]]:
         {"step_id": step_id, "sequence": sequence, "message_key": label}
         for sequence, (step_id, label) in enumerate(stages, 1)
     ]
+
+
+async def _assert_test_branch_capacity(
+    branch_runtime_service: Any,
+    server_id: str,
+    server_root: Path,
+    *,
+    max_concurrent_branch_runs: int | None,
+    exclude_branch: str | None,
+) -> None:
+    """Fail fast with HTTP 409 when the server is already at its active test-branch cap.
+
+    Runs before any download or staging work so a blocked sandbox start never
+    spends time preparing artifacts or leaves a failed operation behind.
+    """
+    reconcile = getattr(branch_runtime_service, "_reconcile_stale_active_runtimes", None)
+    if callable(reconcile):
+        with contextlib.suppress(Exception):
+            await reconcile(server_id, server_root)
+    async with database.session_factory() as session:
+        rows = (
+            await session.execute(
+                select(ServerRuntimeModel.branch_name).where(
+                    ServerRuntimeModel.server_id == server_id,
+                    ServerRuntimeModel.status.in_(("starting", "running")),
+                    ServerRuntimeModel.branch_name.is_not(None),
+                    ServerRuntimeModel.branch_name != "main",
+                )
+            )
+        ).all()
+    active = sorted(
+        {str(r[0]) for r in rows if r[0] and (exclude_branch is None or r[0] != exclude_branch)}
+    )
+    cap = min(
+        max(int(max_concurrent_branch_runs if max_concurrent_branch_runs else 1), 1),
+        MAX_CONCURRENT_BRANCH_RUNS_LIMIT,
+    )
+    if len(active) >= cap:
+        raise build_branch_limit_error(active, cap, server_id=server_id)
 
 
 async def _operation_checkpoint(op_service: OperationService, operation_id: str) -> None:
@@ -4283,6 +4327,7 @@ async def prepare_upgrade_test(
         server_mode = str(getattr(srv, "mode", "simple") or "simple").lower()
         raw_root: str | None = str(srv.root_path) if srv.root_path else None
         srv_mc_version = str(getattr(srv, "minecraft_version", "") or "")
+        srv_max_branch_runs = srv.max_concurrent_branch_runs
         start_kwargs: dict[str, Any] = {
             "server_provider": srv.provider,
             "allow_public_test_join": req.allow_public_test_join,
@@ -4309,6 +4354,15 @@ async def prepare_upgrade_test(
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
     _assert_upgrade_can_apply(row)
+
+    if req.start_test:
+        await _assert_test_branch_capacity(
+            upgrade_service._branch_runtime_service,
+            server_id,
+            server_root,
+            max_concurrent_branch_runs=srv_max_branch_runs,
+            exclude_branch=str(row.upgrade_branch) if row.upgrade_branch else None,
+        )
 
     if req.force_upgrade_world:
         source_mc_for_check = str(row.source_mc or srv_mc_version or "")

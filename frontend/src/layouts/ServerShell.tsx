@@ -52,6 +52,7 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinnedBanner";
+import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgradeWizardModal";
 import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
 import { ConflictResolutionModal } from "@/server_manager/components/versioning/ConflictResolutionModal";
 import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
@@ -741,30 +742,36 @@ export function ServerShell() {
     !isNonMainBranch &&
     Boolean(pendingSettings && pendingSettings.status === "pending");
 
-  const handleRetryOperation = useCallback(
-    async (opId: string) => {
-      const op = useOperationStore.getState().operations[opId];
-      if (!op || op.target_type !== "server" || !op.target_id) return;
-      const opBranch =
-        typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
-          ? op.metadata.branch
-          : isNonMainBranch
-            ? selectedBranch
-            : undefined;
-      const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
-      closeDetails();
-      if (op.type === "SERVER_UPGRADE") {
+  const [changeVersionOpen, setChangeVersionOpen] = useState(false);
+
+  async function handleRetryOperation(opId: string) {
+    const op = useOperationStore.getState().operations[opId];
+    if (!op || op.target_type !== "server" || !op.target_id) return;
+    const opBranch =
+      typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
+        ? op.metadata.branch
+        : isNonMainBranch
+          ? selectedBranch
+          : undefined;
+    const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
+    closeDetails();
+    if (op.type === "SERVER_UPGRADE" || op.type === "PREPARE_UPGRADE_TEST") {
+      if (op.target_id === effectiveServerId) {
+        if (opBranch && opBranch !== selectedBranch) {
+          selectBranch(opBranch);
+        }
+        setChangeVersionOpen(true);
+      } else {
         navigate(
           `/servers/${op.target_id}/settings?tab=lifecycle&action=change-version${branchParam}`,
         );
-      } else if (op.type === "MODPACK_INSTALL") {
-        navigate(
-          `/servers/${op.target_id}/mods${opBranch ? `?branch=${encodeURIComponent(opBranch)}` : ""}`,
-        );
       }
-    },
-    [closeDetails, isNonMainBranch, navigate, selectedBranch],
-  );
+    } else if (op.type === "MODPACK_INSTALL") {
+      navigate(
+        `/servers/${op.target_id}/mods${opBranch ? `?branch=${encodeURIComponent(opBranch)}` : ""}`,
+      );
+    }
+  }
 
   const doStartMain = useCallback((lastCommit = false) => {
     startMutation.mutate(lastCommit ? { serverId: serverId!, lastCommit: true } : serverId!, {
@@ -1296,7 +1303,7 @@ export function ServerShell() {
           )}
 
           <ServerBranchContext.Provider value={branchContextValue}>
-            <UpgradePinnedBanner key={effectiveServerId} serverId={effectiveServerId} />
+            <UpgradePinnedBanner key={effectiveServerId} serverId={effectiveServerId} onOpenChangeVersion={() => setChangeVersionOpen(true)} />
             {serverMode === "advanced" &&
               (isNonMainBranch || currentSection === "Console" || currentSection === "Plugins" || currentSection === "Mods") && (
                 <LiveSyncBanner
@@ -1315,6 +1322,18 @@ export function ServerShell() {
                 <Outlet />
               </Suspense>
             </ErrorBoundary>
+            {changeVersionOpen && server && (
+              <SafeUpgradeWizardModal
+                key={`${effectiveServerId}-${selectedBranch}-shell-wizard`}
+                serverId={effectiveServerId}
+                serverName={server.name}
+                isOpen
+                onClose={() => setChangeVersionOpen(false)}
+                serverMode={serverMode}
+                serverType={server.server_type}
+                currentMc={server.minecraft_version}
+              />
+            )}
           </ServerBranchContext.Provider>
 
           <ConfirmDialog

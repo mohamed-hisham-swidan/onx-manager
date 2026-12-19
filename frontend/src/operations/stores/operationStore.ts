@@ -30,6 +30,41 @@ export interface OperationStoreState {
 }
 
 const MAX_LOG_LINES = 500;
+const SUPERSEDABLE_FAILURE_STATUSES = new Set(["FAILED", "TIMED_OUT", "CANCELLED"]);
+const SUPERSEDING_STATUSES = new Set(["QUEUED", "PREPARING", "RUNNING", "COMPLETED"]);
+
+function dismissSupersededFailures(
+  operations: Record<string, OperationDetail>,
+  dismissedOperations: ReadonlySet<string>,
+  incoming: OperationDetail,
+): ReadonlySet<string> {
+  if (!SUPERSEDING_STATUSES.has(incoming.status)) return dismissedOperations;
+  const incomingCreatedMs = Date.parse(incoming.created_at);
+  let nextDismissed: Set<string> | null = null;
+  for (const existing of Object.values(operations)) {
+    if (existing.id === incoming.id) continue;
+    if (!SUPERSEDABLE_FAILURE_STATUSES.has(existing.status)) continue;
+    if (dismissedOperations.has(existing.id)) continue;
+    if (
+      existing.type !== incoming.type ||
+      existing.target_type !== incoming.target_type ||
+      existing.target_id !== incoming.target_id
+    ) {
+      continue;
+    }
+    const existingCreatedMs = Date.parse(existing.created_at);
+    if (
+      !Number.isNaN(incomingCreatedMs) &&
+      !Number.isNaN(existingCreatedMs) &&
+      existingCreatedMs > incomingCreatedMs
+    ) {
+      continue;
+    }
+    if (!nextDismissed) nextDismissed = new Set(dismissedOperations);
+    nextDismissed.add(existing.id);
+  }
+  return nextDismissed ?? dismissedOperations;
+}
 
 export const useOperationStore = create<OperationStoreState>((set, get) => ({
   operations: {},
@@ -79,6 +114,11 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
         loadErrors = { ...loadErrors };
         delete loadErrors[operation.id];
       }
+      const dismissedOperations = dismissSupersededFailures(
+        state.operations,
+        state.dismissedOperations,
+        operation,
+      );
       return {
         operations: { ...state.operations, [operation.id]: operation },
         logs:
@@ -86,6 +126,7 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
             ? { ...state.logs, [operation.id]: nextLogs }
             : state.logs,
         loadErrors,
+        ...(dismissedOperations !== state.dismissedOperations ? { dismissedOperations } : {}),
       };
     }),
 
@@ -233,8 +274,14 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
             : [],
           metadata: {},
         };
+        const dismissedOperations = dismissSupersededFailures(
+          state.operations,
+          state.dismissedOperations,
+          partialOp,
+        );
         return {
           operations: { ...state.operations, [operation_id]: partialOp },
+          ...(dismissedOperations !== state.dismissedOperations ? { dismissedOperations } : {}),
         };
       }
 
@@ -323,8 +370,14 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
         );
       }
 
+      const dismissedOperations = dismissSupersededFailures(
+        state.operations,
+        state.dismissedOperations,
+        updatedOp,
+      );
       return {
         operations: { ...state.operations, [operation_id]: updatedOp },
+        ...(dismissedOperations !== state.dismissedOperations ? { dismissedOperations } : {}),
       };
     });
   },

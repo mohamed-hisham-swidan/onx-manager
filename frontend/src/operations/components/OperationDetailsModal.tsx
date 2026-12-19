@@ -11,6 +11,7 @@ import { OperationFailure } from "./OperationFailure";
 import { OperationLogs } from "./OperationLogs";
 import { isOperationTerminalStatus, type OperationStatus } from "../types";
 import { getOperationKindLabel } from "../hooks/useServerActiveOperation";
+import { formatOperationTypeLabel } from "../operationLabels";
 import type { OperationLogLine } from "../stores/operationStore";
 
 const EMPTY_LOGS: OperationLogLine[] = [];
@@ -204,7 +205,7 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
         <span className="inline-flex flex-wrap items-center gap-2">
           <span>
             {storeOp
-              ? (getOperationKindLabel(storeOp.metadata) ?? storeOp.type)
+              ? (getOperationKindLabel(storeOp.metadata) ?? formatOperationTypeLabel(storeOp.type))
               : "Operation"}
           </span>
           <span

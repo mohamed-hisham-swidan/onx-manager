@@ -683,9 +683,34 @@ function ServerVersioningPageInner() {
         )}
       </div>
 
-      {refreshState?.active_journal?.error_detail && (
-        <div role="alert" className="notice-warning">
-          Deployment needs attention: {refreshState.active_journal.error_detail}
+      {(refreshState?.active_journal?.error_detail ||
+        refreshState?.active_journal?.phase === "ROLLBACK_REQUIRED") && (
+        <div
+          role="alert"
+          className="notice-warning flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>
+            Deployment needs attention:{" "}
+            {refreshState.active_journal.error_detail ||
+              "Previous deployment requires rollback before starting the server."}
+          </span>
+          {canEdit && refreshState.can_rollback && (
+            <Button
+              size="xs"
+              variant="secondary"
+              icon="restart"
+              disabled={
+                mutations.rollbackRefresh.isPending ||
+                mutations.confirmUpgrade.isPending
+              }
+              onClick={() => {
+                setRunRollbackHealthGate(false);
+                setShowRollbackConfirm(true);
+              }}
+            >
+              Rollback &amp; Recover
+            </Button>
+          )}
         </div>
       )}
       {canReleasePins && (

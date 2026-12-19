@@ -28,18 +28,18 @@ from app.modules.versioning.application.upgrade_health_gate import (
 
 class TestEffectiveStartupTimeout:
     def test_constants_match_unified_range(self) -> None:
-        assert DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS == 600
+        assert DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS == 400
         assert MIN_HEALTH_GATE_BOOT_TIMEOUT_SECONDS == 30
         assert MAX_HEALTH_GATE_BOOT_TIMEOUT_SECONDS == 1800
-        assert settings_store.get_live_settings().server_startup_timeout_seconds == 600
+        assert settings_store.get_live_settings().server_startup_timeout_seconds == 400
 
     @pytest.mark.parametrize("override", [30, 90, 300, 450, 600, 1800])
     def test_server_override_is_authoritative(self, override: int) -> None:
         assert effective_startup_timeout(override) == override
 
     def test_unset_or_zero_falls_back_to_live_default(self) -> None:
-        assert effective_startup_timeout(None) == 600
-        assert effective_startup_timeout(0) == 600
+        assert effective_startup_timeout(None) == 400
+        assert effective_startup_timeout(0) == 400
 
     def test_live_default_is_read_from_settings_store(
         self, monkeypatch: pytest.MonkeyPatch
@@ -100,7 +100,7 @@ class TestP55SettingsResponseUnifiedRead:
         from app.api.v1.routers.modpacks_upgrades import _p55_settings_response
 
         resp = _p55_settings_response(_fake_server_row())  # type: ignore[arg-type]
-        assert resp.health_gate_boot_timeout_seconds == 600
+        assert resp.health_gate_boot_timeout_seconds == 400
 
     def test_startup_override_wins_and_legacy_column_is_ignored(self) -> None:
         from app.api.v1.routers.modpacks_upgrades import _p55_settings_response
@@ -148,7 +148,7 @@ class TestHealthGateFactoryUnifiedTimeout:
             upgrade, _server(), verify_public_network=False  # type: ignore[arg-type]
         )
         assert gate is not None
-        assert gate._boot_timeout_seconds == 600
+        assert gate._boot_timeout_seconds == 400
 
         gate_custom = build_p55_upgrade_health_gate(
             upgrade,

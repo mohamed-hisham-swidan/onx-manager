@@ -250,7 +250,11 @@ class DockerServerRuntimeAdapter:
         command = StopServerCommand(
             server_id=self._server_id,
             reason="live refresh",
-            pinned_docker_stop=PinnedDockerStop(self._authoritative_handle, stop_pinned_container),
+            pinned_docker_stop=PinnedDockerStop(
+                self._authoritative_handle,
+                stop_pinned_container,
+                expected_container_id=identity,
+            ),
         )
         try:
             self._dispatch(

@@ -542,6 +542,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                     environment_choice=command.environment_choice,
                     source_branch_name=command.source_branch_name or command.parent_commit_ids[1],
                     dynamic_class_c=dynamic_class_c,
+                    ignore_source_dirty=(on_dirty == "ignore"),
                 )
             )
 

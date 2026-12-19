@@ -72,6 +72,7 @@ export const STARTUP_TIMEOUT_PRESETS = [
   { label: "60s", value: 60 },
   { label: "120s", value: 120 },
   { label: "300s", value: 300 },
+  { label: "400s (Default)", value: 400 },
   { label: "600s (Modpacks)", value: 600 },
 ] as const;
 

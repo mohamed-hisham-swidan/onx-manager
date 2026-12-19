@@ -14,43 +14,12 @@ import type { ConnectivityStatus } from "@/types";
 import type { OperationDetail } from "@/operations/types";
 import { operationFailureReason } from "@/operations/failureReason";
 import { getOperationKindLabel } from "@/operations/hooks/useServerActiveOperation";
-
-const OPERATION_LABELS: Record<string, string> = {
-  MODPACK_INSTALL: "Modpack Install",
-  SERVER_UPGRADE: "Server Upgrade",
-  SERVER_CREATE: "Create Server",
-  SERVER_IMPORT: "Import Server",
-  SERVER_DELETE: "Delete Server",
-  BACKUP_CREATE: "Create Backup",
-  BACKUP_RESTORE: "Restore Backup",
-  BACKUP_VERIFY: "Verify Backup",
-  PLUGIN_INSTALL: "Install Plugin",
-  MOD_INSTALL: "Install Mod",
-  MERGE_BRANCH: "Merge Branch",
-  CREATE_BRANCH: "Create Branch",
-  START_SERVER: "Start Server",
-  STOP_SERVER: "Stop Server",
-  RESTART_SERVER: "Restart Server",
-  ROLLBACK_UPGRADE: "Rollback",
-  CREATE_DATA_TEMPLATE: "Create Data Template",
-  GITHUB_SYNC: "GitHub Sync",
-  DELETE_SERVER: "Delete Server",
-  UPDATE_SERVER: "Update Server",
-  PREPARE_UPGRADE_TEST: "Prepare Test",
-  GENERIC: "Operation",
-};
+import { formatOperationTypeLabel } from "@/operations/operationLabels";
 
 function formatOperationLabel(op: OperationDetail): string {
   const kindLabel = getOperationKindLabel(op.metadata);
   if (kindLabel) return kindLabel;
-  const known = OPERATION_LABELS[op.type];
-  if (known) return known;
-  return op.type
-    .toLowerCase()
-    .split("_")
-    .filter(Boolean)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
+  return formatOperationTypeLabel(op.type);
 }
 
 function getOperationSubtitle(op: OperationDetail): string | null {

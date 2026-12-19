@@ -115,7 +115,7 @@ class MergeCommitsRequest(BaseModel):
     force: bool = False
     force_reason: str | None = None
     force_bypass_protection: bool = False
-    on_dirty: Literal["reject", "commit", "discard"] = "reject"
+    on_dirty: Literal["reject", "commit", "discard", "ignore"] = "reject"
 
     @model_validator(mode="after")
     def _normalize_parents(self) -> MergeCommitsRequest:

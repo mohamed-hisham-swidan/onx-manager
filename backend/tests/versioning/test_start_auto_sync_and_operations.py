@@ -174,9 +174,9 @@ def test_server_startup_timeout_defaults_to_600_seconds() -> None:
     from app.modules.server.application.supervisor import RuntimeSupervisor
 
     # Field defaults (not instances) keep this independent of process env.
-    assert AppSettings.model_fields["server_startup_timeout_seconds"].default == 600
-    assert LiveSettings().server_startup_timeout_seconds == 600
-    assert get_ui_setting_defaults()["server_startup_timeout_seconds"] == 600
+    assert AppSettings.model_fields["server_startup_timeout_seconds"].default == 400
+    assert LiveSettings().server_startup_timeout_seconds == 400
+    assert get_ui_setting_defaults()["server_startup_timeout_seconds"] == 400
     assert (
         inspect.signature(RuntimeSupervisor.__init__).parameters["startup_timeout"].default
         == 600.0

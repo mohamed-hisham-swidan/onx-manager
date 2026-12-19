@@ -80,11 +80,28 @@ describe("OperationDetailsModal", () => {
     const dialog = screen.getByRole("dialog");
     expect(dialog.className).not.toContain("lg:right-4");
     expect(dialog.className).not.toContain("w-[460px]");
-    expect(screen.getByText("BACKUP_RESTORE")).toBeInTheDocument();
+    expect(screen.getByText("Restore Backup")).toBeInTheDocument();
+    expect(screen.queryByText("BACKUP_RESTORE")).not.toBeInTheDocument();
     expect(screen.getByTestId("operation-status-badge")).toHaveTextContent("RUNNING");
     expect(screen.getByText("server:srv-alpha")).toBeInTheDocument();
     expect(screen.getByText("Admission Check")).toBeInTheDocument();
     expect(screen.getByText("Unpacking archive...")).toBeInTheDocument();
+  });
+
+  it("renders a human-readable title for a failed PREPARE_UPGRADE_TEST operation", () => {
+    const failed: OperationDetail = {
+      ...mockOp,
+      id: "op-prepare",
+      type: "PREPARE_UPGRADE_TEST",
+      status: "FAILED",
+      failure_code: "BRANCH_CONCURRENCY_LIMIT",
+      error_message: "Branch 'test' is already running",
+    };
+    useOperationStore.setState({ operations: { [failed.id]: failed } });
+    render(<OperationDetailsModal operationId={failed.id} />);
+    expect(screen.getByText("Prepare Upgrade Test")).toBeInTheDocument();
+    expect(screen.queryByText("PREPARE_UPGRADE_TEST")).not.toBeInTheDocument();
+    expect(screen.getByTestId("operation-status-badge")).toHaveTextContent("FAILED");
   });
 
   it("links a failed sync to review instead of repeating a stale selection", () => {

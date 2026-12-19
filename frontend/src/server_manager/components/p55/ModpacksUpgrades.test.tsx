@@ -1294,18 +1294,17 @@ describe("SafeUpgradeWizardModal", () => {
     expect(screen.getByTestId("continue-upgrade-btn")).toBeDisabled();
 
     await user.click(screen.getByTestId("exclude-entry-mods/BrokenMod.jar"));
-    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
+    await user.click(screen.getByTestId("exclude-entry-mods/manual.jar"));
+    expect(await screen.findByTestId("continue-upgrade-btn")).toBeEnabled();
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await waitFor(() =>
       expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
         "srv-p55",
         expect.objectContaining({
-          excluded_paths: ["mods/BrokenMod.jar"],
+          excluded_paths: expect.arrayContaining(["mods/BrokenMod.jar", "mods/manual.jar"]),
         }),
       ),
     );
-
-    expect(await screen.findByTestId("continue-upgrade-btn")).toBeEnabled();
-    await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
     expect(
       screen.queryByTestId("prepare-upgrade-test-btn"),
@@ -1500,7 +1499,8 @@ describe("SafeUpgradeWizardModal", () => {
     await user.click(screen.getByTestId("plan-upgrade-btn"));
     await screen.findByTestId("upgrade-compatibility-matrix");
     await user.click(screen.getByTestId("keep-entry-mods/BrokenMod.jar"));
-    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
+    await user.click(screen.getByTestId("exclude-entry-mods/manual.jar"));
+    await user.click(screen.getByTestId("continue-upgrade-btn"));
     await waitFor(() =>
       expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
         "srv-p55",
@@ -1510,8 +1510,9 @@ describe("SafeUpgradeWizardModal", () => {
       ),
     );
 
-    // 5. Start Fresh resets hydrated/active run cleanly back to Step 1
-    await user.click(screen.getByTestId("start-fresh-upgrade-btn"));
+    // 5. Navigating Back from Step 3 -> Step 2 -> Step 1 returns cleanly to Step 1
+    await user.click(await screen.findByRole("button", { name: "Back to Matrix" }));
+    await user.click(await screen.findByRole("button", { name: "Back" }));
     expect(screen.getByTestId("plan-upgrade-btn")).toBeInTheDocument();
     expect(screen.getByTestId("plan-upgrade-btn")).toHaveTextContent("Check Compatibility");
     expect(
@@ -1569,11 +1570,7 @@ describe("SafeUpgradeWizardModal", () => {
     expect(screen.getByText(/0 add-on blockers/)).toBeInTheDocument();
     expect(screen.getByText("plugins/OptionalTool.jar.disabled")).toBeInTheDocument();
     expect(screen.getByText("Disabled")).toBeInTheDocument();
-    expect(screen.getByText(/Older software may fail to load this world/)).toBeInTheDocument();
-
-    // Downgrade warning survives recheck
-    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
-    expect(await screen.findByText(/Older software may fail to load this world/)).toBeInTheDocument();
+    expect(screen.queryByTestId("downgrade-advisory-banner")).not.toBeInTheDocument();
 
     // Moving back and choosing an upgrade target clears the downgrade warning
     await user.click(screen.getByRole("button", { name: "Back" }));
@@ -3150,15 +3147,8 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     const continueBtn = screen.getByTestId("continue-upgrade-btn");
     expect(continueBtn).toBeEnabled();
 
-    // Toggle to Keep and recheck -> stays in 2-button mode (no Auto)
+    // Toggle to Keep -> stays in 2-button mode (no Auto)
     await user.click(screen.getByTestId("keep-entry-mods/BrokenMod.jar"));
-    await user.click(screen.getByRole("button", { name: "Recheck compatibility" }));
-    await waitFor(() =>
-      expect(mockApi.planServerUpgrade).toHaveBeenLastCalledWith(
-        "srv-p55",
-        expect.objectContaining({ keep_paths: ["mods/BrokenMod.jar"], excluded_paths: [] }),
-      ),
-    );
     expect(
       screen.queryByTestId("auto-entry-mods/BrokenMod.jar"),
     ).not.toBeInTheDocument();
@@ -3169,7 +3159,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     expect(await screen.findByTestId("main-upgrade-apply-card")).toBeInTheDocument();
   });
 
-  it("renders unified single-card Step 3 with running-sandbox warning that disables direct main update while keeping sandbox mode enabled", async () => {
+  it("blocks both direct main update and sandbox test while a branch sandbox is running, without suggesting the sandbox as a workaround", async () => {
     const user = userEvent.setup();
     mockApi.getServerBranches.mockResolvedValue([
       { name: "main", runtime_status: "running", worktree_locked: false },
@@ -3202,22 +3192,109 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await screen.findByTestId("upgrade-compatibility-matrix");
     await user.click(screen.getByTestId("continue-upgrade-btn"));
 
-    // Compact summary strip + unified single Apply card
-    expect(await screen.findByTestId("step3-plan-summary-strip")).toHaveTextContent(
-      /Branch: main/,
-    );
-    expect(screen.getByTestId("main-upgrade-apply-card")).toBeInTheDocument();
+    // Unified single Apply card (no redundant summary strip)
+    expect(screen.queryByTestId("step3-plan-summary-strip")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("main-upgrade-apply-card")).toBeInTheDocument();
     expect(screen.queryByTestId("force-upgrade-world-toggle")).not.toBeInTheDocument();
 
-    // Default direct mode warns about running sandbox "test" and disables direct apply
+    // Direct mode: names the running sandbox, no misleading sandbox suggestion, CTA disabled
     const warning = await screen.findByTestId("main-sandbox-lock-warning");
-    expect(warning).toHaveTextContent(/Stop running sandbox test before updating main directly/i);
+    expect(warning).toHaveTextContent(/Stop running sandbox test before updating main\./i);
+    expect(warning).not.toHaveTextContent(/Test in isolated sandbox first/i);
     expect(screen.getByTestId("apply-upgrade-live-btn")).toBeDisabled();
 
-    // Switching to sandbox mode hides the direct warning, reveals --forceUpgrade, and enables Test in sandbox
+    // Sandbox mode: explains the one-active-test-branch limit and disables the CTA too
+    await user.click(screen.getByTestId("apply-mode-sandbox"));
+    expect(screen.getByTestId("force-upgrade-world-toggle")).toBeInTheDocument();
+    expect(screen.getByTestId("main-sandbox-lock-warning")).toHaveTextContent(
+      /Stop running sandbox test first.*only 1 active test branch can run per server/i,
+    );
+    expect(screen.getByTestId("prepare-upgrade-test-btn")).toBeDisabled();
+  });
+
+  it("blocks direct main update but keeps sandbox test enabled when a branch is stopped with a locked worktree", async () => {
+    const user = userEvent.setup();
+    mockApi.getServerBranches.mockResolvedValue([
+      { name: "main", runtime_status: "running", worktree_locked: false },
+      { name: "test", runtime_status: "stopped", worktree_locked: true },
+    ]);
+    mockApi.planServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      mode: "advanced",
+      source_mc: "1.20.4",
+      target_mc: "1.21.4",
+      matrix: CLEAN_MATRIX,
+      status: "planned",
+    });
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="fabric"
+        currentMc="1.20.4"
+      />,
+    );
+
+    const targetMc = screen.getByLabelText("Target Minecraft");
+    await user.clear(targetMc);
+    await user.type(targetMc, "1.21.4");
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+    await screen.findByTestId("upgrade-compatibility-matrix");
+    await user.click(screen.getByTestId("continue-upgrade-btn"));
+
+    const warning = await screen.findByTestId("main-sandbox-lock-warning");
+    expect(warning).toHaveTextContent(/worktree of test is locked/i);
+    expect(screen.getByTestId("apply-upgrade-live-btn")).toBeDisabled();
+
     await user.click(screen.getByTestId("apply-mode-sandbox"));
     expect(screen.queryByTestId("main-sandbox-lock-warning")).not.toBeInTheDocument();
-    expect(screen.getByTestId("force-upgrade-world-toggle")).toBeInTheDocument();
+    expect(screen.getByTestId("prepare-upgrade-test-btn")).toBeEnabled();
+  });
+
+  it("surfaces a 409 sandbox-limit conflict from prepare-test inline in Step 3 without opening an operation", async () => {
+    const user = userEvent.setup();
+    mockApi.planServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      mode: "advanced",
+      source_mc: "1.20.4",
+      target_mc: "1.21.4",
+      matrix: CLEAN_MATRIX,
+      status: "planned",
+    });
+    mockApi.prepareServerUpgradeTest.mockRejectedValue(
+      new ApiError(
+        409,
+        "BRANCH_CONCURRENCY_LIMIT",
+        "Branch 'test' is already running (limit: 1 active test branch per server). Stop 'test' first, then start this branch.",
+      ),
+    );
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="fabric"
+        currentMc="1.20.4"
+      />,
+    );
+
+    const targetMc = screen.getByLabelText("Target Minecraft");
+    await user.clear(targetMc);
+    await user.type(targetMc, "1.21.4");
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+    await screen.findByTestId("upgrade-compatibility-matrix");
+    await user.click(screen.getByTestId("continue-upgrade-btn"));
+    await user.click(await screen.findByTestId("apply-mode-sandbox"));
+    await user.click(screen.getByTestId("prepare-upgrade-test-btn"));
+
+    const banner = await screen.findByTestId("upgrade-error-banner");
+    expect(banner).toHaveTextContent(/Branch 'test' is already running/);
+    expect(screen.queryByTestId("upgrade-live-progress-card")).not.toBeInTheDocument();
     expect(screen.getByTestId("prepare-upgrade-test-btn")).toBeEnabled();
   });
 

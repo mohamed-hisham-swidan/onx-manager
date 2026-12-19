@@ -464,6 +464,7 @@ class GitMergeService:
         set_mergeable_array_keys=SET_MERGEABLE_ARRAY_KEYS,
         environment_choice=None,
         source_branch_name=None,
+        ignore_source_dirty=False,
     ):
         server_root = Path(os.path.abspath(str(server_root)))
         runner = self._open_runner(server_id)
@@ -637,10 +638,12 @@ class GitMergeService:
                     out.append(path)
             return out
 
-        for branch_name, wt in [
-            (target_branch_name, target_wt),
-            ((source_branch_name or p1) if source_wt else None, source_wt),
-        ]:
+        dirty_checks = [(target_branch_name, target_wt)]
+        if not ignore_source_dirty:
+            dirty_checks.append(
+                ((source_branch_name or p1) if source_wt else None, source_wt)
+            )
+        for branch_name, wt in dirty_checks:
             if wt is None:
                 continue
             dp = dirty_paths_in(wt)

@@ -20,6 +20,7 @@ import {
 
 export interface UpgradePinnedBannerProps {
   serverId: string;
+  onOpenChangeVersion?: () => void;
 }
 
 const TERMINAL_STATUSES = new Set([
@@ -200,7 +201,7 @@ function DiscardActionSlot({
   );
 }
 
-export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
+export function UpgradePinnedBanner({ serverId, onOpenChangeVersion }: UpgradePinnedBannerProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const navigate = useNavigate();
   const branchCtx = useServerBranchContext();
@@ -371,7 +372,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 size="sm"
                 variant="primary"
                 icon="restart"
-                onClick={() => navigate(changeVersionUrl)}
+                onClick={() => (onOpenChangeVersion ? onOpenChangeVersion() : navigate(changeVersionUrl))}
               >
                 Try Again
               </Button>
@@ -681,7 +682,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     size="sm"
                     variant={canApplyDirect ? "secondary" : "primary"}
                     icon="version-switch"
-                    onClick={() => navigate(changeVersionUrl)}
+                    onClick={() => (onOpenChangeVersion ? onOpenChangeVersion() : navigate(changeVersionUrl))}
                   >
                     {active.status === "planned" ? "Review plan" : "Resume"}
                   </Button>

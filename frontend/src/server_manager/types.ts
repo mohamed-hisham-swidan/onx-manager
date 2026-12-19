@@ -807,7 +807,7 @@ export interface MergeCommitsRequest {
   force?: boolean;
   force_reason?: string | null;
   force_bypass_protection?: boolean;
-  on_dirty?: "reject" | "commit" | "discard";
+  on_dirty?: "reject" | "commit" | "discard" | "ignore";
 }
 
 export interface MergeCommitsResponse {

@@ -415,16 +415,13 @@ describe("VersioningModals accessibility and migration contracts", () => {
       const dirtyPanel = await screen.findByTestId("merge-dirty-worktree-panel");
       expect(dirtyPanel).toHaveTextContent("add_plugin");
       expect(dirtyPanel).toHaveTextContent("onx-jars.lock.json");
-      expect(dirtyPanel).toHaveTextContent("Pending plugin/mod changes");
       expect(dirtyPanel).toHaveTextContent("config/app.yml");
 
-      // Test Discard inline confirmation flow
-      await user.click(screen.getByTestId("merge-discard-and-continue-btn"));
-      expect(screen.getByTestId("merge-discard-confirm-box")).toHaveTextContent(
-        "permanently discards",
-      );
+      // Both Commit & Merge and Merge Last Commit are offered when commits differ
+      expect(screen.getByTestId("merge-last-commit-btn")).toHaveTextContent("Merge Last Commit");
+      expect(screen.getByTestId("merge-save-and-continue-btn")).toHaveTextContent("Commit & Merge");
 
-      // Click Save Changes & Merge to retry with on_dirty='commit'
+      // Click Commit & Merge to retry with on_dirty='commit'
       await user.click(screen.getByTestId("merge-save-and-continue-btn"));
 
       await waitFor(() => {
@@ -471,7 +468,9 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       const panel = await screen.findByTestId("merge-dirty-worktree-panel");
       expect(panel).toHaveTextContent("add_plugin");
-      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+      expect(screen.queryByTestId("merge-last-commit-btn")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("merge-up-to-date-note")).not.toBeInTheDocument();
+      expect(screen.getByTestId("merge-save-and-continue-btn")).toHaveTextContent("Commit & Merge");
 
       await user.click(screen.getByTestId("merge-save-and-continue-btn"));
 
@@ -516,12 +515,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       const dirtyPanel = await screen.findByTestId("merge-dirty-worktree-panel");
       expect(dirtyPanel).toHaveTextContent("server.properties");
-      expect(dirtyPanel).toHaveTextContent("Automatic discard is disabled for main");
-      expect(screen.getByTestId("merge-save-target-btn")).toHaveTextContent(
-        "Save Changes & Retry Merge",
-      );
+      expect(dirtyPanel).toHaveTextContent("main");
+      expect(screen.getByTestId("merge-save-target-btn")).toHaveTextContent("Commit & Merge");
       expect(screen.queryByTestId("merge-save-and-continue-btn")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("merge-discard-and-continue-btn")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("merge-last-commit-btn")).not.toBeInTheDocument();
     });
   });
 
@@ -1003,7 +1000,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       },
     ];
 
-    it.each(["source", "target"] as const)("applies the pinned %s setup and keeps the branch while syncing", async (side) => {
+    it("automatically uses the source branch setup without showing setup-choice cards", async () => {
       const user = userEvent.setup();
       const target = { branch: "main", sha: "a".repeat(40), loader: "purpur", loader_version: "2329", minecraft_version: "1.21.1", plugins_count: 4 };
       const source = { branch: "test", sha: "b".repeat(40), loader: "purpur", loader_version: "2568", minecraft_version: "1.21.11", plugins_count: 9, added_plugins_sample: ["TAB"] };
@@ -1011,40 +1008,52 @@ describe("VersioningModals accessibility and migration contracts", () => {
         target_summary: target, source_summary: source, online_mode_disabled_warning: true });
       mockMergeServerCommits.mockResolvedValueOnce({ live_sync: "syncing", operation_id: "apply" });
       render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
-      expect(await screen.findByText("Which server setup should main use?")).toBeInTheDocument();
-      const use = screen.getByRole("radio", { name: "Use test" });
-      const keep = screen.getByRole("radio", { name: "Keep main" });
-      expect(use).not.toBeChecked();
-      expect(keep).not.toBeChecked();
-      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
-      expect(screen.getByText("Includes TAB")).toBeInTheDocument();
-      expect(screen.getByText("9 plugins/mods")).toBeInTheDocument();
-      expect(screen.getByText("4 plugins/mods")).toBeInTheDocument();
-      expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
-      await user.click(use);
-      expect(screen.getByText(/test turns off Minecraft account verification/)).toBeInTheDocument();
-      if (side === "target") {
-        await user.click(keep);
-        expect(screen.queryByText(/online-mode=false/)).not.toBeInTheDocument();
-      }
-      await user.click(screen.getByRole("button", { name: side === "source" ? "Apply test to main" : "Keep main setup" }));
+      const mergeBtn = await screen.findByRole("button", { name: "Merge Branch" });
+      await waitFor(() => expect(mergeBtn).not.toBeDisabled());
+      expect(screen.queryByText("Which server setup should main use?")).not.toBeInTheDocument();
+      await user.click(mergeBtn);
       expect(mockMergeServerCommits).toHaveBeenCalledWith("srv-1", expect.objectContaining({
-        environment_choice: side, expected_source_sha: source.sha, expected_target_sha: target.sha,
+        environment_choice: "source", expected_source_sha: source.sha, expected_target_sha: target.sha,
       }));
       expect(await screen.findByText(/Applying changes to your server/)).toBeInTheDocument();
       expect(mockDeleteServerBranch).not.toHaveBeenCalled();
     });
 
-    it("offers the server's setup choice when the preview was outdated", async () => {
+    it("automatically retries with source setup when ENVIRONMENT_CHOICE_REQUIRED is returned", async () => {
       const user = userEvent.setup();
       const summary = { loader: "purpur", minecraft_version: "1.21.1", loader_version: "2329", plugins_count: 4 };
-      mockMergeServerCommits.mockRejectedValueOnce({ code: "ENVIRONMENT_CHOICE_REQUIRED", detail: {
-        target: { ...summary, branch: "main", sha: "a" }, source: { ...summary, branch: "test", sha: "b", loader_version: "2330" },
-      } });
+      mockMergeServerCommits
+        .mockRejectedValueOnce({ code: "ENVIRONMENT_CHOICE_REQUIRED", detail: {
+          target: { ...summary, branch: "main", sha: "a" }, source: { ...summary, branch: "test", sha: "b", loader_version: "2330" },
+        } })
+        .mockResolvedValueOnce({ live_sync: "syncing", operation_id: "apply" });
       render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
       await user.click(screen.getByRole("button", { name: "Merge Branch" }));
-      expect(await screen.findByRole("radio", { name: "Keep main" })).not.toBeChecked();
-      expect(screen.getByRole("button", { name: "Apply test to main" })).toBeDisabled();
+      await waitFor(() => {
+        expect(mockMergeServerCommits).toHaveBeenNthCalledWith(2, "srv-1", expect.objectContaining({
+          environment_choice: "source", expected_target_sha: "a", expected_source_sha: "b",
+        }));
+      });
+      expect(await screen.findByText(/Applying changes to your server/)).toBeInTheDocument();
+    });
+
+    it("merges the last commit via on_dirty=ignore without deleting the dirty source branch", async () => {
+      const user = userEvent.setup();
+      mockGetLiveChanges.mockResolvedValueOnce({
+        changes: [{ path: "server.properties" }],
+        auto_commit: null,
+      });
+      mockMergeServerCommits.mockResolvedValueOnce({ commit_id: "eeee5555", live_sync: "applied", warnings: [] });
+      render(<MergeBranchModal isOpen serverId="srv-1" branches={branches} initialSourceBranch="test" onClose={vi.fn()} />);
+      const lastCommitBtn = await screen.findByTestId("merge-last-commit-btn");
+      await user.click(lastCommitBtn);
+      await waitFor(() => {
+        expect(mockMergeServerCommits).toHaveBeenCalledWith("srv-1", expect.objectContaining({
+          target_branch_name: "main",
+          source_branch_name: "test",
+          on_dirty: "ignore",
+        }));
+      });
       expect(mockDeleteServerBranch).not.toHaveBeenCalled();
     });
 

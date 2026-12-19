@@ -100,8 +100,8 @@ export const FALLBACK_DEFAULTS: SystemFormState = {
   event_bus_retry_attempts: 3,
   saga_timeout_seconds: 300,
   metrics_interval_seconds: 5.0,
-  server_startup_timeout_seconds: 600,
-  test_boot_timeout_seconds: 120,
+  server_startup_timeout_seconds: 400,
+  test_boot_timeout_seconds: 400,
   host_ram_reserve_mb: 0,
   host_cpu_reserve: 0,
 };

@@ -25,7 +25,6 @@ import {
   readDismissedUpgradeOutcomeIds,
   writeDismissedUpgradeOutcomeId,
 } from "./upgradeDismissal";
-import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import type {
   CompatibilityMatrixPayload,
   ManualDownloadBlockerItem,
@@ -107,6 +106,12 @@ const DEFAULT_UPGRADE_STEPS: OperationStep[] = [
   buildDefaultStep("SWAP_LIVE_TREE", 3),
   buildDefaultStep("HEALTH_GATE", 4),
   buildDefaultStep("FINALIZE", 5),
+];
+
+const DEFAULT_PREPARE_TEST_STEPS: OperationStep[] = [
+  buildDefaultStep("PREPARE_AND_DOWNLOAD", 0),
+  buildDefaultStep("STAGE_FILES", 1),
+  buildDefaultStep("START_TEST", 2),
 ];
 
 function readSavedUpgradeStep(upgradeId: string): 1 | 2 | 3 | null {
@@ -692,20 +697,33 @@ function SafeUpgradeWizardModalInner({
         activeBranchInfo.runtime_status === "starting" ||
         activeBranchInfo.worktree_locked),
   );
-  const blockingSandboxBranches = useMemo(
+  const runningBranches = useMemo(
     () =>
       (branchesQuery.data ?? [])
         .filter(
           (b) =>
             b.name !== "main" &&
-            Boolean(
-              b.worktree_locked ||
-                b.runtime_status === "running" ||
-                b.runtime_status === "starting",
-            ),
+            (b.runtime_status === "running" || b.runtime_status === "starting"),
         )
         .map((b) => b.name),
     [branchesQuery.data],
+  );
+  const lockedOnlyBranches = useMemo(
+    () =>
+      (branchesQuery.data ?? [])
+        .filter(
+          (b) =>
+            b.name !== "main" &&
+            Boolean(b.worktree_locked) &&
+            b.runtime_status !== "running" &&
+            b.runtime_status !== "starting",
+        )
+        .map((b) => b.name),
+    [branchesQuery.data],
+  );
+  const directApplyBlockedBranches = useMemo(
+    () => [...runningBranches, ...lockedOnlyBranches],
+    [runningBranches, lockedOnlyBranches],
   );
 
   const initialLoader = useMemo(
@@ -796,7 +814,6 @@ function SafeUpgradeWizardModalInner({
   const [mainApplyMode, setMainApplyMode] = useState<"direct" | "sandbox">(
     "direct",
   );
-  const [showStep3PathDetails, setShowStep3PathDetails] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [isPlanning, setIsPlanning] = useState(false);
 
@@ -948,8 +965,23 @@ function SafeUpgradeWizardModalInner({
     }
   }, [matchedServerRun, upgrade]);
 
+  const storeActivePrepareTestOpId = useOperationStore((s) => {
+    for (const op of Object.values(s.operations)) {
+      if (
+        op.target_type === "server" &&
+        op.target_id === serverId &&
+        op.type === "PREPARE_UPGRADE_TEST" &&
+        !isOperationTerminalStatus(op.status)
+      ) {
+        return op.id;
+      }
+    }
+    return null;
+  });
+
   const trackedOpId =
     activeOperationId ??
+    storeActivePrepareTestOpId ??
     (upgrade?.status === "applying" ? upgrade.operation_id : null) ??
     (activeRun?.status === "applying" ? activeRun.operation_id : null) ??
     null;
@@ -1013,11 +1045,42 @@ function SafeUpgradeWizardModalInner({
           serverId,
           consoleBranch,
         );
+        if (op.type === "PREPARE_UPGRADE_TEST" && op.status === "CANCELLED") {
+          queueMicrotask(() => setActiveOperationId(null));
+        }
         if (upgrade && typeof api.getServerUpgrade === "function") {
           void Promise.resolve(api.getServerUpgrade(serverId, upgrade.id))
             .then((fresh) => {
               if (!fresh) return;
               setUpgrade(fresh);
+              if (
+                op.type === "PREPARE_UPGRADE_TEST" &&
+                op.status === "COMPLETED" &&
+                fresh.upgrade_branch
+              ) {
+                void invalidateServerMutationQueries(
+                  queryClient,
+                  serverId,
+                  fresh.upgrade_branch,
+                );
+                branchCtx?.setBranch(fresh.upgrade_branch);
+                onClose();
+                navigate(
+                  `/servers/${serverId}/console?branch=${encodeURIComponent(fresh.upgrade_branch)}`,
+                );
+                return;
+              }
+              if (
+                op.type === "PREPARE_UPGRADE_TEST" &&
+                (op.status === "FAILED" || op.status === "TIMED_OUT")
+              ) {
+                setPrepareError(
+                  fresh.error_message ||
+                    op.error_message ||
+                    "Preparing the test branch failed.",
+                );
+                return;
+              }
               if (
                 fresh.status === "active_pinned" ||
                 fresh.status === "confirmed" ||
@@ -1263,7 +1326,6 @@ function SafeUpgradeWizardModalInner({
     setKeepPaths([]);
     setIncompatiblePaths(new Set());
     setMainApplyMode("direct");
-    setShowStep3PathDetails(false);
     setConflictChoices({});
     setPlanError(null);
     setPrepareError(null);
@@ -1323,7 +1385,6 @@ function SafeUpgradeWizardModalInner({
       setExcludedPaths(nextExcluded);
       setKeepPaths(nextKept);
       setMainApplyMode("direct");
-      setShowStep3PathDetails(false);
       setMatrixFilter("all");
       setStep(2);
       invalidateUpgradeQueries();
@@ -1460,10 +1521,14 @@ function SafeUpgradeWizardModalInner({
 
   function seedOperationIfPresent(
     opId: string | null | undefined,
-    opType: "SERVER_UPGRADE" | "BACKUP_RESTORE",
+    opType: "SERVER_UPGRADE" | "PREPARE_UPGRADE_TEST" | "BACKUP_RESTORE",
   ) {
     if (!opId) return;
     handledTerminalOpRef.current = null;
+    const defaultSteps =
+      opType === "PREPARE_UPGRADE_TEST"
+        ? DEFAULT_PREPARE_TEST_STEPS
+        : DEFAULT_UPGRADE_STEPS;
     const seeded: OperationDetail = {
       id: opId,
       type: opType,
@@ -1472,13 +1537,13 @@ function SafeUpgradeWizardModalInner({
       target_id: serverId,
       actor_id: null,
       idempotency_key: null,
-      current_step_id: DEFAULT_UPGRADE_STEPS[0].step_id,
+      current_step_id: defaultSteps[0].step_id,
       last_event_seq: 0,
       failure_code: null,
       error_message: null,
       cancellation_requested: false,
       timeout_seconds: timeoutSeconds ?? 900,
-      steps: DEFAULT_UPGRADE_STEPS,
+      steps: defaultSteps,
       created_at: new Date().toISOString(),
       started_at: null,
       finished_at: null,
@@ -1516,8 +1581,13 @@ function SafeUpgradeWizardModalInner({
       setUpgrade(response.upgrade);
       setRuntime(response.runtime);
       const opId = response.operation_id ?? response.upgrade.operation_id;
-      if (opId && response.upgrade.status === "applying") {
-        seedOperationIfPresent(opId, "SERVER_UPGRADE");
+      if (
+        opId &&
+        response.upgrade.status !== "testing" &&
+        response.upgrade.status !== "needs_resolution" &&
+        !TERMINAL_UPGRADE_STATUSES.has(response.upgrade.status)
+      ) {
+        seedOperationIfPresent(opId, "PREPARE_UPGRADE_TEST");
       }
       invalidateUpgradeQueries();
 
@@ -1941,11 +2011,19 @@ function SafeUpgradeWizardModalInner({
     );
   }, [trackedOperationLogs, trackedOperation?.metadata?.logs]);
 
+  const isPrepareTestFailed = Boolean(
+    trackedOperation &&
+      trackedOperation.type === "PREPARE_UPGRADE_TEST" &&
+      (trackedOperation.status === "FAILED" ||
+        trackedOperation.status === "TIMED_OUT"),
+  );
+
   const effectiveStep: 1 | 2 | 3 | 4 =
     applyResult?.status === "active_pinned" ||
     applyResult?.status === "confirmed" ||
     rolledBack ||
-    failedOnly
+    failedOnly ||
+    isPrepareTestFailed
       ? 4
       : step;
 
@@ -2020,32 +2098,21 @@ function SafeUpgradeWizardModalInner({
       </div>
     ) : effectiveStep === 2 ? (
       <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button type="button" variant="ghost" disabled={isPlanning} onClick={() => setStep(1)}>
+          Back
+        </Button>
         <Button
           type="button"
-          variant="secondary"
-          icon="restart"
+          data-testid="continue-upgrade-btn"
+          variant="primary"
+          icon="chevron-right"
+          iconPosition="right"
           loading={isPlanning}
-          onClick={() => void handleReevaluate()}
+          disabled={hasUnresolvedBlockers}
+          onClick={() => void handleContinueToApply()}
         >
-          Recheck compatibility
+          Review changes
         </Button>
-        <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" disabled={isPlanning} onClick={() => setStep(1)}>
-            Back
-          </Button>
-          <Button
-            type="button"
-            data-testid="continue-upgrade-btn"
-            variant="primary"
-            icon="chevron-right"
-            iconPosition="right"
-            loading={isPlanning}
-            disabled={hasUnresolvedBlockers}
-            onClick={() => void handleContinueToApply()}
-          >
-            Review changes
-          </Button>
-        </div>
       </div>
     ) : effectiveStep === 3 ? (
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2245,31 +2312,6 @@ function SafeUpgradeWizardModalInner({
       footer={footer}
       modalTestId="change-version-modal"
     >
-      {/* Active plan bar */}
-      {upgrade &&
-        !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) &&
-        effectiveStep < 4 && !isOperationInFlight && !isAdvancedMainStep3 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
-                {formatUpgradeStatus(upgrade.status)}
-              </span>
-            </div>
-            <Button
-              type="button"
-              data-testid="start-fresh-upgrade-btn"
-              size="sm"
-              variant="ghost"
-              icon="restart"
-              disabled={isOperationInFlight || isPlanning}
-              onClick={() => handleStartFresh()}
-            >
-              Start Fresh
-            </Button>
-            <span className="text-text-secondary">Starting fresh abandons the current plan.</span>
-          </div>
-        )}
-
       {/* Shared Target Context Banner across Steps 1, 2, 3 */}
       {effectiveStep < 4 && !isAdvancedMainStep3 && (
         <TargetContextBanner
@@ -2469,7 +2511,6 @@ function SafeUpgradeWizardModalInner({
                 <span className={matrixCounts.blockers ? "text-status-danger" : "text-text-secondary"}>{matrixCounts.blockers} add-on blockers</span>
               </p>}
             </div>
-            {downgradeNotice}
 
           {hasUnresolvedBlockers && (
             <Banner
@@ -2636,7 +2677,7 @@ function SafeUpgradeWizardModalInner({
 
           {matrixSelectionDirty && (
             <p className="text-xs font-medium text-status-warning">
-                Selections changed. Recheck compatibility or review changes to refresh the plan.
+                Selections changed. Click Review changes to refresh the plan.
             </p>
           )}
 
@@ -2872,77 +2913,6 @@ function SafeUpgradeWizardModalInner({
             <div className="space-y-4">
               {upgradeTargetsMain ? (
                 <div className="space-y-3">
-                  {/* Compact single-row plan strip */}
-                  <div
-                    data-testid="step3-plan-summary-strip"
-                    className="rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2.5 text-xs space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span className="inline-flex items-center gap-1 font-semibold text-text-primary">
-                          <Icon name="version-branch" size={13} className="text-text-muted" />
-                          Branch: main
-                        </span>
-                        <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
-                          {formatUpgradeStatus(upgrade.status)}
-                        </span>
-                        <span className="text-text-secondary tabular-nums">
-                          {[
-                            `${matrixCounts.updates} ${matrixCounts.updates === 1 ? "update" : "updates"}`,
-                            keepPaths.length > 0 ? `${keepPaths.length} kept` : null,
-                            excludedPaths.length > 0 ? `${excludedPaths.length} excluded` : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                        {(keepPaths.length > 0 || excludedPaths.length > 0) && (
-                          <button
-                            type="button"
-                            data-testid="step3-toggle-path-details-btn"
-                            onClick={() => setShowStep3PathDetails((prev) => !prev)}
-                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-text-accent hover:underline cursor-pointer"
-                          >
-                            <span>{showStep3PathDetails ? "Hide details" : "Details"}</span>
-                            <Icon
-                              name={showStep3PathDetails ? "chevron-up" : "chevron-down"}
-                              size={12}
-                            />
-                          </button>
-                        )}
-                      </div>
-                      {!isOperationInFlight && (
-                        <Button
-                          type="button"
-                          data-testid="start-fresh-upgrade-btn"
-                          size="sm"
-                          variant="ghost"
-                          icon="restart"
-                          disabled={isOperationInFlight || isPlanning}
-                          onClick={() => handleStartFresh()}
-                        >
-                          Start Fresh
-                        </Button>
-                      )}
-                    </div>
-                    {showStep3PathDetails &&
-                      (keepPaths.length > 0 || excludedPaths.length > 0) && (
-                        <div className="border-t border-border-subtle pt-2 text-xs text-text-secondary space-y-1 wrap-anywhere">
-                          {keepPaths.length > 0 && (
-                            <p>
-                              <span className="font-medium text-text-primary">Keep:</span>{" "}
-                              {keepPaths.join(", ")}
-                            </p>
-                          )}
-                          {excludedPaths.length > 0 && (
-                            <p>
-                              <span className="font-medium text-text-primary">Exclude:</span>{" "}
-                              {excludedPaths.join(", ")}
-                            </p>
-                          )}
-                        </div>
-                      )}
-                  </div>
-
                   {/* Unified Single-Card Apply Panel */}
                   <div
                     data-testid="main-upgrade-apply-card"
@@ -3010,15 +2980,34 @@ function SafeUpgradeWizardModalInner({
                       </label>
                     </div>
 
-                    {mainApplyMode === "direct" && blockingSandboxBranches.length > 0 && (
+                    {runningBranches.length > 0 && (
                       <div data-testid="main-sandbox-lock-warning">
                         <Banner
                           variant="warning"
-                          title="Running sandbox blocks direct main update"
-                          description={`Stop running sandbox ${blockingSandboxBranches.join(", ")} before updating main directly, or choose "Test in isolated sandbox first".`}
+                          title={
+                            mainApplyMode === "direct"
+                              ? "Running sandbox blocks the main update"
+                              : "Running sandbox blocks a new test"
+                          }
+                          description={
+                            mainApplyMode === "direct"
+                              ? `Stop running sandbox ${runningBranches.join(", ")} before updating main.`
+                              : `Stop running sandbox ${runningBranches.join(", ")} first — only 1 active test branch can run per server.`
+                          }
                         />
                       </div>
                     )}
+                    {runningBranches.length === 0 &&
+                      mainApplyMode === "direct" &&
+                      lockedOnlyBranches.length > 0 && (
+                        <div data-testid="main-sandbox-lock-warning">
+                          <Banner
+                            variant="warning"
+                            title="Locked branch worktree blocks the main update"
+                            description={`The worktree of ${lockedOnlyBranches.join(", ")} is locked. Unlock it before updating main directly, or choose "Test in isolated sandbox first".`}
+                          />
+                        </div>
+                      )}
 
                     {mainApplyMode === "sandbox" && isForwardMcUpgrade && (
                       <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer rounded-lg border border-border-subtle bg-surface-muted p-3">
@@ -3041,8 +3030,6 @@ function SafeUpgradeWizardModalInner({
                         </span>
                       </label>
                     )}
-
-                    {downgradeNotice}
 
                     {upgrade.upgrade_branch && (
                       <div className="space-y-2.5 rounded-lg border border-border-subtle bg-surface-muted p-3">
@@ -3138,12 +3125,14 @@ function SafeUpgradeWizardModalInner({
                             hasBlockers ||
                             isOperationInFlight ||
                             !allConflictsResolved ||
-                            blockingSandboxBranches.length > 0
+                            directApplyBlockedBranches.length > 0
                           }
                           title={
-                            blockingSandboxBranches.length > 0
-                              ? `Stop running sandbox ${blockingSandboxBranches.join(", ")} before updating main directly.`
-                              : undefined
+                            runningBranches.length > 0
+                              ? `Stop running sandbox ${runningBranches.join(", ")} before updating main.`
+                              : lockedOnlyBranches.length > 0
+                                ? `Unlock the worktree of ${lockedOnlyBranches.join(", ")} before updating main directly.`
+                                : undefined
                           }
                           onClick={() => void handleApply()}
                         >
@@ -3159,13 +3148,29 @@ function SafeUpgradeWizardModalInner({
                           data-testid="prepare-upgrade-test-btn"
                           variant="primary"
                           icon="server"
-                          loading={isPreparing}
+                          loading={
+                            isPreparing ||
+                            (isOpRunning &&
+                              trackedOperation?.type === "PREPARE_UPGRADE_TEST")
+                          }
                           disabled={
-                            hasBlockers || isOperationInFlight || !allConflictsResolved
+                            hasBlockers ||
+                            isOperationInFlight ||
+                            !allConflictsResolved ||
+                            runningBranches.length > 0
+                          }
+                          title={
+                            runningBranches.length > 0
+                              ? `Stop running sandbox ${runningBranches.join(", ")} first — only 1 active test branch can run per server.`
+                              : undefined
                           }
                           onClick={() => void handlePrepareTest()}
                         >
-                          Test in sandbox
+                          {isPreparing ||
+                          (isOpRunning &&
+                            trackedOperation?.type === "PREPARE_UPGRADE_TEST")
+                            ? "Preparing sandbox…"
+                            : "Test in sandbox"}
                         </Button>
                       )}
                     </div>
@@ -3188,7 +3193,6 @@ function SafeUpgradeWizardModalInner({
                         : `Creates a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" so the running branch stays untouched.`}
                     </p>
                   </div>
-                  {downgradeNotice}
 
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -3238,7 +3242,6 @@ function SafeUpgradeWizardModalInner({
                     : "Stops the server, creates a rollback backup, and updates files around your worlds (server stays stopped)."}
                 </p>
               </div>
-                {downgradeNotice}
               <Button
                 type="button"
                 data-testid="apply-upgrade-live-btn"
@@ -3270,9 +3273,13 @@ function SafeUpgradeWizardModalInner({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-text-primary">
-                  Live Progress
+                  {isOpRunning ? "Live Progress" : "Operation Progress"}
                 </h4>
-                <p className="text-xs text-text-secondary">Closing this dialog leaves the operation running in background tasks.</p>
+                {isOpRunning && (
+                  <p className="text-xs text-text-secondary">
+                    Closing this dialog leaves the operation running in background tasks.
+                  </p>
+                )}
                 <div className="flex items-center gap-2 shrink-0">
                   {trackedOpId && (
                     <Button
@@ -3296,7 +3303,9 @@ function SafeUpgradeWizardModalInner({
                 steps={
                   trackedOperation?.steps && trackedOperation.steps.length > 0
                     ? trackedOperation.steps
-                    : DEFAULT_UPGRADE_STEPS
+                    : trackedOperation?.type === "PREPARE_UPGRADE_TEST"
+                      ? DEFAULT_PREPARE_TEST_STEPS
+                      : DEFAULT_UPGRADE_STEPS
                 }
                 currentStepId={trackedOperation?.current_step_id}
                 nowMs={nowMs}
@@ -3397,7 +3406,156 @@ function SafeUpgradeWizardModalInner({
       {/* STEP 4: Dedicated Completion, Confirmation & Rollback Cards */}
       {effectiveStep === 4 && (
         <div className="space-y-4">
-          {applyResult?.status === "active_pinned" && !rolledBack ? (
+          {isPrepareTestFailed ? (
+            <div
+              data-testid="upgrade-sandbox-failed-card"
+              role="alert"
+              className="space-y-4"
+            >
+              <div className="notice-danger space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-status-danger">
+                    <Icon name="alert" size={18} />
+                    <h4 className="text-sm font-bold">Sandbox test failed</h4>
+                  </div>
+                  <span
+                    data-testid="upgrade-outcome-badge"
+                    className="inline-flex items-center rounded-full border border-status-danger-border bg-surface-card px-2 py-0.5 text-[10px] font-semibold text-status-danger"
+                  >
+                    Failed
+                  </span>
+                </div>
+                <p className="text-xs text-text-secondary">
+                  {upgrade?.upgrade_branch
+                    ? `Branch "${upgrade.upgrade_branch}" was staged, but starting the isolated test server failed.`
+                    : "Preparing the isolated sandbox test failed."}
+                </p>
+                {(prepareError ||
+                  upgrade?.error_message ||
+                  trackedOperation?.error_message) && (
+                  <p className="font-mono text-[11px] text-status-danger break-words">
+                    {upgrade?.error_code || trackedOperation?.failure_code
+                      ? `${upgrade?.error_code || trackedOperation?.failure_code} — `
+                      : ""}
+                    {prepareError ||
+                      upgrade?.error_message ||
+                      trackedOperation?.error_message}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {upgrade?.upgrade_branch && (
+                    <Button
+                      type="button"
+                      data-testid="sandbox-failed-switch-branch-btn"
+                      size="sm"
+                      variant="secondary"
+                      icon="terminal"
+                      onClick={() => {
+                        const targetBranch = upgrade.upgrade_branch;
+                        if (!targetBranch) return;
+                        branchCtx?.setBranch(targetBranch);
+                        onClose();
+                        navigate(
+                          `/servers/${serverId}/console?branch=${encodeURIComponent(targetBranch)}`,
+                        );
+                      }}
+                    >
+                      Switch to Branch &amp; Inspect
+                    </Button>
+                  )}
+                  {upgrade?.upgrade_branch && (
+                    <Button
+                      type="button"
+                      data-testid="sandbox-failed-discard-btn"
+                      size="sm"
+                      variant="danger"
+                      icon="x"
+                      loading={isDiscarding}
+                      onClick={() => {
+                        void handleDiscardTest().then(() => {
+                          setActiveOperationId(null);
+                        });
+                      }}
+                    >
+                      Discard Test
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    data-testid="sandbox-failed-back-btn"
+                    size="sm"
+                    variant="primary"
+                    icon="restart"
+                    onClick={() => {
+                      setActiveOperationId(null);
+                      setPrepareError(null);
+                      setStep(3);
+                    }}
+                  >
+                    Back to Apply
+                  </Button>
+                </div>
+              </div>
+
+              {trackedOperation && (
+                <div className="rounded-xl border border-border-subtle bg-surface-muted p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-text-primary">
+                      Operation Summary
+                    </h4>
+                    {trackedOpId && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        icon="activity"
+                        onClick={() => {
+                          useOperationStore.getState().openDetails(trackedOpId);
+                          onClose();
+                        }}
+                      >
+                        View Logs
+                      </Button>
+                    )}
+                  </div>
+                  <OperationStepper
+                    steps={
+                      trackedOperation.steps && trackedOperation.steps.length > 0
+                        ? trackedOperation.steps
+                        : DEFAULT_PREPARE_TEST_STEPS
+                    }
+                    currentStepId={trackedOperation.current_step_id}
+                    nowMs={nowMs}
+                    operationStatus={trackedOperation.status}
+                  />
+                  {combinedLogs.length > 0 && (
+                    <div className="rounded-lg border border-border-subtle bg-surface-card overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setShowActivityLogs((prev) => !prev)}
+                        className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-semibold text-text-secondary hover:bg-surface-hover cursor-pointer"
+                      >
+                        <span>Activity Log ({combinedLogs.length})</span>
+                        <Icon
+                          name={showActivityLogs ? "chevron-up" : "chevron-down"}
+                          size={12}
+                        />
+                      </button>
+                      {showActivityLogs && (
+                        <div className="max-h-36 overflow-y-auto border-t border-border-subtle p-2.5 font-mono text-[11px] text-text-secondary space-y-0.5">
+                          {combinedLogs.map((line, idx) => (
+                            <div key={idx} className="break-all">
+                              {line}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : applyResult?.status === "active_pinned" && !rolledBack ? (
             (() => {
               const pinnedWarnings =
                 applyResult.matrix?.health_gate_warnings ??

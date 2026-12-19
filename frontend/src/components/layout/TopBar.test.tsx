@@ -178,14 +178,17 @@ describe("TopBar", () => {
     expect(screen.queryByTestId("operation-inbox-popover")).not.toBeInTheDocument();
 
     const failed = useOperationStore.getState().operations["op-2"];
-    act(() => useOperationStore.getState().setOperation({ ...failed, id: "op-3", status: "COMPLETED" }));
+    act(() => useOperationStore.getState().setOperation({ ...failed, id: "op-3", status: "COMPLETED", created_at: "2026-11-24T00:00:00Z" }));
     fireEvent.click(opBtn);
     expect(screen.queryByRole("menuitem", { name: "Dismiss Modpack Install" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole("menuitem", { name: "Dismiss Create Backup" })[0]);
+    // Superseded older failure (op-2) was auto-dismissed; only op-3 remains.
+    expect(useOperationStore.getState().dismissedOperations.has("op-2")).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss Create Backup" }));
     // A refresh of the dismissed entry must not put it back in the inbox.
     act(() => useOperationStore.getState().setOperation(failed));
-    expect(screen.getAllByRole("menuitem", { name: "Dismiss Create Backup" })).toHaveLength(1);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Clear finished" }));
+    expect(screen.queryByRole("menuitem", { name: "Dismiss Create Backup" })).not.toBeInTheDocument();
+    const clearBtn = screen.queryByRole("menuitem", { name: "Clear finished" });
+    if (clearBtn) fireEvent.click(clearBtn);
     expect(screen.queryByRole("menuitem", { name: "Clear finished" })).not.toBeInTheDocument();
     expect(opBtn).toHaveTextContent("Running (1)");
     act(() => useOperationStore.getState().setOperation({

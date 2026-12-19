@@ -232,6 +232,39 @@ LIGHTWEIGHT_BRANCH_SERVER_TYPES = frozenset(
 _ACTIVE_RUNTIME_STATUSES = ("starting", "running")
 
 
+def build_branch_limit_error(
+    blocking_branches: Sequence[str],
+    server_cap: int,
+    active_count: int | None = None,
+    *,
+    server_id: str | None = None,
+) -> BranchConcurrencyLimitError:
+    """Build the actionable error for a server already at its active test-branch cap."""
+    blocking = list(blocking_branches)
+    if len(blocking) == 1:
+        limit_msg = (
+            f"Branch '{blocking[0]}' is already running "
+            f"(limit: {server_cap} active test branch per server). "
+            f"Stop '{blocking[0]}' first, then start this branch."
+        )
+    else:
+        joined = ", ".join(f"'{b}'" for b in blocking)
+        limit_msg = (
+            f"Branches {joined} are already running "
+            f"(limit: {server_cap} active test branches per server). "
+            "Stop an active test branch first, then start this branch."
+        )
+    return BranchConcurrencyLimitError(
+        limit_msg,
+        details={
+            "server_id": server_id,
+            "active_count": len(blocking) if active_count is None else active_count,
+            "limit": server_cap,
+            "active_branches": blocking,
+        },
+    )
+
+
 @dataclass(frozen=True)
 class BranchAdmissionDecision:
     runtime_id: str
@@ -449,27 +482,11 @@ class RuntimeAdmissionScheduler:
                         str(r.get("branch_name") or "unknown")
                         for r in server_branch_rows
                     ]
-                    if len(blocking_branches) == 1:
-                        limit_msg = (
-                            f"Branch '{blocking_branches[0]}' is already running "
-                            f"(limit: {server_cap} active test branch per server). "
-                            f"Stop '{blocking_branches[0]}' first, then start this branch."
-                        )
-                    else:
-                        joined = ", ".join(f"'{b}'" for b in blocking_branches)
-                        limit_msg = (
-                            f"Branches {joined} are already running "
-                            f"(limit: {server_cap} active test branches per server). "
-                            "Stop an active test branch first, then start this branch."
-                        )
-                    raise BranchConcurrencyLimitError(
-                        limit_msg,
-                        details={
-                            "server_id": server_id,
-                            "active_count": len(server_branch_rows),
-                            "limit": server_cap,
-                            "active_branches": blocking_branches,
-                        },
+                    raise build_branch_limit_error(
+                        blocking_branches,
+                        server_cap,
+                        len(server_branch_rows),
+                        server_id=server_id,
                     )
 
                 # Earmarked RAM/cores
@@ -533,19 +550,31 @@ class RuntimeAdmissionScheduler:
                 headroom = ResourcePreflightProbe.check_headroom(
                     srv_type, custom_floor_mb=mem_max, custom_floor_cores=req_cores
                 )
+                avail_ram_mb = getattr(headroom, "available_ram_mb", 0)
+                avail_cores = getattr(headroom, "available_cores", 0)
                 if (
-                    earmarked_ram + mem_max > getattr(headroom, "available_ram_mb", 0)
-                    or earmarked_cores + req_cores > getattr(headroom, "available_cores", 0)
+                    earmarked_ram + mem_max > avail_ram_mb
+                    or earmarked_cores + req_cores > avail_cores
                 ):
+                    earmark_note = (
+                        f"; {earmarked_ram} MB RAM / "
+                        f"{earmarked_cores} cores reserved by starting runs"
+                        if earmarked_ram or earmarked_cores
+                        else ""
+                    )
                     raise InsufficientResourcesError(
-                        message="Insufficient resources for branch runtime",
+                        message=(
+                            f"Insufficient resources for branch runtime "
+                            f"(needs {mem_max} MB RAM / {req_cores} cores; "
+                            f"available {avail_ram_mb} MB RAM / {avail_cores} cores{earmark_note})"
+                        ),
                         details={
                             "earmarked_ram_mb": earmarked_ram,
                             "required_ram_mb": mem_max,
-                            "available_ram_mb": getattr(headroom, "available_ram_mb", 0),
+                            "available_ram_mb": avail_ram_mb,
                             "earmarked_cores": earmarked_cores,
                             "required_cores": req_cores,
-                            "available_cores": getattr(headroom, "available_cores", 0),
+                            "available_cores": avail_cores,
                         },
                     )
 

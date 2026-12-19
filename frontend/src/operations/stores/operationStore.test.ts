@@ -57,6 +57,30 @@ describe("operationStore", () => {
     expect(useOperationStore.getState().activeDetailsId).toBeNull();
   });
 
+  it("auto-dismisses older failed operations of the same type and target when a newer one succeeds", () => {
+    const store = useOperationStore.getState();
+    store.setOperation({
+      ...dummyOp,
+      id: "op-fail-old",
+      type: "SERVER_UPGRADE",
+      target_type: "server",
+      target_id: "srv-1",
+      status: "FAILED",
+      created_at: "2026-12-19T10:36:00Z",
+    });
+    store.setOperation({
+      ...dummyOp,
+      id: "op-ok-new",
+      type: "SERVER_UPGRADE",
+      target_type: "server",
+      target_id: "srv-1",
+      status: "COMPLETED",
+      created_at: "2026-12-19T11:07:00Z",
+    });
+    expect(useOperationStore.getState().dismissedOperations.has("op-fail-old")).toBe(true);
+    expect(useOperationStore.getState().dismissedOperations.has("op-ok-new")).toBe(false);
+  });
+
   it("stores and removes an operation", () => {
     const store = useOperationStore.getState();
     store.setOperation(dummyOp);

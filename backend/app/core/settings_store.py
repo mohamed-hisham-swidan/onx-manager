@@ -54,8 +54,8 @@ _DEFAULTS: dict[str, Any] = {
     "resource_floor_cores": 2,
     "global_max_concurrent_runs": 3,
     "stale_run_timeout_hours": 6.0,
-    "server_startup_timeout_seconds": 600,
-    "test_boot_timeout_seconds": 120,
+    "server_startup_timeout_seconds": 400,
+    "test_boot_timeout_seconds": 400,
     "host_ram_reserve_mb": 0,
     "host_cpu_reserve": 0.0,
 }
@@ -117,8 +117,8 @@ class LiveSettings:
     resource_floor_cores: int = 2
     global_max_concurrent_runs: int = 3
     stale_run_timeout_hours: float = 6.0
-    server_startup_timeout_seconds: int = 600
-    test_boot_timeout_seconds: int = 120
+    server_startup_timeout_seconds: int = 400
+    test_boot_timeout_seconds: int = 400
     host_ram_reserve_mb: int = 0
     host_cpu_reserve: float = 0.0
 
