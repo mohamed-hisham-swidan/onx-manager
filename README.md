@@ -12,7 +12,7 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and tes
   <a href="https://github.com/mohamed-hisham-swidan/onx-manager/releases"><img src="https://img.shields.io/badge/v0.1.1-0ea5e9?style=flat&logo=git&logoColor=white" alt="v0.1.1" /></a>&nbsp;&nbsp;<a href="https://github.com/mohamed-hisham-swidan/onx-manager/actions/workflows/ci-linux.yml"><img src="https://img.shields.io/github/actions/workflow/status/mohamed-hisham-swidan/onx-manager/ci-linux.yml?style=flat&logo=githubactions&logoColor=white&label=Tests" alt="Tests" /></a>&nbsp;&nbsp;<a href="#quick-start"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker" /></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/AGPL--3.0-663399?style=flat&logo=gnu&logoColor=white" alt="AGPL-3.0" /></a>&nbsp;&nbsp;<a href="https://discord.gg/8AfQMv4CH"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
-![ONX Manager Dashboard](docs/assets/media/hero-dashboard.png)
+![ONX Manager Dashboard](docs/assets/media/a440fce1-3a6a-4eb3-97f2-84246389f339.png)
 
 </div>
 
@@ -35,19 +35,19 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 **Live Console & Metrics**
 
-![Live Console and Metrics](docs/assets/media/demo-console-metrics.gif)
+[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
 
 **Change Version & Automatic Rollback**
 
-![Change Version and Automatic Rollback](docs/assets/media/demo-safe-upgrade.gif)
+[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
 
 **Modrinth Marketplace Install**
 
-![Modrinth Marketplace Install](docs/assets/media/demo-modrinth-install.gif)
+[Watch the demo video (onx-manager-demo.mp4)](docs/assets/media/onx-manager-demo.mp4)
 
 **Network & Public Exposure**
 
-![Network and Public Exposure](docs/assets/media/exposure-tunnels.png)
+![Network and Public Exposure](docs/assets/media/Screenshot_٢٠٢٦١٢١٨_١٣٠٦١٠.png)
 
 ---
 
