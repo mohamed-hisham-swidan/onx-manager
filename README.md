@@ -33,7 +33,7 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 ### In Action
 
-**Live Console & Metrics, Change Version & Automatic Rollback, Modrinth Marketplace Install**
+**Live Console & Metrics, Change Version, Modrinth Marketplace Install**
 
 [Watch the demo video](https://github.com/mohamed-hisham-swidan/onx-manager/issues/9)
 
