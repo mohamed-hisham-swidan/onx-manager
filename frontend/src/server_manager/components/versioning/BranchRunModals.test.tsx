@@ -358,7 +358,9 @@ describe("BranchRunModals", () => {
           plugin_port_names: [],
         });
       });
-      expect(screen.getByLabelText("Game Port")).toHaveValue(25610);
+      await waitFor(() => {
+        expect(screen.getByLabelText("Game Port")).toHaveValue(25610);
+      });
       expect(screen.getByLabelText("RCON Port")).toHaveValue(25611);
       expect(screen.getByLabelText("Query Port (optional)")).toHaveValue(25612);
       expect(onUpdated).toHaveBeenCalledWith(mockPortSet);
