@@ -170,7 +170,7 @@ class TestBootTimeoutResolution:
 
     Old: max(server startup, legacy health-gate boot) else a caller default.
     New: the per-server ``startup_timeout_seconds`` override is authoritative;
-    without one the live ``server_startup_timeout_seconds`` (600) applies and
+    without one the live ``server_startup_timeout_seconds`` (400) applies and
     the legacy health-gate column is never consulted.
     """
 
@@ -185,10 +185,10 @@ class TestBootTimeoutResolution:
         assert effective_startup_timeout(30) == 30
         assert effective_startup_timeout(1800) == 1800
 
-    def test_falls_back_to_live_default_600_when_unset(self) -> None:
-        assert effective_startup_timeout(None) == 600
+    def test_falls_back_to_live_default_400_when_unset(self) -> None:
+        assert effective_startup_timeout(None) == 400
         # Falsy 0 keeps the ``override or live`` fallback semantics.
-        assert effective_startup_timeout(0) == 600
+        assert effective_startup_timeout(0) == 400
 
     def test_removed_resolver_is_gone(self) -> None:
         from app.modules.versioning.application import refresh_orchestrator
@@ -508,8 +508,8 @@ class TestTrackedRefreshPipeline:
         assert docker.state[container] is True
         assert (live / path).read_text() == content
         # Seeded server has no startup override: the refresh builder resolves
-        # via effective_startup_timeout to the live 600 default.
-        assert adapter_startup_timeouts == [600]
+        # via effective_startup_timeout to the live 400 default.
+        assert adapter_startup_timeouts == [400]
 
     async def test_missing_cache_fails_at_verify_cache_before_touching_live(
         self,
@@ -938,9 +938,9 @@ class TestRefreshRouter:
         assert captured["metadata"]["run_health_gate"] is False
         assert captured["op_id"] == "op-bg-skip"
         assert captured["task_name"] == "live-refresh:op-bg-skip"
-        # Seeded server has no startup override -> boot 600, so the refresh
-        # operation timeout is max(900, 600 + 600).
-        assert captured["timeout_seconds"] == 1200
+        # Seeded server has no startup override -> boot 400, so the refresh
+        # operation timeout is max(900, 400 + 600).
+        assert captured["timeout_seconds"] == 1000
 
     async def test_rollback_router_propagates_run_health_gate_toggle(
         self, env: RefreshTestEnv

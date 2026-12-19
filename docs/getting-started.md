@@ -102,7 +102,7 @@ Use the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix)
 2. In **Servers → Create Server**, choose software from the [support matrix](architecture/ARCHITECTURE.md#software-support). Forge creation supports Minecraft 1.17.1–1.20.1. For a pack, choose **Modpack**, then select a Modrinth pack or drop in a local `.mrpack` or CurseForge `.zip`. You must install the pack to finish this creation path. If Forge or NeoForge is still provisioning, the installer opens when provisioning completes.
 3. Browse the global Marketplace’s **Plugins**, **Mods**, and **Modpacks** tabs. Install plugins and mods on a compatible server, or install a Modrinth modpack directly into a new server. Modpack installation requires a POSIX host.
 
-![Modrinth plugin and mod install](assets/media/demo-modrinth-install.gif)
+![Modrinth plugin and mod install](assets/media/a440fce1-3a6a-4eb3-97f2-84246389f339.png)
 
 4. Start the server, open its live console, or configure Playit.gg or Cloudflare Tunnel under **Network & Exposure**.
 

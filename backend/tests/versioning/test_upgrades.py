@@ -7950,8 +7950,8 @@ class TestModpackUpgradeApi:
             g = await api.client.get(f"/api/v1/servers/{sid}/p55-settings", headers=api.headers)
             assert g.status_code == 200
             # No per-server startup override: unified resolution falls back to
-            # the live 600 default, not the legacy health-gate column (300).
-            assert g.json()["health_gate_boot_timeout_seconds"] == 600
+            # the live 400 default, not the legacy health-gate column (300).
+            assert g.json()["health_gate_boot_timeout_seconds"] == 400
             assert "cdn.modrinth.com" in g.json()["default_allowed_hosts"]
 
             u = await api.client.put(
@@ -10565,6 +10565,7 @@ async def test_cv20_apply_advanced_preflight_blocks_dirty_worktree_before_backup
 
 
 @pytest.mark.asyncio
+@_POSIX_ONLY
 async def test_apply_main_upgrade_fails_fast_on_locked_sandbox_worktree_before_download(
     p55_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -176,6 +176,7 @@ async def test_prepare_test_force_upgrade_rejects_downgrade_and_same_version_422
         id="upg-1",
         server_id="srv-1",
         status="planned",
+        upgrade_branch="upgrade-1.20.4",
         source_mc=source_mc,
         target_mc=target_mc,
     )

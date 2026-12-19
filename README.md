@@ -47,7 +47,7 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 **Network & Public Exposure**
 
-![Network and Public Exposure](docs/assets/media/Screenshot_٢٠٢٦١٢١٨_١٣٠٦١٠.png)
+![Network and Public Exposure](docs/assets/media/a440fce1-3a6a-4eb3-97f2-84246389f339.png)
 
 ---
 
