@@ -2,6 +2,8 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
+import { WindowsDeferredLockedNotice } from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
 import {
@@ -220,6 +222,12 @@ export function InstallModal({
   onClose,
   isOpen = true,
 }: InstallModalProps) {
+  const { isWindowsDeferred } = useDeploymentProfile();
+  const isModpackOnly = Boolean(
+    !projectType &&
+      project.project_types?.length === 1 &&
+      project.project_types[0] === "modpack",
+  );
   const queryClient = useContext(QueryClientContext);
   const { data: servers } = useServersList();
   const lastUsedServerId = useLastUsedServerStore((s) => s.lastUsedServerId);
@@ -761,6 +769,28 @@ export function InstallModal({
   const primaryBusyLabel = batchProgress
     ? `Installing dependency ${batchProgress.current}/${batchProgress.total}...`
     : "Installing...";
+
+  if (isOpen && isWindowsDeferred && isModpackOnly) {
+    return (
+      <Modal open onClose={onClose} size="md" title={`Install ${project.title}`}>
+        <div className="space-y-4">
+          <WindowsDeferredLockedNotice
+            feature="Modpack installation"
+            testId="install-modal-modpack-windows-locked"
+          />
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-border-default bg-surface-card px-4 py-2 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
 
   const modalFooter =
     compatibleServers.length === 0 ? (

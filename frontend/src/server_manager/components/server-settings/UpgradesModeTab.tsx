@@ -3,6 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgradeWizardModal";
 import { ServerP55SettingsCard } from "@/server_manager/components/p55/ServerP55SettingsCard";
 import { ServerModeConversionCard } from "@/server_manager/components/ServerModeConversionCard";
@@ -39,7 +44,9 @@ export function UpgradesModeTab({
   const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
   const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
   const { isServerLocked } = useServerActiveOperation(serverId);
-  const canLaunchChangeVersion = canWrite && !isWorktreeLocked && !isServerLocked;
+  const { isWindowsDeferred } = useDeploymentProfile();
+  const canLaunchChangeVersion =
+    canWrite && !isWorktreeLocked && !isServerLocked && !isWindowsDeferred;
   const [isChangeVersionOpen, setIsChangeVersionOpen] = useState(false);
   const [changeVersionNotice, setChangeVersionNotice] = useState<string | null>(null);
   const [handledArrival, setHandledArrival] = useState(false);
@@ -49,7 +56,11 @@ export function UpgradesModeTab({
   // clears or the tab remounts with a stale URL.
   if (initialChangeVersionOpen && !handledArrival) {
     setHandledArrival(true);
-    if (canLaunchChangeVersion) {
+    if (isWindowsDeferred) {
+      setChangeVersionNotice(
+        `Change Version is unavailable on native Windows. ${WINDOWS_DEFERRED_MESSAGE}`,
+      );
+    } else if (canLaunchChangeVersion) {
       setIsChangeVersionOpen(true);
     } else if (!canWrite) {
       setChangeVersionNotice(
@@ -152,31 +163,47 @@ export function UpgradesModeTab({
             </p>
           </div>
           {canWrite && (
-            <Button
-              type="button"
-              data-testid="open-change-version-btn"
-              variant="primary"
-              size="sm"
-              icon="version-switch"
-              disabled={isChangeVersionOpen || isWorktreeLocked || isServerLocked}
-              title={
-                isWorktreeLocked
-                  ? "Stop the running branch container before changing versions."
-                  : isServerLocked
-                    ? "Another lifecycle operation is currently running on this server."
-                    : undefined
-              }
-              onClick={() => {
-                setChangeVersionNotice(null);
-                setIsChangeVersionOpen(true);
-              }}
-            >
-              {isChangeVersionOpen
-                ? "Change Version Open"
-                : hasResumableUpgrade
-                  ? "Resume Change Version"
-                  : "Change Version"}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                data-testid="open-change-version-btn"
+                variant="primary"
+                size="sm"
+                icon="version-switch"
+                disabled={
+                  isWindowsDeferred ||
+                  isChangeVersionOpen ||
+                  isWorktreeLocked ||
+                  isServerLocked
+                }
+                title={
+                  isWindowsDeferred
+                    ? WINDOWS_DEFERRED_MESSAGE
+                    : isWorktreeLocked
+                      ? "Stop the running branch container before changing versions."
+                      : isServerLocked
+                        ? "Another lifecycle operation is currently running on this server."
+                        : undefined
+                }
+                onClick={() => {
+                  if (isWindowsDeferred) return;
+                  setChangeVersionNotice(null);
+                  setIsChangeVersionOpen(true);
+                }}
+              >
+                {isChangeVersionOpen
+                  ? "Change Version Open"
+                  : hasResumableUpgrade
+                    ? "Resume Change Version"
+                    : "Change Version"}
+              </Button>
+              {isWindowsDeferred && (
+                <WindowsDeferredHint
+                  feature="Change Version"
+                  testId="change-version-windows-hint"
+                />
+              )}
+            </div>
           )}
         </div>
         {canWrite && !changeVersionNotice && (isWorktreeLocked || isServerLocked) && (

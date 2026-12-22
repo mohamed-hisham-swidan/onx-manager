@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { OperationDetailsModal } from "./OperationDetailsModal";
 import { useOperationStore } from "../stores/operationStore";
 import { queryClient } from "@/services/queryClient";
@@ -9,6 +10,7 @@ const mockApi = vi.hoisted(() => ({
   getOperation: vi.fn(),
   cancelOperation: vi.fn(),
   installModpack: vi.fn(),
+  getSetupStatus: vi.fn(),
 }));
 
 vi.mock("@/services/api", () => ({
@@ -57,6 +59,13 @@ describe("OperationDetailsModal", () => {
     useOperationStore.getState().reset();
     mockApi.getOperation.mockResolvedValue(mockOp);
     mockApi.cancelOperation.mockResolvedValue({ ...mockOp, status: "CANCEL_REQUESTED" });
+    mockApi.getSetupStatus.mockResolvedValue({
+      initialized: true,
+      access_mode: "LOCAL",
+      user_count: 1,
+      version: "0.1.1",
+      advanced_mode_enabled: true,
+    });
     useOperationStore.setState({
       operations: { [mockOp.id]: mockOp },
       activeDetailsId: mockOp.id,
@@ -290,5 +299,63 @@ describe("OperationDetailsModal", () => {
     expect(document.body.style.overflow).toBe("");
 
     document.body.removeChild(opener);
+  });
+
+  it("disables Retry with WindowsDeferredHint for failed MODPACK_INSTALL on Windows", async () => {
+    mockApi.getSetupStatus.mockResolvedValue({
+      initialized: true,
+      access_mode: "LOCAL",
+      user_count: 1,
+      version: "0.1.1",
+      advanced_mode_enabled: false,
+    });
+
+    const failedModpack: OperationDetail = {
+      ...mockOp,
+      id: "op-modpack-win",
+      type: "MODPACK_INSTALL",
+      status: "FAILED",
+      error_message: "Modpack installation failed",
+      metadata: { staged_pack_id: "pack-1" },
+    };
+    const onRetry = vi.fn().mockResolvedValue(undefined);
+    useOperationStore.getState().setOperation(failedModpack);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <OperationDetailsModal operationId={failedModpack.id} onRetry={onRetry} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("operation-retry-button")).toBeDisabled();
+    });
+    expect(screen.getByTestId("operation-retry-windows-hint")).toHaveTextContent("v0.1.2");
+    fireEvent.click(screen.getByTestId("operation-retry-button"));
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(mockApi.installModpack).not.toHaveBeenCalled();
+    unmount();
+
+    // Non-modpack operations remain retryable on native Windows
+    const failedBackup: OperationDetail = {
+      ...mockOp,
+      id: "op-backup-win",
+      type: "BACKUP_RESTORE",
+      status: "FAILED",
+      error_message: "Restore failed",
+    };
+    useOperationStore.getState().setOperation(failedBackup);
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc2}>
+        <OperationDetailsModal operationId={failedBackup.id} onRetry={onRetry} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("operation-retry-button")).toBeEnabled();
+    });
+    expect(screen.queryByTestId("operation-retry-windows-hint")).not.toBeInTheDocument();
   });
 });

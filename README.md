@@ -16,6 +16,12 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and tes
 
 </div>
 
+| Platform | Simple Mode & Docker | Modrinth Plugins & Mods | Change Version + Health Gate + Rollback | Modpacks | Advanced Mode (Git & Versioning) |
+|---|---|---|---|---|---|
+| **Linux** | Supported | Supported | Supported | Supported | Supported |
+| **macOS** | Supported | Supported | Supported | Supported | Supported |
+| **Native Windows** | Supported (Docker Desktop + WSL 2) | Supported | Planned `v0.1.2` | Planned `v0.1.2` | Linux/macOS backend (or connect Desktop App to a remote Linux VPS) |
+
 ---
 
 ## What It Does
@@ -23,8 +29,8 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and tes
 See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 - **Simple Mode**: Run Minecraft in hardened Docker containers on Linux, Windows or macOS. ONX continuously watches for unexpected exits, including crashes outside the panel.
-- **Advanced Mode**: Test changes on isolated Git branches. Choose a **Data Template** in the branch Console, start the server and watch live metrics. Edit the worktree while it runs, then restart to sync committed changes without replacing the world.
-- **Modpacks & Change Version**: Install Modrinth or CurseForge packs. Change Version checks [loader compatibility](docs/architecture/ARCHITECTURE.md#software-support), verifies a recovery artifact and rolls back automatically if the five-check Health Gate fails. Keep an independent backup.
+- **Advanced Mode (Linux/macOS backend)**: Test changes on isolated Git branches. Choose a **Data Template** in the branch Console, start the server and watch live metrics. Edit the worktree while it runs, then restart to sync committed changes without replacing the world.
+- **Modpacks & Change Version (Linux/macOS backend)**: Install Modrinth or CurseForge packs. Change Version checks [loader compatibility](docs/architecture/ARCHITECTURE.md#software-support), verifies a recovery artifact and rolls back automatically if the five-check Health Gate fails. Keep an independent backup.
 - **Panel Access**: Use Local Zero-Login on loopback. Remote sign-in requires HTTPS. Browser sessions use cookies, CSRF protection and single-use WebSocket tickets.
 - **Game Exposure**: Manage Playit, Cloudflare TCP or UPnP (`miniupnpc`) separately from panel access. Turning off managed exposure does not unpublish Docker ports.
 - **Backups & Desktop**: Schedule local or S3 backups. Start a Local Panel or connect to a Remote VPS with the [Electron app](desktop/README.md).
@@ -35,7 +41,7 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 **Live Console & Metrics, Change Version, Modrinth Marketplace Install**
 
-[Watch the demo video](https://github.com/mohamed-hisham-swidan/onx-manager/issues/9)
+https://github.com/user-attachments/assets/b66ca573-0d70-4e14-9c3e-f2d38620008c
 
 **Network & Public Exposure**
 
@@ -47,11 +53,21 @@ See [what changed in v0.1.1](CHANGELOG.md#011---2026-12-14).
 
 1. **Native installer (recommended).** Install and start Docker, then use the tagged release:
 
+   **Try it on this machine (Local preview — no HTTPS or SSH tunnel needed):**
+
    ```bash
    git clone --branch v0.1.1 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
    cd onx-manager
-   ./install.sh
+   ./install.sh --mode=local && onx open   # opens http://127.0.0.1:8000
    ```
+
+   **Deploy to a VPS (`systemd` + setup token + HTTPS/tunnel):**
+
+   ```bash
+   ./install.sh --mode=vps
+   ```
+
+   > **Note:** Native Windows runs **Simple Mode** only in `v0.1.1` — Change Version & Modpacks are planned for `v0.1.2`, and Advanced Mode (Git & Versioning) requires a Linux/macOS backend (or connect the Windows Desktop App to a remote Linux VPS).
 
    On Windows, set up [Docker Desktop](docs/getting-started.md#windows-docker-desktop) first, then run this in PowerShell:
 

@@ -23,6 +23,7 @@ import {
 import type { PreselectedModpackRouterState } from "@/server_manager/components/ModpackVersionModal";
 import { SoftwareInfo, type ProvisioningSnapshot } from "@/server_manager/types";
 import { Icon } from "@/components/ui/Icon";
+import { WindowsDeferredLockedNotice } from "@/components/ui/WindowsDeferredHint";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
@@ -89,6 +90,7 @@ export function CreateServerPage() {
   const [createdSnapshot, setCreatedSnapshot] = useState<ProvisioningSnapshot | null>(null);
   const [dockerAvailable, setDockerAvailable] = useState<boolean | null>(null);
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
+  const [isWindowsDeferred, setIsWindowsDeferred] = useState(false);
   const [creationMode, setCreationMode] = useState<"standard" | "modpack">(() =>
     preselectedModpack ? "modpack" : "standard",
   );
@@ -174,9 +176,11 @@ export function CreateServerPage() {
         .getSetupStatus()
         .then((s) => {
           setAdvancedEnabled(s?.advanced_mode_enabled === true);
+          setIsWindowsDeferred(s?.advanced_mode_enabled === false);
         })
         .catch(() => {
           setAdvancedEnabled(false);
+          setIsWindowsDeferred(false);
         });
     }
   }, [api]);
@@ -882,7 +886,9 @@ export function CreateServerPage() {
           softwareList={softwareList}
           selected={data.serverType}
           modpackSelected={creationMode === "modpack"}
+          modpackDisabled={isWindowsDeferred}
           onSelectModpack={() => {
+            if (isWindowsDeferred) return;
             setCreationMode("modpack");
             setStep("modpack");
           }}
@@ -906,12 +912,32 @@ export function CreateServerPage() {
       )}
 
       {step === "modpack" && (
-        <ModpackStep
-          selectedModpack={selectedModpack}
-          onSelectModpack={handleSelectModpack}
-          onNext={() => setStep("config")}
-          onBack={() => setStep("software")}
-        />
+        isWindowsDeferred ? (
+          <div className="space-y-4">
+            <WindowsDeferredLockedNotice
+              feature="Modpack creation"
+              testId="create-modpack-step-windows-locked"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setCreationMode("standard");
+                handleSelectModpack(null);
+                setStep("software");
+              }}
+              className="px-4 py-2 rounded-lg border border-border-default text-text-secondary text-xs font-medium hover:bg-surface-hover transition-colors cursor-pointer"
+            >
+              Back to Software
+            </button>
+          </div>
+        ) : (
+          <ModpackStep
+            selectedModpack={selectedModpack}
+            onSelectModpack={handleSelectModpack}
+            onNext={() => setStep("config")}
+            onBack={() => setStep("software")}
+          />
+        )
       )}
 
       {step === "version" && (

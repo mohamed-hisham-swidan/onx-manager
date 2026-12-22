@@ -7338,43 +7338,6 @@ class TestModpackUpgradeApi:
             for line in adv_warnings
         )
 
-    def test_sanitize_modpack_class_b_bytes_and_strict_git_nul_guard(self) -> None:
-        from app.api.v1.routers.modpacks_upgrades import _sanitize_modpack_class_b_bytes
-        from app.modules.versioning.infrastructure.git_repository import _normalize_text
-
-        # Fast path: clean UTF-8 returned untouched
-        clean = b'{"ok": true}\n'
-        sanitized, warn = _sanitize_modpack_class_b_bytes("config/clean.json5", clean)
-        assert sanitized is clean
-        assert warn is None
-
-        # PNG files (e.g. server-icon.png) are untouched even with NUL bytes
-        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-        sanitized, warn = _sanitize_modpack_class_b_bytes("server-icon.png", png)
-        assert sanitized is png
-        assert warn is None
-
-        # UTF-16 BE BOM transcoded cleanly to UTF-8
-        be_raw = b"\xfe\xff" + "hello = true\n".encode("utf-16-be")
-        sanitized, warn = _sanitize_modpack_class_b_bytes("config/be.toml", be_raw)
-        assert sanitized == b"hello = true\n"
-        assert warn is not None and "UTF-16" in warn
-
-        # High non-printable control-byte ratio skipped as binary
-        ctrl_blob = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20])
-        sanitized, warn = _sanitize_modpack_class_b_bytes("config/ctrl.json5", ctrl_blob)
-        assert sanitized is None
-        assert warn is not None and "Skipped corrupt binary" in warn
-
-        # Pure NUL bytes skipped as binary
-        sanitized, warn = _sanitize_modpack_class_b_bytes("config/zeros.json5", b"\x00\x00\x00\x00")
-        assert sanitized is None
-        assert warn is not None and "Skipped corrupt binary" in warn
-
-        # Strict Class-B Git security guard MUST remain enforced
-        with pytest.raises(ValidationError, match="contains a NUL byte"):
-            _normalize_text("config/adventurez.json5", b'{"a": 1}\x00')
-
     @pytest.mark.asyncio
     async def test_modpack_install_accepts_jsonc_and_falls_back_on_quirky_configs(
         self, p55_api: Any
@@ -9386,6 +9349,39 @@ class TestModpackCasIndexAndConcurrentDownloads:
                 expected_sha512="0" * 128,
                 client=_FakeSession(),  # type: ignore[arg-type]
             )
+
+
+def test_sanitize_modpack_class_b_bytes_and_strict_git_nul_guard() -> None:
+    """Cross-platform pure-Python sanitization and NUL guard test."""
+    from app.api.v1.routers.modpacks_upgrades import _sanitize_modpack_class_b_bytes
+    from app.modules.versioning.infrastructure.git_repository import _normalize_text
+
+    clean = b'{"ok": true}\n'
+    sanitized, warn = _sanitize_modpack_class_b_bytes("config/clean.json5", clean)
+    assert sanitized is clean
+    assert warn is None
+
+    png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    sanitized, warn = _sanitize_modpack_class_b_bytes("server-icon.png", png)
+    assert sanitized is png
+    assert warn is None
+
+    be_raw = b"\xfe\xff" + "hello = true\n".encode("utf-16-be")
+    sanitized, warn = _sanitize_modpack_class_b_bytes("config/be.toml", be_raw)
+    assert sanitized == b"hello = true\n"
+    assert warn is not None and "UTF-16" in warn
+
+    ctrl_blob = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20])
+    sanitized, warn = _sanitize_modpack_class_b_bytes("config/ctrl.json5", ctrl_blob)
+    assert sanitized is None
+    assert warn is not None and "Skipped corrupt binary" in warn
+
+    sanitized, warn = _sanitize_modpack_class_b_bytes("config/zeros.json5", b"\x00\x00\x00\x00")
+    assert sanitized is None
+    assert warn is not None and "Skipped corrupt binary" in warn
+
+    with pytest.raises(ValidationError, match="contains a NUL byte"):
+        _normalize_text("config/adventurez.json5", b'{"a": 1}\x00')
 
 
 @pytest.mark.asyncio

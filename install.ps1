@@ -106,6 +106,25 @@ function Format-ProcessArg([string]$Arg) {
     return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
+function Invoke-NativeSilent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Command,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        & $Command @Arguments *> $null
+        if ($null -eq $LASTEXITCODE) { return 0 }
+        return [int]$LASTEXITCODE
+    } catch {
+        return 1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Invoke-ExternalStep {
     param(
         [Parameter(Mandatory = $true)][string]$Label,
@@ -243,8 +262,7 @@ function Get-RemoteFile([string]$Url, [string]$Dest) {
 function Wait-ForDockerEngine([int]$TimeoutSeconds = 45) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        & docker info *> $null
-        if ($LASTEXITCODE -eq 0) { return $true }
+        if ((Invoke-NativeSilent 'docker' @('info')) -eq 0) { return $true }
         Start-Sleep -Seconds 3
     }
     return $false
@@ -327,8 +345,7 @@ function Test-DockerDesktopPrerequisites {
 
     $wslReady = $false
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-        & wsl.exe --status *> $null
-        if ($LASTEXITCODE -eq 0) { $wslReady = $true }
+        if ((Invoke-NativeSilent 'wsl.exe' @('--status')) -eq 0) { $wslReady = $true }
     }
     if (-not $wslReady) {
         Write-WarnLine "WSL2 is not enabled on this Windows machine (required by Docker Desktop)."
@@ -570,8 +587,7 @@ function Install-PortableCloudflared {
         if (-not (Test-Path -LiteralPath $dest) -or (Get-Item -LiteralPath $dest).Length -le 0) {
             throw "Downloaded cloudflared binary is missing or empty."
         }
-        & $dest --version *> $null
-        if ($LASTEXITCODE -ne 0) {
+        if ((Invoke-NativeSilent $dest @('--version')) -ne 0) {
             throw "Downloaded cloudflared failed --version verification."
         }
     } catch {
@@ -653,9 +669,41 @@ if (Test-Path -LiteralPath (Join-Path $InstallDir '.onx-update\active.json')) {
 }
 
 Write-Host ""
-Write-Host "  ONX Manager Windows Installer (v0.1.0)" -ForegroundColor White
+Write-Host "  ONX Manager Windows Installer (v0.1.1)" -ForegroundColor White
 Write-Host "  Profile: $Mode | Target: $InstallDir | Port: $Port" -ForegroundColor Gray
 Write-Host ""
+
+# Lightweight upfront Windows/Docker Desktop preflight (non-blocking)
+$preflightBuild = [System.Environment]::OSVersion.Version.Build
+if ($preflightBuild -lt 19045) {
+    Write-WarnLine "Preflight: Windows build $preflightBuild is below Docker Desktop's minimum (Windows 10 22H2 build 19045+ or Windows 11 23H2 build 22631+)."
+} elseif ($preflightBuild -ge 22000 -and $preflightBuild -lt 22631) {
+    Write-WarnLine "Preflight: Windows 11 build $preflightBuild is below Docker Desktop's supported minimum (23H2 build 22631+)."
+}
+try {
+    $preflightCaption = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
+    if ($preflightCaption -and ($preflightCaption -match 'LTSC|LTSB')) {
+        Write-WarnLine "Preflight: Detected '$preflightCaption'. Docker Desktop does not officially support Windows LTSC/LTSB editions."
+    }
+} catch {
+    # Ignore CIM query failures in restricted environments.
+}
+$preflightWslOk = $false
+if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+    if ((Invoke-NativeSilent 'wsl.exe' @('--status')) -eq 0) { $preflightWslOk = $true }
+}
+if (-not $preflightWslOk) {
+    Write-WarnLine "Preflight: WSL 2 is not enabled yet (required by Docker Desktop). Run 'wsl --install' in an elevated PowerShell and reboot if needed."
+}
+$preflightDockerExe = Join-Path ${env:ProgramFiles} 'Docker\Docker\Docker Desktop.exe'
+$preflightDockerCli = Get-Command docker -ErrorAction SilentlyContinue
+if ($preflightDockerCli) {
+    if ((Invoke-NativeSilent 'docker' @('info')) -ne 0) {
+        Write-WarnLine "Preflight: Docker CLI found, but Docker Desktop engine is not running yet (will attempt start in Step 5)."
+    }
+} elseif (-not (Test-Path -LiteralPath $preflightDockerExe)) {
+    Write-WarnLine "Preflight: Docker Desktop is not installed yet (required to run Minecraft servers; Step 5 can install it or pass -InstallDocker)."
+}
 
 # 1. Ensure repository checkout exists
 Set-InstallStage 1 12
@@ -668,10 +716,13 @@ if (-not (Test-Path (Join-Path $BackendDir 'pyproject.toml'))) {
         $rc = Invoke-ExternalStep -Label "Cloning ONX Manager into $InstallDir" -Command 'git' -Arguments ($cloneArgs + @($RepoUrl, $InstallDir))
         if ($rc -ne 0) { throw "git clone failed." }
     } else {
+        $ref = if ($env:ONX_REPO_BRANCH) { $env:ONX_REPO_BRANCH.Trim() } else { 'master' }
         $zipUrl = if ($env:ONX_REPO_ZIP_URL) {
             $env:ONX_REPO_ZIP_URL
+        } elseif ($ref -match '^v') {
+            "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/$ref.zip"
         } else {
-            'https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip'
+            "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/$ref.zip"
         }
         $tmpRoot = Join-Path $env:TEMP ("onx-manager-download-" + [Guid]::NewGuid().ToString('N'))
         $tmpZip = Join-Path $tmpRoot 'onx-manager.zip'
@@ -837,6 +888,20 @@ $DistDir = Join-Path $FrontendDir 'dist'
 $DbPath = (Join-Path $BackendDir 'data\onx.db') -replace '\\', '/'
 $JwtPath = (Join-Path $ConfigDir 'jwt_private_key.pem') -replace '\\', '/'
 $BackupKeyPath = (Join-Path $ConfigDir 'backup_encryption_key.bin') -replace '\\', '/'
+$MasterKekFile = Join-Path $ConfigDir 'master_kek.key'
+$MasterKekPath = $MasterKekFile -replace '\\', '/'
+
+if (-not (Test-Path -LiteralPath $MasterKekFile)) {
+    $kekBytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($kekBytes)
+    } finally {
+        $rng.Dispose()
+    }
+    $kekHex = ([System.BitConverter]::ToString($kekBytes) -replace '-', '').ToLowerInvariant()
+    [System.IO.File]::WriteAllText($MasterKekFile, $kekHex + "`n", [System.Text.UTF8Encoding]::new($false))
+}
 
 if (-not (Test-Path $EnvFile)) {
     $EnvContent = @"
@@ -848,12 +913,31 @@ ONX_STATIC_DIR=$DistDir
 ONX_DATABASE_URL=sqlite+aiosqlite:///$DbPath
 ONX_JWT_PRIVATE_KEY_PATH=$JwtPath
 ONX_BACKUP_ENCRYPTION_KEY_PATH=$BackupKeyPath
+ONX_MASTER_KEK_FILE=$MasterKekPath
 "@
     # Write UTF-8 without BOM so PowerShell 5.1 does not corrupt the first env line
     [System.IO.File]::WriteAllText($EnvFile, $EnvContent + "`n", [System.Text.UTF8Encoding]::new($false))
     Write-Ok "Created $EnvFile"
 } else {
-    Write-Ok "Preserved existing $EnvFile"
+    $existingEnv = [System.IO.File]::ReadAllText($EnvFile, [System.Text.UTF8Encoding]::new($false))
+    $appendLines = @()
+    if ($existingEnv -notmatch '(?m)^ONX_DEPLOYMENT_PROFILE=') {
+        $appendLines += "ONX_DEPLOYMENT_PROFILE=$Mode"
+    }
+    if ($existingEnv -notmatch '(?m)^ONX_STATIC_DIR=') {
+        $appendLines += "ONX_STATIC_DIR=$DistDir"
+    }
+    if ($existingEnv -notmatch '(?m)^ONX_MASTER_KEK') {
+        $appendLines += "ONX_MASTER_KEK_FILE=$MasterKekPath"
+    }
+    if ($appendLines.Count -gt 0) {
+        $prefix = if ($existingEnv.Length -gt 0 -and -not $existingEnv.EndsWith("`n")) { "`n" } else { "" }
+        $updatedEnv = $existingEnv + $prefix + ($appendLines -join "`n") + "`n"
+        [System.IO.File]::WriteAllText($EnvFile, $updatedEnv, [System.Text.UTF8Encoding]::new($false))
+        Write-Ok "Preserved existing $EnvFile (ensured profile, static, and KEK config)"
+    } else {
+        Write-Ok "Preserved existing $EnvFile"
+    }
 }
 
 $DockerDesktopExe = Join-Path ${env:ProgramFiles} 'Docker\Docker\Docker Desktop.exe'
@@ -862,8 +946,7 @@ $DockerDesktopInstalled = Test-Path -LiteralPath $DockerDesktopExe
 $DockerRunning = $false
 $DockerStatus = 'missing_or_failed'
 if ($DockerCli) {
-    & docker info *> $null
-    if ($LASTEXITCODE -eq 0) { $DockerRunning = $true }
+    if ((Invoke-NativeSilent 'docker' @('info')) -eq 0) { $DockerRunning = $true }
 }
 
 if ($DockerRunning) {
@@ -897,8 +980,7 @@ if ($DockerRunning) {
         if ($dockerInstallOk) {
             $dockerNowRunning = $false
             if (Get-Command docker -ErrorAction SilentlyContinue) {
-                & docker info *> $null
-                if ($LASTEXITCODE -eq 0) { $dockerNowRunning = $true }
+                if ((Invoke-NativeSilent 'docker' @('info')) -eq 0) { $dockerNowRunning = $true }
             }
             if ($dockerNowRunning) {
                 $DockerStatus = 'running'
@@ -956,6 +1038,8 @@ if /i "%CMD%"=="start" (
     "%VENV_PY%" "%ONX_HOME%\launcher.py" --logs
 ) else if /i "%CMD%"=="open" (
     "%VENV_PY%" "%ONX_HOME%\launcher.py" open --profile $Mode --port $Port
+) else if /i "%CMD%"=="version" (
+    "%VENV_PY%" "%ONX_HOME%\launcher.py" update status
 ) else (
     "%VENV_PY%" "%ONX_HOME%\launcher.py" %*
 )

@@ -39,9 +39,9 @@ On Windows, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from th
 
 The native installers provision Python 3.12 via `uv`, build the SPA for FastAPI to serve, and run `alembic upgrade head`. `install.sh --mode=vps` can install `onx-manager.service` on Linux with systemd. It sets `WorkingDirectory=${INSTALL_DIR}/backend` and, when creating `.env`, writes the absolute SQLite URL `ONX_DATABASE_URL=sqlite+aiosqlite:///${BACKEND_DIR}/data/onx.db`.
 
-The current checkout's native installers accept system Node major 20 or newer with npm, or provision portable Node 22. A major-version check does not guarantee compatibility with the locked dependencies. Use Node 22.13+ within 22.x, or see the [exact frontend test floor](DEVELOPMENT.md#prerequisites). Interactive installs on the current checkout update progress on one line. To stream full output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
+The current checkout's native installers accept system Node `20.19+` (within 20.x) or `22.13+` (within 22.x) with npm, or provision portable Node 22 LTS automatically. See the [exact frontend test floor](DEVELOPMENT.md#prerequisites). Interactive installs on the current checkout update progress on one line. To stream full output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
 
-The native CLI supports `onx start`, `stop`, `restart`, `status`, `logs`, `open` and `update`. The shell shim also exposes `onx version` as an alias for `onx update status`.
+The native CLI supports `onx start`, `stop`, `restart`, `status`, `logs`, `open`, `update`, and `version` (alias for `onx update status`) on both Linux/macOS and Windows (`onx.cmd`).
 
 > [!WARNING]
 > Run the backend with **`--workers 1` only**. RCON clients, rate limits, `InProcessQueue`, and APScheduler are process-local. The systemd unit and Docker startup already use one worker.

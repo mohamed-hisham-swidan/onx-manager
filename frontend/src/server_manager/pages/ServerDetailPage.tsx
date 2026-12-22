@@ -14,6 +14,11 @@ import { Skeleton } from "@/components/Skeleton";
 import { ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Icon } from "@/components/ui/Icon";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { ServerConsole } from "@/server_manager/components/ServerConsole";
@@ -89,6 +94,7 @@ export function ServerDetailPage() {
   );
   const { isServerLocked, lockLabel: activeLockLabel } =
     useServerActiveOperation(effectiveServerId);
+  const { isWindowsDeferred } = useDeploymentProfile();
   const canViewExposure = permissions.canViewExposure(effectiveServerId);
   const canConsole = permissions.canConsole(effectiveServerId);
   const canPower = permissions.canPower(effectiveServerId);
@@ -578,15 +584,18 @@ export function ServerDetailPage() {
               <button
                 type="button"
                 data-testid="detail-open-modpack-wizard-btn"
-                disabled={isMainProtected || isServerLocked}
+                disabled={isWindowsDeferred || isMainProtected || isServerLocked}
                 title={
-                  isMainProtected
-                    ? 'Branch "main" is protected. Switch to a working branch to install a modpack.'
-                    : isServerLocked && activeLockLabel
-                      ? `Locked while ${activeLockLabel.toLowerCase()}`
-                      : undefined
+                  isWindowsDeferred
+                    ? WINDOWS_DEFERRED_MESSAGE
+                    : isMainProtected
+                      ? 'Branch "main" is protected. Switch to a working branch to install a modpack.'
+                      : isServerLocked && activeLockLabel
+                        ? `Locked while ${activeLockLabel.toLowerCase()}`
+                        : undefined
                 }
                 onClick={() => {
+                  if (isWindowsDeferred) return;
                   setShowRuntimeInfo(false);
                   useOperationStore.getState().closeDetails();
                   setIsModpackWizardOpen(true);
@@ -597,27 +606,45 @@ export function ServerDetailPage() {
                 <span>Install Modpack</span>
               </button>
             )}
+            {canWrite && supportsModpacks && isWindowsDeferred && (
+              <WindowsDeferredHint
+                feature="Modpacks"
+                testId="detail-modpack-windows-hint"
+              />
+            )}
 
             {canWrite && (
               <button
                 type="button"
                 data-testid="detail-open-safe-upgrade-wizard-btn"
-                disabled={isServerLocked || isBranchWorktreeLocked}
+                disabled={isWindowsDeferred || isServerLocked || isBranchWorktreeLocked}
                 title={
-                  isBranchView && (isRunning || isStarting)
-                    ? "Stop the running branch container before changing versions."
-                    : isBranchWorktreeLocked
-                      ? "This branch worktree is locked. Stop or unlock the branch before changing versions."
-                      : isServerLocked && activeLockLabel
-                        ? `Locked while ${activeLockLabel.toLowerCase()}`
-                        : undefined
+                  isWindowsDeferred
+                    ? WINDOWS_DEFERRED_MESSAGE
+                    : isBranchView && (isRunning || isStarting)
+                      ? "Stop the running branch container before changing versions."
+                      : isBranchWorktreeLocked
+                        ? "This branch worktree is locked. Stop or unlock the branch before changing versions."
+                        : isServerLocked && activeLockLabel
+                          ? `Locked while ${activeLockLabel.toLowerCase()}`
+                          : undefined
                 }
-                onClick={() => { useOperationStore.getState().closeDetails(); setChangeVersionOpen(true); }}
+                onClick={() => {
+                  if (isWindowsDeferred) return;
+                  useOperationStore.getState().closeDetails();
+                  setChangeVersionOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Icon name="version-switch" size={13} />
                 <span>Change Version</span>
               </button>
+            )}
+            {canWrite && isWindowsDeferred && (
+              <WindowsDeferredHint
+                feature="Change Version"
+                testId="detail-change-version-windows-hint"
+              />
             )}
 
             <button

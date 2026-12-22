@@ -90,7 +90,7 @@ log_err()   { clear_progress_line; printf "  %s✖%s %s\n" "${RED}" "${RESET}" "
 
 print_help() {
     cat <<'EOF'
-ONX Manager Installer (v0.1.0)
+ONX Manager Installer (v0.1.1)
 
 Usage:
   ./install.sh [options]
@@ -357,7 +357,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 echo ""
-printf "  %sONX Manager Installer (v0.1.0)%s\n" "${BOLD}" "${RESET}"
+printf "  %sONX Manager Installer (v0.1.1)%s\n" "${BOLD}" "${RESET}"
 printf "  %sSelf-hosted Minecraft Server Panel & GitOps Engine%s\n" "${DIM}" "${RESET}"
 echo ""
 
@@ -644,7 +644,7 @@ fi
 # 2. Ensure repository files exist in INSTALL_DIR
 set_stage 2 22
 if [ -f "${INSTALL_DIR}/.onx-update/active.json" ]; then
-    log_error "This installation is managed by onx update; do not reinstall over it."
+    log_err "This installation is managed by onx update; do not reinstall over it."
     exit 1
 fi
 if [ ! -f "${INSTALL_DIR}/backend/pyproject.toml" ]; then
@@ -1365,14 +1365,16 @@ if [ "$MODE" = "vps" ]; then
     echo "    onx status | start | stop | restart | logs | update"
 else
     if [ "$(uname -s)" = "Linux" ]; then
-        echo "  Launch from your application menu ('ONX Manager') or run:"
+        echo "  Start the local panel and open http://127.0.0.1:${PORT}/ from your application menu ('ONX Manager') or run:"
     else
-        echo "  Launch ONX Manager by running:"
+        echo "  Start the local panel and open http://127.0.0.1:${PORT}/ by running:"
     fi
     echo "    onx open"
-    echo ""
-    echo "  Make sure $(dirname "$ONX_BIN") is in your PATH, then visit:"
-    echo "    http://127.0.0.1:${PORT}/"
+    if [[ ":${PATH}:" != *":$(dirname "$ONX_BIN"):"* ]]; then
+        echo ""
+        echo "  Note: $(dirname "$ONX_BIN") is not currently on your PATH. Run directly with:"
+        echo "    \"${ONX_BIN}\" open"
+    fi
 fi
 if [ "$DOCKER_STATUS" != "running" ]; then
     echo ""

@@ -6,11 +6,11 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### Before Submitting — Known `v0.1.0` Platform Prerequisites
+        ### Before Submitting — Known `v0.1.1` Platform Prerequisites
 
         Please verify these known platform requirements before opening a bug report:
 
-        1. **Windows Advanced Mode:** Advanced Mode (Git & Versioning) is intentionally POSIX-only (`Linux` / `macOS`) in `v0.1.0` — Windows Advanced Mode is planned for `v2`.
+        1. **Windows Platform Scope:** Native Windows runs **Simple Mode** only in `v0.1.1` — Change Version & Modpacks are planned for `v0.1.2`, and Advanced Mode (Git & Versioning) is POSIX-only (`Linux` / `macOS`, or connect the Windows Desktop App to a remote Linux VPS).
         2. **Docker Offline on Windows:** If Docker shows as offline on Windows, ensure **Docker Desktop** is installed and currently running (WSL2 backend enabled).
         3. **Git Required for Advanced Mode (`Linux` / `macOS`):** Simple Mode works without `git`, but Advanced Mode (Git & Versioning) requires `git` installed in `PATH` (`apt install git` / `xcode-select --install`).
 
@@ -19,7 +19,7 @@ body:
     attributes:
       label: Pre-submission Checklist
       options:
-        - label: I checked the known `v0.1.0` platform prerequisites above.
+        - label: I checked the known `v0.1.1` platform prerequisites above.
           required: true
         - label: I searched existing issues to make sure this is not a duplicate.
           required: true
@@ -63,7 +63,7 @@ body:
     attributes:
       label: ONX Manager Version
       description: Version or commit SHA you are running.
-      placeholder: "v0.1.0"
+      placeholder: "v0.1.1"
     validations:
       required: true
 

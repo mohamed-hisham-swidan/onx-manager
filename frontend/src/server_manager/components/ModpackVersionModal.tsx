@@ -4,6 +4,8 @@ import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { Modal } from "@/components/ui/Modal";
+import { WindowsDeferredLockedNotice } from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { createAuthenticatedApi } from "@/services/api";
 import { formatBytes } from "@/server_manager/utils/format";
 import {
@@ -63,6 +65,7 @@ function findFirstSupportedPair(
 }
 
 export function ModpackVersionModal({ project, onClose }: ModpackVersionModalProps) {
+  const { isWindowsDeferred } = useDeploymentProfile();
   const api = useMemo(() => createAuthenticatedApi(), []);
   const navigate = useNavigate();
 
@@ -84,7 +87,7 @@ export function ModpackVersionModal({ project, onClose }: ModpackVersionModalPro
   const loadError = versionsState.projectId === project.project_id ? versionsState.error : null;
 
   useEffect(() => {
-    if (typeof api.getMarketplaceProjectVersions !== "function") return;
+    if (isWindowsDeferred || typeof api.getMarketplaceProjectVersions !== "function") return;
     let cancelled = false;
     api
       .getMarketplaceProjectVersions(project.project_id, 40, 0)
@@ -111,7 +114,7 @@ export function ModpackVersionModal({ project, onClose }: ModpackVersionModalPro
     return () => {
       cancelled = true;
     };
-  }, [api, project.project_id]);
+  }, [api, isWindowsDeferred, project.project_id]);
 
   const activeVersion = useMemo(
     () => versions.find((v) => v.version_id === selectedVersionId) ?? null,
@@ -164,6 +167,29 @@ export function ModpackVersionModal({ project, onClose }: ModpackVersionModalPro
     };
     onClose();
     navigate("/servers/create", { state: { preselectedModpack } });
+  }
+
+  if (isWindowsDeferred) {
+    return (
+      <Modal
+        open
+        onClose={onClose}
+        size="md"
+        title={`Install ${project.title}`}
+        footer={
+          <div className="flex justify-end">
+            <Button type="button" variant="secondary" onClick={onClose}>
+              Close
+            </Button>
+          </div>
+        }
+      >
+        <WindowsDeferredLockedNotice
+          feature="Modpack installation"
+          testId="modpack-version-modal-windows-locked"
+        />
+      </Modal>
+    );
   }
 
   return (

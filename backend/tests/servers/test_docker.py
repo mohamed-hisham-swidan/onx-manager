@@ -1800,8 +1800,7 @@ class TestJvmTokenRejection:
         assert not (srv_dir / "user_jvm_args.txt").exists()
 
 
-@_SKIP_POSIX_ONLY
-class TestHostStateRconAndJvmWrites:
+class TestHostStateRconAndJvmWritesCrossPlatform:
     def _layout_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from app.core.host_state import ensure_host_state_layout
 
@@ -1832,6 +1831,25 @@ class TestHostStateRconAndJvmWrites:
         assert _remove_persisted_rcon_port("srv-rcon", str(srv_dir)) is True
         assert not meta_file.exists()
         assert _read_persisted_rcon_port("srv-rcon", srv_dir) is None
+
+    def test_jvm_write_succeeds_for_regular_target(self, tmp_path: Path) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm-ok"
+        srv_dir.mkdir()
+        provider._write_user_jvm_args(str(srv_dir), 512, 4096, 2)
+        content = (srv_dir / "user_jvm_args.txt").read_text(encoding="utf-8")
+        assert "-Xms512M" in content and "-Xmx4096M" in content
+        assert list(srv_dir.glob(".jvm-*.tmp")) == []
+
+
+@_SKIP_POSIX_ONLY
+class TestHostStateRconAndJvmWrites:
+    def _layout_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from app.core.host_state import ensure_host_state_layout
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        return ensure_host_state_layout()
 
     def test_legacy_rcon_port_read_is_safe_and_rejects_symlinks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1935,15 +1953,6 @@ class TestHostStateRconAndJvmWrites:
         with pytest.raises(ProviderError):
             provider._write_user_jvm_args(str(link_dir), 1024, 2048, 0)
         assert not (real_dir / "user_jvm_args.txt").exists()
-
-    def test_jvm_write_succeeds_for_regular_target(self, tmp_path: Path) -> None:
-        provider = DockerProvider()
-        srv_dir = tmp_path / "srv-jvm-ok"
-        srv_dir.mkdir()
-        provider._write_user_jvm_args(str(srv_dir), 512, 4096, 2)
-        content = (srv_dir / "user_jvm_args.txt").read_text(encoding="utf-8")
-        assert "-Xms512M" in content and "-Xmx4096M" in content
-        assert list(srv_dir.glob(".jvm-*.tmp")) == []
 
 
 @_SKIP_POSIX_ONLY

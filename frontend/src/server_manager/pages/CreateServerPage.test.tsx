@@ -612,7 +612,7 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
     listSoftwareVersionsMock.mockResolvedValue(["1.21.1"]);
     getAvailablePortMock.mockResolvedValue({ port: 25565 });
     healthMock.mockResolvedValue({ docker: true });
-    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: false });
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
     mutateAsyncMock.mockResolvedValue({ server_id: "srv-modpack-1" });
     searchMarketplaceGlobalMock.mockResolvedValue({
       items: [
@@ -664,6 +664,15 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
       notice_kind: "",
       total: 1,
     });
+  });
+
+  it("disables Modpack creation card and shows v0.1.2 hint on native Windows (advanced_mode_enabled: false)", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: false });
+    renderPage();
+
+    const modpackCard = await screen.findByTestId("software-card-modpack");
+    await waitFor(() => expect(modpackCard).toBeDisabled());
+    expect(screen.getByTestId("create-modpack-windows-hint")).toHaveTextContent("v0.1.2");
   });
 
   it("standard Fabric Step 5 (AddonsStep) has no Include Modpack toggle card", async () => {
@@ -1468,6 +1477,7 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
   });
 
   it("auto-opens ModpackInstallWizardModal after async Forge provisioning finishes and never double-opens", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
     useProvisionProgressStore.getState().clear();
     listSoftwareMock.mockResolvedValue([
       { type: "forge", name: "Forge", description: "Classic mod loader" },

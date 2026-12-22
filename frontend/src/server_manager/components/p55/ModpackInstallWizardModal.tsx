@@ -6,6 +6,9 @@ import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
+import { Modal } from "@/components/ui/Modal";
+import { WindowsDeferredLockedNotice } from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { OperationStepper } from "@/operations/components/OperationStepper";
 import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
 import { TransferProgressBar } from "@/operations/components/TransferProgressBar";
@@ -1891,6 +1894,24 @@ function ModpackInstallWizardModalInner({
 export function ModpackInstallWizardModal(
   props: ModpackInstallWizardModalProps,
 ) {
+  const { isWindowsDeferred } = useDeploymentProfile();
   if (!props.isOpen) return null;
+  if (isWindowsDeferred) {
+    return (
+      <Modal open onClose={props.onClose} title="Install Modpack" size="md">
+        <div className="space-y-4">
+          <WindowsDeferredLockedNotice
+            feature="Modpack installation"
+            testId="modpack-wizard-windows-locked"
+          />
+          <div className="flex justify-end">
+            <Button type="button" variant="secondary" onClick={props.onClose}>
+              Close
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
   return <ModpackInstallWizardModalInner key={`${props.serverId}:${props.branch ?? ""}`} {...props} />;
 }

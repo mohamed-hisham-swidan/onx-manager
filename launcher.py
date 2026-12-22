@@ -1449,11 +1449,44 @@ class TerminalOpener:
         return s.rstrip("\\")
 
     @staticmethod
+    def _read_dotenv_values() -> dict[str, str]:
+        """Parse key=value pairs from PROJECT_ROOT/.env as fallback config."""
+        dotenv_path = PROJECT_ROOT / ".env"
+        if not dotenv_path.is_file():
+            return {}
+        values: dict[str, str] = {}
+        try:
+            content = dotenv_path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return {}
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            values[key] = val
+        return values
+
+    @staticmethod
     def _get_configured_bind_host(env: dict[str, str]) -> str:
-        """Resolve panel bind host with precedence: env > config/settings.yaml > 127.0.0.1."""
+        """Resolve panel bind host with precedence: env > .env > config/settings.yaml > 127.0.0.1."""
         env_host = env.get("ONX_PANEL_BIND_HOST") or env.get("MCS_PANEL_BIND_HOST")
         if env_host and env_host.strip():
             return env_host.strip()
+        dotenv_vals = TerminalOpener._read_dotenv_values()
+        dotenv_host = dotenv_vals.get("ONX_PANEL_BIND_HOST") or dotenv_vals.get("MCS_PANEL_BIND_HOST")
+        if dotenv_host and dotenv_host.strip():
+            return dotenv_host.strip()
         settings_path = BACKEND_DIR / "config" / "settings.yaml"
         if settings_path.is_file():
             try:
@@ -4604,18 +4637,36 @@ def main() -> int:
         cfg.backend_only = True
         cfg.headless = True
         cfg.open_browser = True
-        if cfg.deployment_profile is None:
-            cfg.deployment_profile = "local"
+
+    dotenv_vals = TerminalOpener._read_dotenv_values()
 
     profile_val = _parse_flag_value(raw_args, "--profile")
     if profile_val and profile_val.lower() in ("local", "vps"):
         cfg.deployment_profile = profile_val.lower()
+    elif cfg.deployment_profile is None:
+        env_profile = (
+            os.environ.get("ONX_DEPLOYMENT_PROFILE")
+            or dotenv_vals.get("ONX_DEPLOYMENT_PROFILE")
+            or ""
+        ).strip().lower()
+        if env_profile in ("local", "vps"):
+            cfg.deployment_profile = env_profile
+        elif "open" in args:
+            cfg.deployment_profile = "local"
 
     port_val = _parse_flag_value(raw_args, "--port")
     if port_val is not None:
         parsed_port = _validate_preferred_port("--port", port_val)
         if parsed_port is not None:
             cfg.backend_port = parsed_port
+    elif not any(
+        k in os.environ for k in ("ONX_BACKEND_PORT", "MCS_BACKEND_PORT", "ONX_PANEL_BIND_PORT")
+    ):
+        dotenv_port = dotenv_vals.get("ONX_PANEL_BIND_PORT")
+        if dotenv_port:
+            parsed_port = _validate_preferred_port("ONX_PANEL_BIND_PORT (.env)", dotenv_port)
+            if parsed_port is not None:
+                cfg.backend_port = parsed_port
 
     static_val = _parse_flag_value(raw_args, "--static-dir")
     if static_val is not None:

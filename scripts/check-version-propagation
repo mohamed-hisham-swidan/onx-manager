@@ -12,9 +12,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BACKEND_DIR = _REPO_ROOT / "backend"
@@ -36,6 +38,26 @@ def read_package_json_version(path: Path) -> str:
     return data["version"]
 
 
+def read_install_sh_versions(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    matches = re.findall(r"ONX Manager Installer \(v([^)]+)\)", text)
+    if len(matches) < 2:
+        return {"install.sh": matches[0] if matches else "<missing>"}
+    return {f"install.sh banner #{idx}": ver for idx, ver in enumerate(matches, start=1)}
+
+
+def read_install_ps1_version(path: Path) -> str:
+    text = path.read_text(encoding="utf-8-sig")
+    match = re.search(r"ONX Manager Windows Installer \(v([^)]+)\)", text)
+    return match.group(1) if match else "<missing>"
+
+
+def read_launcher_version(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r'^PROJECT_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else "<missing>"
+
+
 def artifact_versions(root: Path) -> dict[str, str]:
     versions = {
         path: read_package_json_version(root / path)
@@ -45,6 +67,9 @@ def artifact_versions(root: Path) -> dict[str, str]:
         lock = json.loads((root / path).read_text(encoding="utf-8"))
         versions[path] = lock["version"]
         versions[f'{path} packages[""]'] = lock["packages"][""]["version"]
+    versions.update(read_install_sh_versions(root / "install.sh"))
+    versions["install.ps1"] = read_install_ps1_version(root / "install.ps1")
+    versions["launcher.py"] = read_launcher_version(root / "launcher.py")
     return versions
 
 
@@ -62,13 +87,12 @@ async def _probe_runtime_version() -> str:
     import uuid
 
     import httpx
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
     from app.core.persistence.base import Base
     from app.core.persistence.db import create_async_engine, database
     from app.core.security import hash_api_key
     from app.main import create_app
     from app.modules.auth.infrastructure.models import ApiKeyModel, RoleModel, UserModel
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
     try:

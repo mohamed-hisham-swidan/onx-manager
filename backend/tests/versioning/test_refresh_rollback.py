@@ -1357,15 +1357,14 @@ class TestHealthGateAndPolicies:
 
 
 # ----------------------------------------------------------------------
-# 4. Journaled directory swap (POSIX-only)
+# 4. Journaled directory swap (cross-platform 2-step + POSIX-only RENAME_EXCHANGE)
 # ----------------------------------------------------------------------
 
 
-@_POSIX_ONLY
 class TestDirectorySwap:
     @staticmethod
     def _journal(tmp_path: Path, name: str = "swap.json") -> DirectorySwapJournal:
-        return DirectorySwapJournal(tmp_path / "journal" / name)
+        return DirectorySwapJournal(tmp_path.resolve() / "journal" / name)
 
     @staticmethod
     def _latest_phase(journal: DirectorySwapJournal) -> str:
@@ -1392,11 +1391,12 @@ class TestDirectorySwap:
         return SwapJournalRecord(**values)  # type: ignore[arg-type]
 
     def test_fallback_swap_moves_staging_into_live_and_keeps_previous(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = _RecordingSwapJournal(tmp_path / "journal" / "swap.json")
+        journal = _RecordingSwapJournal(base / "journal" / "swap.json")
 
         result = swap_directories(
             live,
@@ -1408,10 +1408,10 @@ class TestDirectorySwap:
 
         assert result.used_exchange is False
         assert result.live_path == live
-        assert result.previous_tree_path == tmp_path / "live.prev"
+        assert result.previous_tree_path == base / "live.prev"
         assert (live / "new.txt").read_text(encoding="utf-8") == "new"
         assert not (live / "old.txt").exists()
-        assert (tmp_path / "live.prev" / "old.txt").read_text(encoding="utf-8") == "old"
+        assert (base / "live.prev" / "old.txt").read_text(encoding="utf-8") == "old"
         assert not staging.exists()
         assert journal.phases == [
             PHASE_PREPARED,
@@ -1424,51 +1424,15 @@ class TestDirectorySwap:
         assert latest.phase == PHASE_SWAP_COMPLETED
         assert latest.used_exchange is False
 
-    def test_exchange_swap_when_supported(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
-        _write(live, "old.txt", "old")
-        _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
-
-        try:
-            result = swap_directories(
-                live,
-                staging,
-                journal,
-                server_id=SERVER_ID,
-                exchange_supported=True,
-            )
-        except ValidationError as exc:
-            if exc.details.get("field") == "exchange_supported":
-                pytest.skip("filesystem does not support RENAME_EXCHANGE")
-            raise
-
-        assert result.used_exchange is True
-        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
-        assert (staging / "old.txt").read_text(encoding="utf-8") == "old"
-        assert self._latest_phase(journal) == PHASE_SWAP_COMPLETED
-
-    def test_rename_exchange_swaps_two_directories(self, tmp_path: Path) -> None:
-        left = tmp_path / "left"
-        right = tmp_path / "right"
-        _write(left, "left.txt", "left")
-        _write(right, "right.txt", "right")
-
-        if not rename_exchange(left, right):
-            pytest.skip("filesystem does not support RENAME_EXCHANGE")
-
-        assert (left / "right.txt").read_text(encoding="utf-8") == "right"
-        assert (right / "left.txt").read_text(encoding="utf-8") == "left"
-
     def test_forced_exchange_on_unsupported_filesystem_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         monkeypatch.setattr(
             "app.modules.versioning.infrastructure.directory_swap.rename_exchange",
             lambda *_args: False,
@@ -1490,11 +1454,12 @@ class TestDirectorySwap:
     def test_failed_swap_in_restores_live_and_marks_rolled_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         real_rename = os.rename
         calls = {"count": 0}
 
@@ -1516,16 +1481,17 @@ class TestDirectorySwap:
             )
 
         assert (live / "old.txt").read_text(encoding="utf-8") == "old"
-        assert not (tmp_path / "live.prev").exists()
+        assert not (base / "live.prev").exists()
         assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
 
     def test_recover_swapping_out_live_restores_previous_tree(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        previous = tmp_path / "live.prev"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        previous = base / "live.prev"
+        staging = base / "staging"
         _write(previous, "old.txt", "old")
         staging.mkdir()
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         journal.write(self._record(live, staging, PHASE_SWAPPING_OUT_LIVE))
 
         result = recover_interrupted_swap(journal)
@@ -1538,12 +1504,13 @@ class TestDirectorySwap:
     def test_recover_swapping_in_staging_restores_when_live_is_missing(
         self, tmp_path: Path
     ) -> None:
-        live = tmp_path / "live"
-        previous = tmp_path / "live.prev"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        previous = base / "live.prev"
+        staging = base / "staging"
         _write(previous, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         journal.write(self._record(live, staging, PHASE_SWAPPING_IN_STAGING))
 
         result = recover_interrupted_swap(journal)
@@ -1556,12 +1523,13 @@ class TestDirectorySwap:
     def test_recover_swapping_in_staging_marks_completed_when_live_exists(
         self, tmp_path: Path
     ) -> None:
-        live = tmp_path / "live"
-        previous = tmp_path / "live.prev"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        previous = base / "live.prev"
+        staging = base / "staging"
         _write(live, "new.txt", "new")
         _write(previous, "old.txt", "old")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         journal.write(self._record(live, staging, PHASE_SWAPPING_IN_STAGING))
 
         result = recover_interrupted_swap(journal)
@@ -1575,12 +1543,13 @@ class TestDirectorySwap:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """B-1: live restored + staging still present + no .prev is a rollback."""
-        live = tmp_path / "live"
-        previous = tmp_path / "live.prev"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        previous = base / "live.prev"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
 
         real_write = journal.write
         real_rename = os.rename
@@ -1623,11 +1592,12 @@ class TestDirectorySwap:
         assert result.record.phase == PHASE_SWAP_ROLLED_BACK
 
     def test_recover_prepared_swap_leaves_live_untouched(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        journal = self._journal(tmp_path)
+        journal = self._journal(base)
         journal.write(self._record(live, staging, PHASE_PREPARED))
 
         result = recover_interrupted_swap(journal)
@@ -1649,19 +1619,107 @@ class TestDirectorySwap:
             journal.read()
 
     def test_previous_path_must_not_exist(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        staging = tmp_path / "staging"
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = base / "staging"
         _write(live, "old.txt", "old")
         _write(staging, "new.txt", "new")
-        _write(tmp_path / "live.prev", "stale.txt", "stale")
+        _write(base / "live.prev", "stale.txt", "stale")
         with pytest.raises(ConflictError, match="previous path"):
             swap_directories(
                 live,
                 staging,
-                self._journal(tmp_path),
+                self._journal(base),
                 server_id=SERVER_ID,
                 exchange_supported=False,
             )
+
+    def test_nested_live_and_staging_are_rejected(self, tmp_path: Path) -> None:
+        base = tmp_path.resolve()
+        live = base / "live"
+        staging = live / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        with pytest.raises(ValidationError, match="contain each other"):
+            swap_directories(
+                live,
+                staging,
+                self._journal(base),
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+    def test_journal_is_valid_json_and_fsynced(self, tmp_path: Path) -> None:
+        base = tmp_path.resolve()
+        journal = self._journal(base)
+        journal.write(
+            SwapJournalRecord(
+                journal_id="journal-2",
+                server_id=SERVER_ID,
+                phase=PHASE_PREPARED,
+                live_path=str(base / "live"),
+                staging_path=str(base / "staging"),
+                previous_path=str(base / "live.prev"),
+                previous_main_sha=PREV_SHA,
+                target_main_sha=TARGET_SHA,
+            )
+        )
+        payload = json.loads(journal.path.read_text(encoding="utf-8"))
+        assert payload["journal_id"] == "journal-2"
+        assert payload["phase"] == PHASE_PREPARED
+        assert payload["previous_main_sha"] == PREV_SHA
+        if os.name == "posix":
+            assert journal.path.stat().st_mode & 0o777 == 0o600
+
+
+@_POSIX_ONLY
+class TestDirectorySwapPosix:
+    @staticmethod
+    def _journal(tmp_path: Path, name: str = "swap.json") -> DirectorySwapJournal:
+        return DirectorySwapJournal(tmp_path / "journal" / name)
+
+    @staticmethod
+    def _latest_phase(journal: DirectorySwapJournal) -> str:
+        record = journal.read()
+        assert record is not None
+        return record.phase
+
+    def test_exchange_swap_when_supported(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+
+        try:
+            result = swap_directories(
+                live,
+                staging,
+                journal,
+                server_id=SERVER_ID,
+                exchange_supported=True,
+            )
+        except ValidationError as exc:
+            if exc.details.get("field") == "exchange_supported":
+                pytest.skip("filesystem does not support RENAME_EXCHANGE")
+            raise
+
+        assert result.used_exchange is True
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert (staging / "old.txt").read_text(encoding="utf-8") == "old"
+        assert self._latest_phase(journal) == PHASE_SWAP_COMPLETED
+
+    def test_rename_exchange_swaps_two_directories(self, tmp_path: Path) -> None:
+        left = tmp_path / "left"
+        right = tmp_path / "right"
+        _write(left, "left.txt", "left")
+        _write(right, "right.txt", "right")
+
+        if not rename_exchange(left, right):
+            pytest.skip("filesystem does not support RENAME_EXCHANGE")
+
+        assert (left / "right.txt").read_text(encoding="utf-8") == "right"
+        assert (right / "left.txt").read_text(encoding="utf-8") == "left"
 
     def test_symlinked_live_tree_is_rejected(self, tmp_path: Path) -> None:
         real = tmp_path / "real"
@@ -1678,40 +1736,6 @@ class TestDirectorySwap:
                 server_id=SERVER_ID,
                 exchange_supported=False,
             )
-
-    def test_nested_live_and_staging_are_rejected(self, tmp_path: Path) -> None:
-        live = tmp_path / "live"
-        staging = live / "staging"
-        _write(live, "old.txt", "old")
-        _write(staging, "new.txt", "new")
-        with pytest.raises(ValidationError, match="contain each other"):
-            swap_directories(
-                live,
-                staging,
-                self._journal(tmp_path),
-                server_id=SERVER_ID,
-                exchange_supported=False,
-            )
-
-    def test_journal_is_valid_json_and_fsynced(self, tmp_path: Path) -> None:
-        journal = self._journal(tmp_path)
-        journal.write(
-            SwapJournalRecord(
-                journal_id="journal-2",
-                server_id=SERVER_ID,
-                phase=PHASE_PREPARED,
-                live_path=str(tmp_path / "live"),
-                staging_path=str(tmp_path / "staging"),
-                previous_path=str(tmp_path / "live.prev"),
-                previous_main_sha=PREV_SHA,
-                target_main_sha=TARGET_SHA,
-            )
-        )
-        payload = json.loads(journal.path.read_text(encoding="utf-8"))
-        assert payload["journal_id"] == "journal-2"
-        assert payload["phase"] == PHASE_PREPARED
-        assert payload["previous_main_sha"] == PREV_SHA
-        assert journal.path.stat().st_mode & 0o777 == 0o600
 
 
 # ----------------------------------------------------------------------

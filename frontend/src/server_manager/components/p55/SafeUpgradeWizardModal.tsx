@@ -5,6 +5,9 @@ import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
+import { Modal } from "@/components/ui/Modal";
+import { WindowsDeferredLockedNotice } from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import {
   HealthGateChecklist,
   OperationStepper,
@@ -3758,6 +3761,24 @@ function SafeUpgradeWizardModalInner({
 }
 
 export function SafeUpgradeWizardModal(props: SafeUpgradeWizardModalProps) {
+  const { isWindowsDeferred } = useDeploymentProfile();
   if (!props.isOpen) return null;
+  if (isWindowsDeferred) {
+    return (
+      <Modal open onClose={props.onClose} title="Change Version" size="md">
+        <div className="space-y-4">
+          <WindowsDeferredLockedNotice
+            feature="Change Version"
+            testId="safe-upgrade-windows-locked"
+          />
+          <div className="flex justify-end">
+            <Button type="button" variant="secondary" onClick={props.onClose}>
+              Close
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
   return <SafeUpgradeWizardModalInner key={props.serverId} {...props} />;
 }

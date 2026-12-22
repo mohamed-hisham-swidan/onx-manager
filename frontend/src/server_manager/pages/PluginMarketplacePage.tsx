@@ -15,6 +15,12 @@ import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+  WindowsDeferredLockedNotice,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { InstallModal } from "@/server_manager/components/InstallModal";
 import { ModpackVersionModal } from "@/server_manager/components/ModpackVersionModal";
 import { ProjectCard } from "@/server_manager/components/ProjectCard";
@@ -227,6 +233,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
 
   const stateProject = (location.state as { selectedProject?: PluginSearchResultResponse })
     ?.selectedProject;
+  const { isWindowsDeferred } = useDeploymentProfile();
   const [selectedProject, setSelectedProject] = useState<PluginSearchResultResponse | null>(
     stateProject ?? null,
   );
@@ -336,6 +343,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
 
   function handleProjectTypeChange(newType: "plugin" | "mod" | "modpack") {
     if (isProjectTypeLocked) return;
+    if (newType === "modpack" && isWindowsDeferred) return;
     const newParams = new URLSearchParams(searchParams);
     if (newType === "plugin") {
       newParams.delete("type");
@@ -464,15 +472,39 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
 
       <div className="relative flex flex-wrap items-center gap-2">
         {!isProjectTypeLocked && (
-          <div role="group" aria-label="Discover type" className="inline-flex w-full rounded-lg border border-border-subtle bg-surface-elevated p-0.5 sm:w-auto">
-            {(["plugin", "mod", "modpack"] as const).map((kind) => (
-              <button key={kind} type="button" data-testid={`marketplace-tab-${kind}s`}
-                onClick={() => handleProjectTypeChange(kind)} aria-pressed={projectType === kind}
-                className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium capitalize cursor-pointer ${projectType === kind
-                  ? "bg-surface-card text-text-primary shadow-2xs" : "text-text-muted hover:text-text-primary"}`}>
-                {kind[0].toUpperCase() + kind.slice(1)}s
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div role="group" aria-label="Discover type" className="inline-flex w-full rounded-lg border border-border-subtle bg-surface-elevated p-0.5 sm:w-auto">
+              {(["plugin", "mod", "modpack"] as const).map((kind) => {
+                const disabled = kind === "modpack" && isWindowsDeferred;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    data-testid={`marketplace-tab-${kind}s`}
+                    disabled={disabled}
+                    title={disabled ? WINDOWS_DEFERRED_MESSAGE : undefined}
+                    onClick={() => handleProjectTypeChange(kind)}
+                    aria-pressed={projectType === kind}
+                    className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium capitalize ${
+                      disabled
+                        ? "text-text-muted opacity-50 cursor-not-allowed"
+                        : projectType === kind
+                          ? "bg-surface-card text-text-primary shadow-2xs cursor-pointer"
+                          : "text-text-muted hover:text-text-primary cursor-pointer"
+                    }`}
+                  >
+                    {kind[0].toUpperCase() + kind.slice(1)}s
+                  </button>
+                );
+              })}
+            </div>
+            {isWindowsDeferred && (
+              <WindowsDeferredHint
+                feature="Modpacks"
+                align="left"
+                testId="marketplace-modpacks-windows-hint"
+              />
+            )}
           </div>
         )}
         <form onSubmit={handleSearch} className="min-w-36 flex-1">
@@ -538,6 +570,13 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         </div>
       )}
 
+      {isWindowsDeferred && projectType === "modpack" && (
+        <WindowsDeferredLockedNotice
+          feature="Modpack installation"
+          testId="marketplace-modpack-windows-locked"
+        />
+      )}
+
       {search.isError && (
         <ErrorState
           message="Could not search the marketplace. Check your connection and try again."
@@ -598,7 +637,10 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
                 key={p.project_id}
                 project={p}
                 searchParams={searchParams}
-                onInstall={setSelectedProject}
+                onInstall={(proj) => {
+                  if (projectType === "modpack" && isWindowsDeferred) return;
+                  setSelectedProject(proj);
+                }}
                 viewMode={viewMode}
                 detailBasePath={detailBasePath}
                 isInstalled={Boolean(

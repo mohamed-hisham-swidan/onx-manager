@@ -520,7 +520,12 @@ def _actor_id_from_user(current_user: dict[str, Any]) -> str | None:
     return str(raw) if raw else None
 
 
-def _require_posix(message: str = "Operation requires a POSIX host in this release") -> None:
+def _require_posix(
+    message: str = (
+        "Operation requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    ),
+) -> None:
     if os.name != "posix":
         raise CasUnsupportedPlatformError(message)
 
@@ -2784,7 +2789,10 @@ async def prewarm_lec_entry(
     lec_builder: Annotated[LecBuilder, Depends(get_lec_builder)],
     current_user: Annotated[dict, Depends(require_admin_or_owner("settings:write"))],
 ) -> LecPrewarmResponse:
-    _require_posix("LEC pre-warm is only supported on POSIX hosts in this release")
+    _require_posix(
+        "Loader cache pre-warm requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     lec_key = body.lec_key
     assert lec_key is not None
     actor_id = _actor_id_from_user(current_user)
@@ -2885,6 +2893,10 @@ async def gc_lec_cache(
     _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:write"))],
     body: LecGcRequest | None = None,
 ) -> LecGcResponse:
+    _require_posix(
+        "Loader/modpack cache garbage collection requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     req = body or LecGcRequest()
     if req.lec_key is not None and req.scope != "loaders":
         raise ValidationError("Select the loader cache when removing one loader.", field="scope")
@@ -3208,6 +3220,10 @@ async def inspect_modpack(
     branch: Annotated[str | None, Form()] = None,
     inspection_id: Annotated[uuid.UUID | None, Form()] = None,
 ) -> ModpackInspectResponse:
+    _require_posix(
+        "Modpack inspection requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     upstream_segment(project_id)
     clean_modrinth_version_id = (
         upstream_segment(modrinth_version_id) if modrinth_version_id is not None else None
@@ -3465,6 +3481,10 @@ async def install_modpack(
     lec_builder: Annotated[LecBuilder, Depends(get_lec_builder)],
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
 ) -> ModpackInstallResponse:
+    _require_posix(
+        "Modpack installation requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
     async with database.session_factory() as session:
@@ -3477,7 +3497,6 @@ async def install_modpack(
         initial_server_mc = str(getattr(server, "minecraft_version", "") or "")
         initial_server_loader = str(getattr(server, "server_type", "") or "").lower()
 
-    _require_posix("Modpack install is only supported on POSIX hosts in this release")
     if not raw_root:
         raise ValidationError("Server root path is not configured", field="root_path")
     server_root = Path(os.path.abspath(str(raw_root)))
@@ -4152,6 +4171,10 @@ async def plan_server_upgrade(
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
 ) -> ServerUpgradeResponse:
+    _require_posix(
+        "Change Version upgrade planning requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
     async with database.session_factory() as session:
@@ -4159,8 +4182,6 @@ async def plan_server_upgrade(
         extra_hosts = _server_allowlist(srv)
         server_mode = str(getattr(srv, "mode", "simple") or "simple").lower()
         server_root: str | None = str(srv.root_path) if srv.root_path else None
-
-    _require_posix("Upgrade planning is only supported on POSIX hosts in this release")
 
     target_install_plan: InstallPlan | None = None
     if body.staged_pack_id is not None:
@@ -4230,12 +4251,14 @@ async def resolve_upgrade_manual_upload(
     file_id: Annotated[int | None, Form()] = None,
     path: Annotated[str | None, Form()] = None,
 ) -> ServerUpgradeResponse:
+    _require_posix(
+        "Manual upload resolution requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     async with database.session_factory() as session:
         srv = cast(Any, await _load_server(session, server_id))
         extra_hosts = _server_allowlist(srv)
         server_root: str | None = str(srv.root_path) if srv.root_path else None
-
-    _require_posix("Manual upload resolution requires a POSIX host in this release")
 
     row = cast(Any, await upgrade_service._upgrade_repo.get(upgrade_id))
     if row is None or str(row.server_id) != server_id:
@@ -4318,6 +4341,10 @@ async def prepare_upgrade_test(
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
     body: PrepareUpgradeTestRequest | None = None,
 ) -> PrepareUpgradeTestResponse:
+    _require_posix(
+        "Upgrade branch testing requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     req = body or PrepareUpgradeTestRequest()
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
@@ -4344,7 +4371,6 @@ async def prepare_upgrade_test(
             f"Upgrade branch testing requires Advanced mode "
             f"(server '{server_id}' is '{server_mode}')"
         )
-    _require_posix("Upgrade branch testing requires a POSIX host in this release")
     if not raw_root:
         raise ValidationError("Server root path is not configured", field="root_path")
     server_root = Path(os.path.abspath(raw_root))
@@ -4625,6 +4651,10 @@ async def apply_server_upgrade(
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
     body: ApplyUpgradeRequest | None = None,
 ) -> ServerUpgradeResponse:
+    _require_posix(
+        "Applying server upgrades requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     req = body or ApplyUpgradeRequest()
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
@@ -4643,7 +4673,6 @@ async def apply_server_upgrade(
         orig_mc = str(getattr(srv, "minecraft_version", "") or "")
         orig_loader = str(getattr(srv, "server_type", "") or "")
 
-    _require_posix("Applying server upgrades requires a POSIX host in this release")
     if not raw_root:
         raise ValidationError("Server root path is not configured", field="root_path")
     server_root = Path(os.path.abspath(raw_root))
@@ -5352,10 +5381,13 @@ async def confirm_server_upgrade(
     ],
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
 ) -> ServerUpgradeResponse:
+    _require_posix(
+        "Confirming server upgrades requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     async with database.session_factory() as session:
         await _load_server(session, server_id)
 
-    _require_posix("Confirming upgrades requires a POSIX host in this release")
     row = await upgrade_service._upgrade_repo.get(upgrade_id)
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
@@ -5397,12 +5429,15 @@ async def rollback_server_upgrade(
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
     body: RollbackUpgradeRequest | None = None,
 ) -> ServerUpgradeResponse:
+    _require_posix(
+        "Rolling back or discarding server upgrades requires a POSIX host (Linux/macOS); "
+        "native Windows support is planned for v0.1.2."
+    )
     req = body or RollbackUpgradeRequest()
     async with database.session_factory() as session:
         server = await _load_server(session, server_id)
         boot_timeout = effective_startup_timeout(server.startup_timeout_seconds)
 
-    _require_posix("Rolling back upgrades requires a POSIX host in this release")
     row = await upgrade_service._upgrade_repo.get(upgrade_id)
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")

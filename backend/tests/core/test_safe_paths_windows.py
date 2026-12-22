@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import subprocess
+import sys
 import types
 from pathlib import Path
 
@@ -250,3 +252,30 @@ async def test_files_resolve_windows_allows_final_symlink_delete_and_blocks_esca
             "srv-1", "esc", qb, must_exist=True, follow_symlink=True
         )
     assert esc_read.value.status_code == 403
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Real NTFS junction requires Windows")
+def test_real_ntfs_junction_rejected_by_check_windows_path(tmp_path: Path) -> None:
+    """Create a real NTFS junction (no admin rights required) and verify traversal is rejected."""
+    root = _resolved_root(tmp_path)
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "secret.txt").write_bytes(b"secret")
+
+    junc = root / "junc"
+    res = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junc), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    try:
+        assert safe_paths.is_reparse_or_symlink(junc) is True
+        with pytest.raises(SymlinkEscapeError):
+            safe_paths.check_windows_path(junc / "secret.txt")
+        with pytest.raises(SymlinkEscapeError):
+            safe_paths.open_windows_file(str(root), "junc/secret.txt")
+    finally:
+        if os.path.lexists(junc):
+            os.rmdir(junc)

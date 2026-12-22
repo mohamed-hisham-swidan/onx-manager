@@ -23,11 +23,18 @@ See [Docker's Windows requirements](https://docs.docker.com/desktop/setup/instal
 
 The installers provision dependencies, build the frontend, and migrate the database before startup. Use the release checkout rather than piping a script that fetches the default branch.
 
-**Linux (Bash):**
+**Linux / macOS (Bash):**
+
+Try it locally (no HTTPS or SSH tunnel needed):
 
 ```bash
-./install.sh
-# Or select a profile explicitly, e.g. ./install.sh --mode=vps --yes
+./install.sh --mode=local && onx open   # opens http://127.0.0.1:8000
+```
+
+Deploy to a VPS (`systemd` + setup token + HTTPS/tunnel):
+
+```bash
+./install.sh --mode=vps
 ```
 
 Bare `./install.sh` prompts for the deployment profile (default: `vps`). With `--yes` or no usable terminal, it selects `vps` unless you pass `--mode`.
@@ -99,7 +106,7 @@ Use the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix)
 `LOCAL` access mode allows open self-registration as a `viewer`. An explicitly selected `vps` profile or a non-loopback bind defaults to invite-only `GLOBAL`. These access modes are separate from how users authenticate.
 
 1. Complete first-run setup, if prompted. [Setup token locations](DEPLOYMENT.md#one-time-setup-token) include native and Compose logs.
-2. In **Servers → Create Server**, choose software from the [support matrix](architecture/ARCHITECTURE.md#software-support). Forge creation supports Minecraft 1.17.1–1.20.1. For a pack, choose **Modpack**, then select a Modrinth pack or drop in a local `.mrpack` or CurseForge `.zip`. You must install the pack to finish this creation path. If Forge or NeoForge is still provisioning, the installer opens when provisioning completes.
+2. In **Servers → Create Server**, choose software from the [support matrix](architecture/ARCHITECTURE.md#software-support). Forge creation supports Minecraft 1.17.1–1.20.1. On POSIX hosts (Linux/macOS), you can also choose **Modpack**, then select a Modrinth pack or drop in a local `.mrpack` or CurseForge `.zip` (Modpacks and Change Version are POSIX-only in `v0.1.1` and planned for native Windows in `v0.1.2`). You must install the pack to finish this creation path. If Forge or NeoForge is still provisioning, the installer opens when provisioning completes.
 3. Browse the global Marketplace’s **Plugins**, **Mods**, and **Modpacks** tabs. Install plugins and mods on a compatible server, or install a Modrinth modpack directly into a new server. Modpack installation requires a POSIX host.
 
 ![Modrinth plugin and mod install](assets/media/a440fce1-3a6a-4eb3-97f2-84246389f339.png)

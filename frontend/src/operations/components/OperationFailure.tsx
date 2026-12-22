@@ -7,6 +7,9 @@ export interface OperationFailureProps {
   onClose?: () => void;
   onRetry?: () => void;
   isRetrying?: boolean;
+  retryDisabled?: boolean;
+  retryDisabledTitle?: string;
+  retryHint?: React.ReactNode;
 }
 
 export const OperationFailure: React.FC<OperationFailureProps> = ({
@@ -16,6 +19,9 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
   onClose,
   onRetry,
   isRetrying = false,
+  retryDisabled = false,
+  retryDisabledTitle,
+  retryHint,
 }) => {
   const conflict = failureCode === "LIVE_SYNC_CONFLICT";
   return (
@@ -51,16 +57,18 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
             </a>
           )}
           {!conflict && onRetry && (
-            <div className="mt-3">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onRetry}
-                disabled={isRetrying}
+                disabled={isRetrying || retryDisabled}
+                title={retryDisabled ? retryDisabledTitle : undefined}
                 data-testid="operation-retry-button"
                 className="inline-flex items-center gap-1.5 rounded-md bg-status-danger px-3 py-1.5 text-xs font-medium text-accent-contrast-text shadow-sm hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-border-focus focus:ring-offset-2 disabled:opacity-50"
               >
                 {isRetrying ? "Retrying..." : "Retry Operation"}
               </button>
+              {retryHint}
             </div>
           )}
         </div>

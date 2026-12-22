@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { invalidateServerMutationQueries, queryClient } from "@/services/queryClient";
 import type { ModpackInstallRequest } from "@/server_manager/types";
@@ -50,6 +55,7 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
   onRetry,
 }) => {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const { isWindowsDeferred } = useDeploymentProfile();
   const storeOp = useOperationStore((state) =>
     operationId ? state.operations[operationId] : undefined
   );
@@ -128,8 +134,10 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
     }
   };
 
+  const isRetryWindowsDeferred = isWindowsDeferred && storeOp?.type === "MODPACK_INSTALL";
+
   const handleRetry = async () => {
-    if (!onRetry || isRetrying || !storeOp) return;
+    if (!onRetry || isRetrying || !storeOp || isRetryWindowsDeferred) return;
     setIsRetrying(true);
     setRetryError(null);
     try {
@@ -281,6 +289,17 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
                 onClose={handleClose}
                 onRetry={onRetry ? handleRetry : undefined}
                 isRetrying={isRetrying}
+                retryDisabled={isRetryWindowsDeferred}
+                retryDisabledTitle={isRetryWindowsDeferred ? WINDOWS_DEFERRED_MESSAGE : undefined}
+                retryHint={
+                  isRetryWindowsDeferred ? (
+                    <WindowsDeferredHint
+                      feature="Modpack installation"
+                      align="left"
+                      testId="operation-retry-windows-hint"
+                    />
+                  ) : undefined
+                }
               />
             )}
             {retryError?.operationId === operationId && (

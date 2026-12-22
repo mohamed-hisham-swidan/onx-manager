@@ -982,3 +982,48 @@ test(
     }
   },
 );
+
+test(
+  "resolveInstallDir discovers install and venv python through a real NTFS junction at LOCALAPPDATA\\onx-manager",
+  { skip: process.platform !== "win32" },
+  () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "onx-ntfs-junction-"));
+    const targetInstall = path.join(tempRoot, "real-install");
+    const fakeLocalAppData = path.join(tempRoot, "localappdata");
+    const junctionDir = path.join(fakeLocalAppData, "onx-manager");
+    try {
+      const pyPath = path.join(targetInstall, "backend", ".venv", "Scripts", "python.exe");
+      fs.mkdirSync(path.dirname(pyPath), { recursive: true });
+      fs.writeFileSync(
+        path.join(targetInstall, "backend", "pyproject.toml"),
+        "[project]\nname='onx-manager'\n",
+      );
+      fs.writeFileSync(pyPath, "");
+      fs.mkdirSync(fakeLocalAppData, { recursive: true });
+
+      fs.symlinkSync(targetInstall, junctionDir, "junction");
+
+      const resolved = resolveInstallDir(
+        null,
+        { LOCALAPPDATA: fakeLocalAppData },
+        os.tmpdir(),
+        path.join(os.tmpdir(), "mount", "app"),
+        path.join(os.tmpdir(), "mount", "resources"),
+        true,
+      );
+      assert.equal(resolved, path.resolve(junctionDir));
+      assert.equal(hasLocalInstallation(resolved), true);
+      assert.equal(
+        fs.existsSync(path.join(resolved, "backend", ".venv", "Scripts", "python.exe")),
+        true,
+      );
+    } finally {
+      try {
+        if (fs.existsSync(junctionDir)) fs.rmdirSync(junctionDir);
+      } catch {
+        // Ignore cleanup errors
+      }
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  },
+);

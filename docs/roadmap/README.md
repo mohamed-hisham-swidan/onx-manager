@@ -12,7 +12,7 @@ Each upcoming milestone gets its own dedicated file in this folder once its scop
 |---|---|---|
 | `v0.1.0` | Tagged baseline | See the [changelog](../../CHANGELOG.md) for release notes and [Architecture](../architecture/ARCHITECTURE.md) for supported workflows. |
 | [`v0.1.1`](v0.1.1.md) | Current checkout | Branch Console, isolated telemetry, restart synchronization, crash recovery and exposure handling. |
-| [`v0.1.2`](v0.1.2.md) | Planned | [Bedrock and Voice Chat](v0.1.2-bedrock-voice-chat-blueprint.md), plugin presets, archive-based server creation, commit graph, operation history, native file drag-out, and host resource defaults. |
+| [`v0.1.2`](v0.1.2.md) | Planned | Windows Simple Mode parity (Change Version & Modpacks), opt-in automatic updates, standard OS directory layout, [Bedrock and Voice Chat](v0.1.2-bedrock-voice-chat-blueprint.md), plugin presets, archive-based server creation, commit graph, operation history, native file drag-out, and host resource defaults. |
 | [Post-`v0.1.1`](v0.1.1.md#planned-for-future-releases-post-v011) | Planned; unscheduled | WebAuthn passkeys, break-glass account recovery, resumable uploads, managed proxies, and opt-in online backups. |
 
 ## Planned Findings & Architecture Blueprints

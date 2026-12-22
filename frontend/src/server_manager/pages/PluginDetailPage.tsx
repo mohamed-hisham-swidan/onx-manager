@@ -7,6 +7,11 @@ import { getLoaderDisplay } from "@/server_manager/utils/compatibility";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { ApiError } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { Skeleton, ErrorState } from "@/components/ui/States";
 import { CompatibilityCard } from "@/server_manager/components/CompatibilityCard";
 import { ProjectVersionsList } from "@/server_manager/components/ProjectVersionsList";
@@ -166,6 +171,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
         : undefined;
 
   const [activeTab, setActiveTab] = useState<DetailTab>("description");
+  const { isWindowsDeferred } = useDeploymentProfile();
   const [installModalState, setInstallModalState] = useState<{
     open: boolean;
     initialVersionId?: string;
@@ -429,17 +435,35 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
             </div>
           </div>
 
-          <div className="shrink-0">
-            <button
-              type="button"
-              disabled={installDisabled && !isModpack}
-              title={!isModpack ? installDisabledReason : undefined}
-              onClick={() => openInstallModal()}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent-primary px-5 py-2.5 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-            >
-              <Icon name="plus" size={16} />
-              {isModpack ? "Create Server" : "Install"}
-            </button>
+          <div className="shrink-0 flex flex-col items-end gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="plugin-detail-install-btn"
+                disabled={(isModpack && isWindowsDeferred) || (installDisabled && !isModpack)}
+                title={
+                  isModpack && isWindowsDeferred
+                    ? WINDOWS_DEFERRED_MESSAGE
+                    : !isModpack
+                      ? installDisabledReason
+                      : undefined
+                }
+                onClick={() => {
+                  if (isModpack && isWindowsDeferred) return;
+                  openInstallModal();
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent-primary px-5 py-2.5 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Icon name="plus" size={16} />
+                {isModpack ? "Create Server" : "Install"}
+              </button>
+              {isModpack && isWindowsDeferred && (
+                <WindowsDeferredHint
+                  feature="Modpacks"
+                  testId="plugin-detail-modpack-windows-hint"
+                />
+              )}
+            </div>
             {installDisabled && !isModpack && <p className="mt-2 max-w-xs text-xs text-text-muted">{installDisabledReason}</p>}
           </div>
         </div>
@@ -475,7 +499,11 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
             >
               <ProjectChangelogList
                 projectId={project.project_id}
-                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+                onInstallVersion={
+                  (isModpack && isWindowsDeferred) || (installDisabled && !isModpack)
+                    ? undefined
+                    : openInstallModal
+                }
               />
             </div>
           )}
@@ -490,7 +518,11 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
                 projectId={project.project_id}
                 serverId={effectiveServerId || undefined}
                 branch={effectiveBranch}
-                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+                onInstallVersion={
+                  (isModpack && isWindowsDeferred) || (installDisabled && !isModpack)
+                    ? undefined
+                    : openInstallModal
+                }
               />
             </div>
           )}

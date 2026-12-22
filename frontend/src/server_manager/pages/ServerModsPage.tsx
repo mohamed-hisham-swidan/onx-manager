@@ -24,6 +24,11 @@ import {
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
+import {
+  WINDOWS_DEFERRED_MESSAGE,
+  WindowsDeferredHint,
+} from "@/components/ui/WindowsDeferredHint";
+import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
@@ -381,6 +386,7 @@ export function ServerModsPage() {
   const toggleMod = useToggleModState(effectiveServerId, activeBranch);
   const uninstallMod = useUninstallPlugin(effectiveServerId, activeBranch);
   const permissions = useFleetPermissions();
+  const { isWindowsDeferred } = useDeploymentProfile();
   const { isServerLocked, lockLabel: activeLockLabel } =
     useServerActiveOperation(effectiveServerId);
   const canManagePlugins = Boolean(
@@ -644,7 +650,13 @@ export function ServerModsPage() {
   const isActionDisabled = isMainProtected || !canManagePlugins || isServerLocked;
   const canUploadJar =
     !isActionDisabled && !isNonModdedServer && !uploadMod.isPending && !uploadBatchState;
-  const canDropModpack = supportsModpacks && canWrite && !isMainProtected && !isNonModdedServer && !isServerLocked;
+  const canDropModpack =
+    !isWindowsDeferred &&
+    supportsModpacks &&
+    canWrite &&
+    !isMainProtected &&
+    !isNonModdedServer &&
+    !isServerLocked;
   const isDropDisabled = !effectiveServerId || isModpackWizardOpen || (!canUploadJar && !canDropModpack);
 
   return (
@@ -696,25 +708,36 @@ export function ServerModsPage() {
                 </Button>
               )}
               {supportsModpacks && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  icon="package"
-                  data-testid="open-modpack-wizard-btn"
-                  disabled={isMainProtected || !canWrite || isServerLocked}
-                  title={
-                    isServerLocked && activeLockLabel
-                      ? `Locked while ${activeLockLabel.toLowerCase()}`
-                      : undefined
-                  }
-                  onClick={() => {
-                    useOperationStore.getState().closeDetails();
-                    setDroppedPackFile(null);
-                    setIsModpackWizardOpen(true);
-                  }}
-                >
-                  Install Modpack
-                </Button>
+                <div className="inline-flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    icon="package"
+                    data-testid="open-modpack-wizard-btn"
+                    disabled={isWindowsDeferred || isMainProtected || !canWrite || isServerLocked}
+                    title={
+                      isWindowsDeferred
+                        ? WINDOWS_DEFERRED_MESSAGE
+                        : isServerLocked && activeLockLabel
+                          ? `Locked while ${activeLockLabel.toLowerCase()}`
+                          : undefined
+                    }
+                    onClick={() => {
+                      if (isWindowsDeferred) return;
+                      useOperationStore.getState().closeDetails();
+                      setDroppedPackFile(null);
+                      setIsModpackWizardOpen(true);
+                    }}
+                  >
+                    Install Modpack
+                  </Button>
+                  {isWindowsDeferred && (
+                    <WindowsDeferredHint
+                      feature="Modpacks"
+                      testId="mods-page-modpack-windows-hint"
+                    />
+                  )}
+                </div>
               )}
               {!isNonModdedServer && (
                 <Button

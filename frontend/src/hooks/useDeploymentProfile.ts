@@ -47,6 +47,8 @@ export interface DeploymentProfileState {
   bootstrapTokenRequired: boolean;
   showFullControls: boolean;
   showFullVpsControls: boolean;
+  advancedModeEnabled: boolean;
+  isWindowsDeferred: boolean;
   setShowFullVpsControls: (show: boolean) => void;
   toggleShowFullVpsControls: () => void;
 }
@@ -80,6 +82,8 @@ export function useDeploymentProfile(): DeploymentProfileState {
   const passwordConfigured = data?.password_configured ?? !isLocalZeroLogin;
   const bootstrapTokenRequired = Boolean(data?.bootstrap_token_required);
   const showFullControls = isVps || showFullVpsControls;
+  const isWindowsDeferred = data?.advanced_mode_enabled === false;
+  const advancedModeEnabled = !isWindowsDeferred;
 
   return {
     profile,
@@ -92,6 +96,8 @@ export function useDeploymentProfile(): DeploymentProfileState {
     bootstrapTokenRequired,
     showFullControls,
     showFullVpsControls,
+    advancedModeEnabled,
+    isWindowsDeferred,
     setShowFullVpsControls,
     toggleShowFullVpsControls,
   };
