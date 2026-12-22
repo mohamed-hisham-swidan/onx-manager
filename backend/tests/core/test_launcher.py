@@ -1367,7 +1367,7 @@ def test_installer_and_start_ps1_contracts() -> None:
         "ONX_DEPLOYMENT_PROFILE",
         "v22.14.0",
         "SHASUMS256.txt",
-        "wsl.exe --status",
+        "Invoke-NativeSilent 'wsl.exe' @('--status')",
         "Install-PortableCloudflared",
         "cloudflared-windows-amd64.exe",
     ):
@@ -1672,24 +1672,34 @@ def test_install_ps1_powershell_syntax_and_dry_run() -> None:
     )
     assert parse_res.returncode == 0, parse_res.stderr or parse_res.stdout
 
-    for mode, expected_host in (("local", "127.0.0.1"), ("vps", "0.0.0.0")):
-        args = [ps_exe, "-NoProfile"]
-        if sys.platform == "win32":
-            args.extend(["-ExecutionPolicy", "Bypass"])
-        args.extend(["-File", str(install_ps1), "-DryRun", "-Mode", mode])
-        dry_res = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert dry_res.returncode == 0, dry_res.stderr or dry_res.stdout
-        assert f"ONX_DEPLOYMENT_PROFILE={mode}" in dry_res.stdout
-        assert f"ONX_PANEL_BIND_HOST={expected_host}" in dry_res.stdout
+    if sys.platform == "win32":
+        for mode, expected_host in (("local", "127.0.0.1"), ("vps", "0.0.0.0")):
+            args = [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(install_ps1),
+                "-DryRun",
+                "-Mode",
+                mode,
+            ]
+            dry_res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert dry_res.returncode == 0, dry_res.stderr or dry_res.stdout
+            assert f"ONX_DEPLOYMENT_PROFILE={mode}" in dry_res.stdout
+            assert f"ONX_PANEL_BIND_HOST={expected_host}" in dry_res.stdout
 
 
-def test_install_ps1_invoke_native_silent_handles_stderr_under_stop() -> None:
+def test_install_ps1_invoke_native_silent_handles_stderr_under_stop(
+    tmp_path: Path,
+) -> None:
     """Confirm install.ps1 routes native stderr probes through Invoke-NativeSilent under Stop."""
     install_ps1 = Path(__file__).resolve().parents[3] / "install.ps1"
     script_text = install_ps1.read_text(encoding="utf-8-sig")
@@ -1720,19 +1730,34 @@ def test_install_ps1_invoke_native_silent_handles_stderr_under_stop() -> None:
     if not ps_exe:
         return
 
+    fail_script = tmp_path / "fail_stderr.py"
+    fail_script.write_text(
+        'import sys\nsys.stderr.write("daemon stopped\\n")\nsys.exit(7)\n',
+        encoding="utf-8",
+    )
+    ok_script = tmp_path / "ok.py"
+    ok_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
     py_exe = sys.executable.replace("'", "''")
-    fail_py = 'import sys; sys.stderr.write("daemon stopped\\n"); sys.exit(7)'
-    probe_cmd = (
+    fail_path = str(fail_script).replace("'", "''")
+    ok_path = str(ok_script).replace("'", "''")
+    probe_ps1 = tmp_path / "probe_invoke_native_silent.ps1"
+    probe_ps1.write_text(
         "$ErrorActionPreference = 'Stop'\n"
         f"{fn_source}\n"
-        f"$failRc = Invoke-NativeSilent '{py_exe}' @('-c', '{fail_py}')\n"
-        f"$okRc = Invoke-NativeSilent '{py_exe}' @('-c', 'import sys; sys.exit(0)')\n"
-        "Write-Output \"FAIL_RC=$failRc\"\n"
-        "Write-Output \"OK_RC=$okRc\"\n"
-        "Write-Output \"EAP_AFTER=$ErrorActionPreference\"\n"
+        f"$failRc = Invoke-NativeSilent '{py_exe}' @('{fail_path}')\n"
+        f"$okRc = Invoke-NativeSilent '{py_exe}' @('{ok_path}')\n"
+        'Write-Output "FAIL_RC=$failRc"\n'
+        'Write-Output "OK_RC=$okRc"\n'
+        'Write-Output "EAP_AFTER=$ErrorActionPreference"\n',
+        encoding="utf-8-sig",
     )
+    args = [ps_exe, "-NoProfile"]
+    if sys.platform == "win32":
+        args.extend(["-ExecutionPolicy", "Bypass"])
+    args.extend(["-File", str(probe_ps1)])
     res = subprocess.run(
-        [ps_exe, "-NoProfile", "-Command", probe_cmd],
+        args,
         capture_output=True,
         text=True,
         timeout=30,

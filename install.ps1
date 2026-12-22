@@ -112,12 +112,12 @@ function Invoke-NativeSilent {
         [string[]]$Arguments = @()
     )
     $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    $ErrorActionPreference = 'SilentlyContinue'
     try {
         $global:LASTEXITCODE = 0
         & $Command @Arguments *> $null
-        if ($null -eq $LASTEXITCODE) { return 0 }
-        return [int]$LASTEXITCODE
+        if ($null -eq $global:LASTEXITCODE) { return 0 }
+        return [int]$global:LASTEXITCODE
     } catch {
         return 1
     } finally {
